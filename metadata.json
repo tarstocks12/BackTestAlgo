@@ -1,0 +1,8 @@
+{
+  "name": "2x TSI WaveTrend Reversal Lab",
+  "description": "Full-stack Indian equities reversal discovery backtester, Pine Script v6 2x TSI WaveTrend & Smart Money Concepts engine, SQLite candle warehouse, and Top 20 Bull/Bear live alert terminal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
