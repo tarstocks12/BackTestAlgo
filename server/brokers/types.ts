@@ -1,22 +1,23 @@
-import type { BrokerId, Candle, CandleTf } from '../../src/types/lab.ts';
+import type { Candle, CandleTf, DataProviderId } from '../../src/types/lab.ts';
 
-export interface BrokerFetchOptions {
+export interface DataFetchOptions {
   fromSec?: number;
   toSec?: number;
 }
 
-export interface BrokerDataProvider {
-  readonly id: BrokerId;
+export interface ReadOnlyDataProvider {
+  readonly id: DataProviderId;
   readonly name: string;
-  readonly isFallback: boolean;
+  readonly isDefault: boolean;
+  readonly supportedTfs: CandleTf[];
   readonly envVars: string[];
   readonly note: string;
   isConfigured(): boolean;
-  getMaskedKeyHint(): string | null;
+  getMaskedTokenHint(): string | null;
   fetchHistoricalCandles(
     symbol: string,
     tf: CandleTf,
-    options?: BrokerFetchOptions
+    options?: DataFetchOptions
   ): Promise<Candle[]>;
 }
 

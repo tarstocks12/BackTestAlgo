@@ -5,6 +5,9 @@ import type {
   BacktestRunResult,
   Candle,
   CandleTf,
+  HtfBacktestRunResult,
+  HtfSetupBlueprint,
+  HtfSetupFilter,
   ScanTf,
   SetupBlueprint,
   SignalDirection,
@@ -14,6 +17,7 @@ import type {
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'candles.sqlite');
+const SCHEMA_VERSION = 'v2_pure_osc';
 
 let dbInstance: DatabaseSync | null = null;
 
@@ -28,6 +32,11 @@ export function getCandleDb(): DatabaseSync {
     PRAGMA synchronous = NORMAL;
     PRAGMA temp_store = MEMORY;
 
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS candles (
       symbol TEXT NOT NULL,
       tf TEXT NOT NULL,
@@ -37,7 +46,7 @@ export function getCandleDb(): DatabaseSync {
       low REAL NOT NULL,
       close REAL NOT NULL,
       volume REAL NOT NULL DEFAULT 0,
-      source TEXT NOT NULL DEFAULT 'yahoo_fallback',
+      source TEXT NOT NULL DEFAULT 'yahoo',
       PRIMARY KEY (symbol, tf, time)
     );
 
@@ -63,7 +72,50 @@ export function getCandleDb(): DatabaseSync {
     );
 
     CREATE INDEX IF NOT EXISTS idx_blueprints_tf_dir ON setup_blueprints(timeframe, direction, rank);
+
+    CREATE TABLE IF NOT EXISTS htf_backtest_runs (
+      run_id TEXT PRIMARY KEY,
+      watchlist TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      setup_filter TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS htf_setup_blueprints (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      watchlist TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      setup_type TEXT NOT NULL,
+      rank INTEGER NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_htf_blueprints_tf_dir ON htf_setup_blueprints(timeframe, direction, rank);
   `);
+
+  // Clear stale v1 (Pine-label/SMC) backtest runs while preserving all stored OHLCV candles!
+  const verRow = db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).get() as
+    | { value: string }
+    | undefined;
+  if (!verRow || verRow.value !== SCHEMA_VERSION) {
+    db.exec(`DELETE FROM backtest_runs; DELETE FROM setup_blueprints;`);
+    db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`).run(
+      SCHEMA_VERSION
+    );
+  }
+
+  // Purge any stale 15m or 1M blueprint/backtest run rows so only 5m | 1H | 1D | 1W setups persist
+  db.exec(`
+    DELETE FROM backtest_runs WHERE timeframe IN ('15m', '1M');
+    DELETE FROM setup_blueprints WHERE timeframe IN ('15m', '1M');
+    DELETE FROM htf_backtest_runs WHERE timeframe IN ('15m', '1M');
+    DELETE FROM htf_setup_blueprints WHERE timeframe IN ('15m', '1M');
+  `);
+
   dbInstance = db;
   return db;
 }
@@ -151,29 +203,16 @@ export function getStoredCandles(
 
 export function getLatestCandleTime(symbol: string, tf: CandleTf): number | null {
   const db = getCandleDb();
-  const stmt = db.prepare(`
-    SELECT MAX(time) as max_time FROM candles WHERE symbol = ? AND tf = ?
-  `);
+  const stmt = db.prepare(`SELECT MAX(time) as max_time FROM candles WHERE symbol = ? AND tf = ?`);
   const row = stmt.get(symbol, tf) as { max_time: number | null } | undefined;
   return row?.max_time ?? null;
 }
 
 export function getCandleCount(symbol: string, tf: CandleTf): number {
   const db = getCandleDb();
-  const stmt = db.prepare(`
-    SELECT COUNT(*) as cnt FROM candles WHERE symbol = ? AND tf = ?
-  `);
+  const stmt = db.prepare(`SELECT COUNT(*) as cnt FROM candles WHERE symbol = ? AND tf = ?`);
   const row = stmt.get(symbol, tf) as { cnt: number } | undefined;
   return Number(row?.cnt ?? 0);
-}
-
-export function getStoredSymbolsForTf(tf: CandleTf): string[] {
-  const db = getCandleDb();
-  const stmt = db.prepare(`
-    SELECT DISTINCT symbol FROM candles WHERE tf = ? ORDER BY symbol ASC
-  `);
-  const rows = stmt.all(tf) as { symbol: string }[];
-  return rows.map((r) => r.symbol);
 }
 
 export function getWarehouseCoverage(): {
@@ -183,7 +222,7 @@ export function getWarehouseCoverage(): {
   coverageByTf: WarehouseCoverageRow[];
 } {
   const db = getCandleDb();
-  const tfList: CandleTf[] = ['1m', '5m', '15m', '60m', '1D', '1W'];
+  const tfList: CandleTf[] = ['5m', '60m', '1D', '1W'];
   const coverageStmt = db.prepare(`
     SELECT
       tf,
@@ -214,7 +253,9 @@ export function getWarehouseCoverage(): {
   });
 
   const totalsRow = db
-    .prepare(`SELECT COUNT(*) as totalCandles, COUNT(DISTINCT symbol) as totalSymbols FROM candles`)
+    .prepare(
+      `SELECT COUNT(*) as totalCandles, COUNT(DISTINCT symbol) as totalSymbols FROM candles WHERE tf IN ('5m', '60m', '1D', '1W')`
+    )
     .get() as { totalCandles: number; totalSymbols: number } | undefined;
 
   let dbSizeKb = 0;
@@ -239,9 +280,7 @@ export function saveBacktestRun(result: BacktestRunResult): void {
     INSERT OR REPLACE INTO backtest_runs (run_id, watchlist, timeframe, created_at, payload_json)
     VALUES (?, ?, ?, ?, ?)
   `);
-  const deleteBlueprints = db.prepare(`
-    DELETE FROM setup_blueprints WHERE timeframe = ?
-  `);
+  const deleteBlueprints = db.prepare(`DELETE FROM setup_blueprints WHERE timeframe = ?`);
   const insertBlueprint = db.prepare(`
     INSERT OR REPLACE INTO setup_blueprints (id, run_id, watchlist, timeframe, direction, rank, payload_json, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -333,6 +372,144 @@ export function getPersistedBlueprints(
     if (!runId) runId = r.run_id;
     try {
       blueprints.push(JSON.parse(r.payload_json) as SetupBlueprint);
+    } catch {
+      // skip malformed
+    }
+  }
+  return { runId, blueprints };
+}
+
+export function saveHtfBacktestRun(result: HtfBacktestRunResult): void {
+  const db = getCandleDb();
+  const insertRun = db.prepare(`
+    INSERT OR REPLACE INTO htf_backtest_runs (run_id, watchlist, timeframe, setup_filter, created_at, payload_json)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `);
+  const deleteBlueprints = db.prepare(
+    `DELETE FROM htf_setup_blueprints WHERE timeframe = ? AND watchlist = ?`
+  );
+  const insertBlueprint = db.prepare(`
+    INSERT OR REPLACE INTO htf_setup_blueprints (id, run_id, watchlist, timeframe, direction, setup_type, rank, payload_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  db.exec('BEGIN');
+  try {
+    insertRun.run(
+      result.runId,
+      result.config.watchlist,
+      result.config.timeframe,
+      result.config.setupFilter,
+      result.createdAt,
+      JSON.stringify(result)
+    );
+    deleteBlueprints.run(result.config.timeframe, result.config.watchlist);
+    for (const bp of [...result.top20Bull, ...result.top20Bear]) {
+      insertBlueprint.run(
+        bp.id,
+        result.runId,
+        result.config.watchlist,
+        result.config.timeframe,
+        bp.direction,
+        bp.setupType,
+        bp.rank,
+        JSON.stringify(bp),
+        result.createdAt
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function getLatestHtfBacktestRun(
+  timeframe?: ScanTf,
+  watchlist?: WatchlistKey,
+  setupFilter?: HtfSetupFilter
+): HtfBacktestRunResult | null {
+  const db = getCandleDb();
+  let row: { payload_json: string } | undefined;
+  if (timeframe && watchlist && setupFilter) {
+    row = db
+      .prepare(
+        `SELECT payload_json FROM htf_backtest_runs WHERE timeframe = ? AND watchlist = ? AND setup_filter = ? ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(timeframe, watchlist, setupFilter) as { payload_json: string } | undefined;
+  }
+  if (!row && timeframe && watchlist) {
+    row = db
+      .prepare(
+        `SELECT payload_json FROM htf_backtest_runs WHERE timeframe = ? AND watchlist = ? ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(timeframe, watchlist) as { payload_json: string } | undefined;
+  }
+  if (!row && timeframe) {
+    row = db
+      .prepare(
+        `SELECT payload_json FROM htf_backtest_runs WHERE timeframe = ? ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(timeframe) as { payload_json: string } | undefined;
+  }
+  if (!row) {
+    row = db
+      .prepare(`SELECT payload_json FROM htf_backtest_runs ORDER BY created_at DESC LIMIT 1`)
+      .get() as { payload_json: string } | undefined;
+  }
+  if (!row) return null;
+  try {
+    return JSON.parse(row.payload_json) as HtfBacktestRunResult;
+  } catch {
+    return null;
+  }
+}
+
+export function getPersistedHtfBlueprints(
+  timeframe?: ScanTf,
+  watchlist?: WatchlistKey,
+  direction?: SignalDirection
+): { runId: string | null; blueprints: HtfSetupBlueprint[] } {
+  const db = getCandleDb();
+  let rows: { run_id: string; payload_json: string }[] = [];
+  if (timeframe && watchlist && direction) {
+    rows = db
+      .prepare(
+        `SELECT run_id, payload_json FROM htf_setup_blueprints WHERE timeframe = ? AND watchlist = ? AND direction = ? ORDER BY rank ASC`
+      )
+      .all(timeframe, watchlist, direction) as { run_id: string; payload_json: string }[];
+  } else if (timeframe && watchlist) {
+    rows = db
+      .prepare(
+        `SELECT run_id, payload_json FROM htf_setup_blueprints WHERE timeframe = ? AND watchlist = ? ORDER BY direction ASC, rank ASC`
+      )
+      .all(timeframe, watchlist) as { run_id: string; payload_json: string }[];
+  }
+  if (rows.length === 0 && timeframe && direction) {
+    rows = db
+      .prepare(
+        `SELECT run_id, payload_json FROM htf_setup_blueprints WHERE timeframe = ? AND direction = ? ORDER BY rank ASC`
+      )
+      .all(timeframe, direction) as { run_id: string; payload_json: string }[];
+  } else if (rows.length === 0 && timeframe) {
+    rows = db
+      .prepare(
+        `SELECT run_id, payload_json FROM htf_setup_blueprints WHERE timeframe = ? ORDER BY direction ASC, rank ASC`
+      )
+      .all(timeframe) as { run_id: string; payload_json: string }[];
+  } else if (rows.length === 0) {
+    rows = db
+      .prepare(
+        `SELECT run_id, payload_json FROM htf_setup_blueprints ORDER BY timeframe ASC, direction ASC, rank ASC`
+      )
+      .all() as { run_id: string; payload_json: string }[];
+  }
+  const blueprints: HtfSetupBlueprint[] = [];
+  let runId: string | null = null;
+  for (const r of rows) {
+    if (!runId) runId = r.run_id;
+    try {
+      blueprints.push(JSON.parse(r.payload_json) as HtfSetupBlueprint);
     } catch {
       // skip malformed
     }

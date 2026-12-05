@@ -1,37 +1,36 @@
 import type { Candle, CandleTf } from '../../src/types/lab.ts';
 import { getScaleFactor, getYahooTicker, normalizeNseCandles } from './nseSession.ts';
-import type { BrokerDataProvider, BrokerFetchOptions } from './types.ts';
+import type { DataFetchOptions, ReadOnlyDataProvider } from './types.ts';
 
 const YAHOO_PARAMS: Record<CandleTf, { interval: string; range: string }> = {
-  '1m': { interval: '1m', range: '7d' },
-  '5m': { interval: '5m', range: '1mo' },
-  '15m': { interval: '15m', range: '60d' },
-  '60m': { interval: '60m', range: '60d' },
-  '1D': { interval: '1d', range: '2y' },
-  '1W': { interval: '1wk', range: '5y' },
-  '1M': { interval: '1mo', range: '10y' },
+  '5m': { interval: '5m', range: '60d' },
+  '60m': { interval: '60m', range: '2y' },
+  '1D': { interval: '1d', range: '5y' },
+  '1W': { interval: '1wk', range: '10y' },
+  '1M': { interval: '1mo', range: '15y' },
 };
 
-export class YahooFallbackProvider implements BrokerDataProvider {
-  readonly id = 'yahoo_fallback' as const;
-  readonly name = 'Yahoo Finance Fallback (Testing Only)';
-  readonly isFallback = true;
-  readonly envVars = [];
+export class YahooDefaultProvider implements ReadOnlyDataProvider {
+  readonly id = 'yahoo' as const;
+  readonly name = 'Yahoo Finance (Zero-Setup Default)';
+  readonly isDefault = true;
+  readonly supportedTfs: CandleTf[] = ['5m', '60m', '1D', '1W'];
+  readonly envVars: string[] = [];
   readonly note =
-    'Testing fallback using real delayed/live NSE Yahoo Finance candles (zero synthetic data). Configure Zerodha, DhanHQ, or Upstox in .env for production broker feeds.';
+    'Zero-setup read-only NSE historical feed covering 5m, 1H, 1D (5y), and 1W (10y) with silent 1M macro gating for weekly scans.';
 
   isConfigured(): boolean {
     return true;
   }
 
-  getMaskedKeyHint(): string | null {
-    return 'Public NSE Chart Feed';
+  getMaskedTokenHint(): string | null {
+    return 'No token required';
   }
 
   async fetchHistoricalCandles(
     symbol: string,
     tf: CandleTf,
-    _options?: BrokerFetchOptions
+    _options?: DataFetchOptions
   ): Promise<Candle[]> {
     const ticker = getYahooTicker(symbol);
     const scale = getScaleFactor(symbol);

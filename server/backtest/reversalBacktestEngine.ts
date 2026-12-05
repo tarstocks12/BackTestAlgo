@@ -5,21 +5,23 @@ import type {
   BacktestRunResult,
   BacktestTrade,
   Candle,
+  CandleTf,
   EquityPoint,
+  FreshnessBucket,
   HeatmapCell,
-  HtfActiveState,
+  LiveReversalAlert,
+  MtfTfSlot,
+  OscRegime,
+  OscZone,
   ScanTf,
   SetupBlueprint,
   SignalDirection,
-  SignalLabel,
-  SmcBarFlags,
   TsiWtBar,
   WatchlistKey,
-  WtBucket,
 } from '../../src/types/lab.ts';
 import {
   fetchAndPersistCandles,
-  getActiveBroker,
+  getActiveDataProvider,
   getRequiredTfsForCtf,
 } from '../brokers/brokerManager.ts';
 import {
@@ -28,12 +30,14 @@ import {
   getIstDateKey,
   getWatchlistSymbols,
 } from '../brokers/nseSession.ts';
-import { computeSmcTimeline } from '../indicators/smcEngine.ts';
 import {
-  classifyWtBucket,
-  computeTsiWaveTrendSeries,
-  getMappedHtfs,
-  WT_BUCKETS,
+  CausalHtfTracker,
+  classifyFreshness,
+  computePureOscillatorSeries,
+  getMappedHtf1,
+  IncrementalTsiWtState,
+  OSC_ZONES,
+  type OscSnapshot,
 } from '../indicators/tsiWaveTrendEngine.ts';
 import {
   getLatestBacktestRun,
@@ -41,48 +45,15 @@ import {
   saveBacktestRun,
 } from '../storage/candleStore.ts';
 
-const BULL_SIGNALS = new Set<SignalLabel>([
-  'B',
-  '2XB',
-  '4XB',
-  '$2XB',
-  '$4XB',
-  'HB',
-  '$HB',
-  'H2XB',
-  'SYNC_BULL',
-  '+B2',
-  '+B3',
-  'H-UP',
-  'TB',
-  'BB',
-  'POI_BULL',
-  'PXT_BULL',
-  'X_TSI_UP',
-]);
-
-const BEAR_SIGNALS = new Set<SignalLabel>([
-  'S',
-  '2XS',
-  '4XS',
-  '$2XS',
-  '$4XS',
-  'HS',
-  '$HS',
-  'H2XS',
-  'SYNC_BEAR',
-  '+S2',
-  '+S3',
-  'H-DN',
-  'TS',
-  'SS',
-  'POI_BEAR',
-  'PXT_BEAR',
-  'X_TSI_DN',
-]);
+export const EXPLORER_MIN_SAMPLES = 20;
+export const EXPLORER_MIN_OOS_SAMPLES = 6;
 
 function r2(v: number): number {
   return Number.isFinite(v) ? Math.round(v * 100) / 100 : 0;
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
 }
 
 function pearsonCorrelation(xs: number[], ys: number[]): number {
@@ -112,7 +83,7 @@ function pearsonCorrelation(xs: number[], ys: number[]): number {
 
 function computeAtr14Pct(candles: Candle[]): number[] {
   const n = candles.length;
-  const out = new Array<number>(n).fill(0.65);
+  const out = new Array<number>(n).fill(0.8);
   let atr = 0;
   for (let i = 0; i < n; i++) {
     const tr =
@@ -124,68 +95,878 @@ function computeAtr14Pct(candles: Candle[]): number[] {
             Math.abs(candles[i].low - candles[i - 1].close)
           );
     atr = i === 0 ? tr : i < 14 ? (atr * i + tr) / (i + 1) : (atr * 13 + tr) / 14;
-    out[i] = candles[i].close > 0 ? (atr / candles[i].close) * 100 : 0.65;
+    out[i] = candles[i].close > 0 ? (atr / candles[i].close) * 100 : 0.8;
   }
   return out;
 }
 
-function getDirectionalSmcTags(direction: SignalDirection, smc: SmcBarFlags | null): string[] {
-  if (!smc) return [];
-  const tags: string[] = [];
+/**
+ * Pure Bull/Bear Reversal Qualification — strictly eliminates Bull/Bear exhaustion misfires
+ * and red-ribbon/green-ribbon contradictions:
+ *
+ * BULL REVERSAL:
+ *  - MUST be in Bull WaveTrend regime right now (wt1 > wt2) AND freshly turned (1..3 bars)
+ *  - Originating from oversold/depressed territory (wt1 <= -15 OR wt1AtCross <= -15)
+ *  - STRICTLY BLOCK if wt1 > 5 OR htfWt1 > 35 OR htfTsi > 35
+ *
+ * BEAR REVERSAL:
+ *  - MUST be in Bear WaveTrend regime right now (wt1 < wt2) AND freshly turned (1..3 bars)
+ *  - Originating from overbought/elevated territory (wt1 >= +15 OR wt1AtCross >= +15)
+ *  - STRICTLY BLOCK if wt1 < -5 OR htfWt1 < -35 OR htfTsi < -35
+ */
+export function evaluatePureReversalTrigger(bar: TsiWtBar): SignalDirection | null {
+  const originWt = Number.isFinite(bar.wt1AtCross) ? (bar.wt1AtCross as number) : bar.wt1;
+
+  const freshBullTurn = bar.wtRegime === 'BULL' && bar.ctfWtBars >= 1 && bar.ctfWtBars <= 3;
+  if (
+    freshBullTurn &&
+    (bar.wt1 <= -15 || originWt <= -15) &&
+    bar.wt1 <= 5 &&
+    bar.htfWt1 <= 35 &&
+    bar.htfTsi <= 35
+  ) {
+    return 'BULL';
+  }
+
+  const freshBearTurn = bar.wtRegime === 'BEAR' && bar.ctfWtBars >= 1 && bar.ctfWtBars <= 3;
+  if (
+    freshBearTurn &&
+    (bar.wt1 >= 15 || originWt >= 15) &&
+    bar.wt1 >= -5 &&
+    bar.htfWt1 >= -35 &&
+    bar.htfTsi >= -35
+  ) {
+    return 'BEAR';
+  }
+
+  return null;
+}
+
+function zoneDist(a: OscZone, b: OscZone): number {
+  return Math.abs(OSC_ZONES.indexOf(a) - OSC_ZONES.indexOf(b));
+}
+
+export function formatExplorerRuleSummary(bp: SetupBlueprint): string {
+  return `CTF ${bp.ctfWtZone} (${bp.ctfWtFreshness}) · HTF WT ${bp.htfWtZone}/${bp.htfWtRegime} · TSI ${bp.htfTsiZone}`;
+}
+
+/**
+ * Matches a latest-bar pure oscillator state against a strictly proven blueprint (N >= 20 && OOS >= 6).
+ */
+export function scoreExplorerBlueprintMatch(bp: SetupBlueprint, bar: TsiWtBar): number {
+  if (bp.totalSamples < EXPLORER_MIN_SAMPLES || bp.oosSamples < EXPLORER_MIN_OOS_SAMPLES) {
+    return 0;
+  }
+
+  const ctfDist = zoneDist(bar.ctfWtZone, bp.ctfWtZone);
+  if (ctfDist > 1) return 0;
+
+  let matchPts = ctfDist === 0 ? 35 : 22;
+  if (classifyFreshness(bar.ctfWtBars) === bp.ctfWtFreshness) matchPts += 15;
+  if (bar.tsiRegime === bp.ctfTsiRegime) matchPts += 12;
+
+  const htfWtDist = zoneDist(bar.htfWtZone, bp.htfWtZone);
+  if (htfWtDist === 0) matchPts += 16;
+  else if (htfWtDist === 1) matchPts += 8;
+
+  if (bar.htfWtRegime === bp.htfWtRegime) matchPts += 8;
+
+  const htfTsiDist = zoneDist(bar.htfTsiZone, bp.htfTsiZone);
+  if (htfTsiDist === 0) matchPts += 10;
+  else if (htfTsiDist === 1) matchPts += 5;
+
+  if (bar.htfTsiRegime === bp.htfTsiRegime) matchPts += 6;
+
+  return r2(matchPts * 0.5 + bp.score * 0.5);
+}
+
+function snapToMtfSlot(tf: CandleTf, snap: OscSnapshot | null): MtfTfSlot {
+  if (!snap || !Number.isFinite(snap.wt1)) {
+    return {
+      tf,
+      wt1: 0,
+      wt2: 0,
+      wtRegime: 'NEUTRAL',
+      wtBars: 0,
+      tsi: 0,
+      tsiSig: 0,
+      tsiRegime: 'NEUTRAL',
+      tsiBars: 0,
+      tsiSpreadNarrowing: false,
+      available: false,
+    };
+  }
+  return {
+    tf,
+    wt1: r2(snap.wt1),
+    wt2: r2(snap.wt2),
+    wtRegime: snap.wtRegime,
+    wtBars: snap.wtBars,
+    tsi: r2(snap.scaledTsi),
+    tsiSig: r2(snap.scaledTsiSig),
+    tsiRegime: snap.tsiRegime,
+    tsiBars: snap.tsiBars,
+    tsiSpreadNarrowing: false,
+    available: true,
+  };
+}
+
+/**
+ * Evaluates a symbol strictly on its latest candle (lastBar) for Backtest Explorer / Live Alerts:
+ * - Fresh 1..3b WT cross from <= -15 (Bull) or >= +15 (Bear)
+ * - HARD BLOCKS Bull if 1D WT > +35 OR 1D TSI > +35 OR 1W WT > +35 OR 1W TSI > +35 (and 1M > +35 on 1W)
+ * - HARD BLOCKS Bear if 1D WT < -35 OR 1D TSI < -35 OR 1W WT < -35 OR 1W TSI < -35 (and 1M < -35 on 1W)
+ * - Builds exact live 1W · 1D · 1H · 5m MTF Stack Strip
+ */
+export function evaluateLiveExplorerForSymbol(params: {
+  symbol: string;
+  ctf: ScanTf;
+  candlesByTf: Partial<Record<CandleTf, Candle[]>>;
+  provenBlueprints: SetupBlueprint[];
+}): {
+  pick: LiveReversalAlert | null;
+  blockedByExhaustion: boolean;
+} {
+  const { symbol, ctf, candlesByTf, provenBlueprints } = params;
+  const ctfCandles = candlesByTf[ctf] ?? [];
+  if (ctfCandles.length < 55) return { pick: null, blockedByExhaustion: false };
+
+  const htf1Tf = getMappedHtf1(ctf);
+  const htf1Candles = candlesByTf[htf1Tf] ?? [];
+
+  const series = computePureOscillatorSeries({
+    ctf,
+    ctfCandles,
+    htf1Candles,
+  });
+  if (series.length < 10) return { pick: null, blockedByExhaustion: false };
+
+  const latestBar = series[series.length - 1];
+  const direction = evaluatePureReversalTrigger(latestBar);
+  if (!direction) return { pick: null, blockedByExhaustion: false };
+
+  // Compute causal higher-TF & latest lower-TF snapshots for 1D/1W +/-35 guard + 1W · 1D · 1H · 5m stack
+  const tfRank: Record<CandleTf, number> = { '5m': 1, '60m': 2, '1D': 3, '1W': 4, '1M': 5 };
+  const snaps: Partial<Record<CandleTf, OscSnapshot | null>> = {};
+
+  const higherTfs: CandleTf[] = (['60m', '1D', '1W', '1M'] as CandleTf[]).filter(
+    (tf) => tfRank[tf] > tfRank[ctf] && (candlesByTf[tf]?.length ?? 0) >= 20
+  );
+  const trackers = new Map<CandleTf, CausalHtfTracker>();
+  for (const tf of higherTfs) {
+    trackers.set(tf, new CausalHtfTracker(tf, candlesByTf[tf] ?? []));
+  }
+  const ctfState = new IncrementalTsiWtState();
+  for (let i = 0; i < ctfCandles.length; i++) {
+    const bar = ctfCandles[i];
+    snaps[ctf] = ctfState.commitBar(bar);
+    for (const [tf, tr] of trackers.entries()) {
+      snaps[tf] = tr.step(bar);
+    }
+  }
+  for (const tf of ['5m', '60m', '1D', '1W'] as CandleTf[]) {
+    if (!snaps[tf]) {
+      const list = candlesByTf[tf] ?? [];
+      if (list.length >= 45) {
+        const st = new IncrementalTsiWtState();
+        let last: OscSnapshot | null = null;
+        for (const b of list) last = st.commitBar(b);
+        if (last && Number.isFinite(last.wt1)) snaps[tf] = last;
+      }
+    }
+  }
+
+  const s1D = snaps['1D'] ?? null;
+  const s1W = snaps['1W'] ?? null;
+  const s1M = snaps['1M'] ?? null;
+
+  // STRICT +/-35 EXHAUSTION GUARD ON LATEST CANDLE
   if (direction === 'BULL') {
-    if (smc.chochBull) tags.push('CHoCH');
-    if (smc.pdlSweep) tags.push('PDL Sweep');
-    if (smc.orLoSweep) tags.push('OR-Lo Sweep');
-    if (smc.obTapBull) tags.push('OB Tap');
-    if (smc.fvgTapBull) tags.push('FVG Tap');
-    if (smc.vwapReclaimBull) tags.push('VWAP Reclaim');
+    if (
+      (s1D && Number.isFinite(s1D.wt1) && (s1D.wt1 > 35 || s1D.scaledTsi > 35)) ||
+      (s1W && Number.isFinite(s1W.wt1) && (s1W.wt1 > 35 || s1W.scaledTsi > 35)) ||
+      (ctf === '1W' && s1M && Number.isFinite(s1M.wt1) && (s1M.wt1 > 35 || s1M.scaledTsi > 35))
+    ) {
+      return { pick: null, blockedByExhaustion: true };
+    }
   } else {
-    if (smc.chochBear) tags.push('CHoCH');
-    if (smc.pdhSweep) tags.push('PDH Sweep');
-    if (smc.orHiSweep) tags.push('OR-Hi Sweep');
-    if (smc.obTapBear) tags.push('OB Tap');
-    if (smc.fvgTapBear) tags.push('FVG Tap');
-    if (smc.vwapReclaimBear) tags.push('VWAP Reject');
+    if (
+      (s1D && Number.isFinite(s1D.wt1) && (s1D.wt1 < -35 || s1D.scaledTsi < -35)) ||
+      (s1W && Number.isFinite(s1W.wt1) && (s1W.wt1 < -35 || s1W.scaledTsi < -35)) ||
+      (ctf === '1W' && s1M && Number.isFinite(s1M.wt1) && (s1M.wt1 < -35 || s1M.scaledTsi < -35))
+    ) {
+      return { pick: null, blockedByExhaustion: true };
+    }
   }
-  return tags;
+
+  // Strictly match against proven blueprints (N >= 20 && OOS >= 6)
+  const provenPool = provenBlueprints.filter(
+    (bp) =>
+      bp.direction === direction &&
+      bp.totalSamples >= EXPLORER_MIN_SAMPLES &&
+      bp.oosSamples >= EXPLORER_MIN_OOS_SAMPLES
+  );
+  if (provenPool.length === 0) return { pick: null, blockedByExhaustion: false };
+
+  let bestBp: SetupBlueprint | null = null;
+  let bestMatch = 0;
+  for (const bp of provenPool) {
+    const m = scoreExplorerBlueprintMatch(bp, latestBar);
+    if (m > bestMatch) {
+      bestMatch = m;
+      bestBp = bp;
+    }
+  }
+  if (!bestBp) return { pick: null, blockedByExhaustion: false };
+
+  const mtfStack: MtfTfSlot[] = (['1W', '1D', '60m', '5m'] as CandleTf[]).map((tf) =>
+    snapToMtfSlot(tf, snaps[tf] ?? null)
+  );
+  const freshnessBonus = latestBar.ctfWtBars === 1 ? 6 : latestBar.ctfWtBars === 2 ? 3 : 0;
+  const liveScore = Math.round(clamp(bestBp.score * 0.75 + bestMatch * 0.25 + freshnessBonus, 0, 100));
+  const includeTime = ctf === '5m' || ctf === '60m';
+
+  return {
+    blockedByExhaustion: false,
+    pick: {
+      id: `${symbol}_${ctf}_${direction}_${latestBar.time}`,
+      source: 'explorer',
+      mtfStack,
+      symbol,
+      timeframe: ctf,
+      direction,
+      setupRank: 0,
+      setupScore: liveScore,
+      setupId: bestBp.id,
+      triggerTime: latestBar.time,
+      triggerTimeIst: formatIstTimestamp(latestBar.time, includeTime),
+      ltp: r2(latestBar.close),
+      ctfWt1: latestBar.wt1,
+      ctfWt2: latestBar.wt2,
+      ctfWtRegime: latestBar.wtRegime,
+      ctfWtBars: latestBar.ctfWtBars,
+      ctfWtZone: latestBar.ctfWtZone,
+      ctfTsi: latestBar.scaledTsi,
+      ctfTsiSig: latestBar.scaledTsiSig,
+      ctfTsiRegime: latestBar.tsiRegime,
+      ctfTsiBars: latestBar.ctfTsiBars,
+      ctfTsiZone: latestBar.ctfTsiZone,
+      htfWt1: latestBar.htfWt1,
+      htfWt2: latestBar.htfWt2,
+      htfWtRegime: latestBar.htfWtRegime,
+      htfWtBars: latestBar.htfWtBars,
+      htfWtSlope: latestBar.htfWtSlope,
+      htfWtZone: latestBar.htfWtZone,
+      htfTsi: latestBar.htfTsi,
+      htfTsiSig: latestBar.htfTsiSig,
+      htfTsiRegime: latestBar.htfTsiRegime,
+      htfTsiBars: latestBar.htfTsiBars,
+      htfTsiSlope: latestBar.htfTsiSlope,
+      htfTsiZone: latestBar.htfTsiZone,
+      matchedRuleSummary: formatExplorerRuleSummary(bestBp),
+      proof: {
+        oosWinRate: bestBp.oosWinRate,
+        oosProfitFactor: bestBp.oosProfitFactor,
+        oosAvgMovePct: bestBp.oosAvgMovePct,
+        oosAvgMfePct: bestBp.oosAvgMfePct,
+        oosAvgMaePct: bestBp.oosAvgMaePct,
+        totalSamples: bestBp.totalSamples,
+        oosSamples: bestBp.oosSamples,
+        meetsMinSamples: true,
+      },
+    },
+  };
 }
 
-function primarySmcLabel(tags: string[]): string {
-  if (!tags.length) return 'No SMC Filter';
-  if (tags.includes('CHoCH') && (tags.includes('PDL Sweep') || tags.includes('PDH Sweep'))) {
-    return 'CHoCH + Sweep';
-  }
-  if (tags.includes('CHoCH')) return 'CHoCH';
-  if (tags.includes('PDL Sweep') || tags.includes('PDH Sweep')) return 'PDL/PDH Sweep';
-  if (tags.includes('OR-Lo Sweep') || tags.includes('OR-Hi Sweep')) return 'OR Sweep';
-  if (tags.includes('OB Tap') || tags.includes('FVG Tap')) return 'OB/FVG Tap';
-  if (tags.includes('VWAP Reclaim') || tags.includes('VWAP Reject')) return 'VWAP Reclaim';
-  return tags[0];
+function isSwingTf(tf: ScanTf): boolean {
+  return tf === '1D' || tf === '1W';
 }
 
-interface RawTradeRecord extends BacktestTrade {
-  htfWtAligned: boolean;
-  htfTsiWidening: boolean;
-  specificTsiAligned: boolean | null;
-  smcGroup: string;
+function moveScaleForTf(tf: ScanTf): number {
+  switch (tf) {
+    case '5m':
+      return 1.2;
+    case '60m':
+      return 2.6;
+    case '1D':
+      return 6.0;
+    case '1W':
+      return 12.0;
+  }
+}
+
+function computeSetupScore(params: {
+  tf: ScanTf;
+  oosWinRate: number;
+  oosAvgMovePct: number;
+  oosProfitFactor: number;
+  htfCorr: number;
+  totalSamples: number;
+}): number {
+  const winPts = clamp((params.oosWinRate - 32) / 40, 0, 1) * 32;
+  const moveScale = moveScaleForTf(params.tf);
+  const movePts = clamp((params.oosAvgMovePct + moveScale * 0.15) / (moveScale * 1.15), 0, 1) * 22;
+  const pfPts = clamp((params.oosProfitFactor - 0.7) / 2.2, 0, 1) * 20;
+  const corrPts = clamp((params.htfCorr + 0.15) / 0.65, 0, 1) * 10;
+  const samplePts =
+    params.totalSamples >= 20
+      ? 13 + clamp((params.totalSamples - 20) / 40, 0, 1) * 3
+      : (params.totalSamples / 20) * 10;
+
+  return Math.round(clamp(winPts + movePts + pfPts + corrPts + samplePts, 0, 100));
+}
+
+function computeStats(trades: BacktestTrade[]) {
+  const n = trades.length;
+  if (n === 0) {
+    return {
+      winRate: 0,
+      profitFactor: 0,
+      expectancyR: 0,
+      avgMovePct: 0,
+      avgMfePct: 0,
+      avgMaePct: 0,
+      avgRet6: 0,
+      avgRet12: 0,
+      avgRet24: 0,
+    };
+  }
+  let wins = 0;
+  let grossWin = 0;
+  let grossLoss = 0;
+  let sumR = 0;
+  let sumPct = 0;
+  let sumMfe = 0;
+  let sumMae = 0;
+  let sum6 = 0;
+  let sum12 = 0;
+  let sum24 = 0;
+
+  for (const t of trades) {
+    if (t.netPct > 0) {
+      wins++;
+      grossWin += t.netPct;
+    } else {
+      grossLoss += Math.abs(t.netPct);
+    }
+    sumR += t.rMultiple;
+    sumPct += t.netPct;
+    sumMfe += t.mfePct;
+    sumMae += t.maePct;
+    sum6 += t.ret6Pct;
+    sum12 += t.ret12Pct;
+    sum24 += t.ret24Pct;
+  }
+
+  const pf = grossLoss > 1e-6 ? grossWin / grossLoss : grossWin > 0 ? 5.0 : 0;
+  return {
+    winRate: r2((wins / n) * 100),
+    profitFactor: r2(Math.min(pf, 9.99)),
+    expectancyR: r2(sumR / n),
+    avgMovePct: r2(sumPct / n),
+    avgMfePct: r2(sumMfe / n),
+    avgMaePct: r2(sumMae / n),
+    avgRet6: r2(sum6 / n),
+    avgRet12: r2(sum12 / n),
+    avgRet24: r2(sum24 / n),
+  };
+}
+
+function buildHeatmap5x5(trades: BacktestTrade[], direction: SignalDirection): HeatmapCell[] {
+  const dirTrades = trades.filter((t) => t.direction === direction);
+  const map = new Map<string, BacktestTrade[]>();
+  for (const t of dirTrades) {
+    const key = `${t.htfWtZone}|${t.htfTsiZone}`;
+    const arr = map.get(key);
+    if (arr) arr.push(t);
+    else map.set(key, [t]);
+  }
+
+  const cells: HeatmapCell[] = [];
+  for (const htfWtZone of OSC_ZONES) {
+    for (const htfTsiZone of OSC_ZONES) {
+      const list = map.get(`${htfWtZone}|${htfTsiZone}`) || [];
+      const st = computeStats(list);
+      cells.push({
+        htfWtZone,
+        htfTsiZone,
+        direction,
+        samples: list.length,
+        lowConfidence: list.length < 15,
+        winRate: st.winRate,
+        avgMovePct: st.avgMovePct,
+        avgMfePct: st.avgMfePct,
+        profitFactor: st.profitFactor,
+      });
+    }
+  }
+  return cells;
+}
+
+function modeValue<T>(items: T[], fallback: T): T {
+  if (!items.length) return fallback;
+  const counts = new Map<T, number>();
+  for (const x of items) {
+    counts.set(x, (counts.get(x) ?? 0) + 1);
+  }
+  let best = fallback;
+  let bestCnt = -1;
+  for (const [k, v] of counts.entries()) {
+    if (v > bestCnt) {
+      bestCnt = v;
+      best = k;
+    }
+  }
+  return best;
+}
+
+function buildTop20Blueprints(
+  trades: BacktestTrade[],
+  direction: SignalDirection,
+  config: BacktestConfig
+): { proven: SetupBlueprint[]; rulesTested: number } {
+  const dirTrades = trades.filter((t) => t.direction === direction);
+  if (dirTrades.length === 0) return { proven: [], rulesTested: 0 };
+
+  interface GroupBucket {
+    signature: string;
+    tier: 'FINE' | 'MACRO';
+    ctfWtZone: OscZone;
+    ctfWtFreshness: FreshnessBucket;
+    ctfTsiZone: OscZone;
+    ctfTsiRegime: OscRegime;
+    ctfTsiFreshness: FreshnessBucket;
+    htfWtZone: OscZone;
+    htfWtRegime: OscRegime;
+    htfWtFreshness: FreshnessBucket;
+    htfTsiZone: OscZone;
+    htfTsiRegime: OscRegime;
+    htfTsiFreshness: FreshnessBucket;
+    trades: BacktestTrade[];
+  }
+
+  const groups = new Map<string, GroupBucket>();
+
+  const pushGroup = (sig: string, meta: Omit<GroupBucket, 'signature' | 'trades'>, t: BacktestTrade) => {
+    const existing = groups.get(sig);
+    if (existing) existing.trades.push(t);
+    else groups.set(sig, { signature: sig, ...meta, trades: [t] });
+  };
+
+  for (const t of dirTrades) {
+    const ctfWtF = classifyFreshness(t.ctfWtBars);
+    const ctfTsiF = classifyFreshness(t.ctfTsiBars);
+    const htfWtF = classifyFreshness(t.htfWtBars);
+    const htfTsiF = classifyFreshness(t.htfTsiBars);
+
+    // Fine pure-oscillator group: full 4-way matrix (CTF WT + CTF TSI + HTF WT + HTF TSI zones/regimes/freshness)
+    const sigFine = [
+      'F',
+      t.ctfWtZone,
+      ctfWtF,
+      t.ctfTsiZone,
+      t.ctfTsiRegime,
+      t.htfWtZone,
+      t.htfWtRegime,
+      htfWtF,
+      t.htfTsiZone,
+      t.htfTsiRegime,
+    ].join('|');
+
+    pushGroup(
+      sigFine,
+      {
+        tier: 'FINE',
+        ctfWtZone: t.ctfWtZone,
+        ctfWtFreshness: ctfWtF,
+        ctfTsiZone: t.ctfTsiZone,
+        ctfTsiRegime: t.ctfTsiRegime,
+        ctfTsiFreshness: ctfTsiF,
+        htfWtZone: t.htfWtZone,
+        htfWtRegime: t.htfWtRegime,
+        htfWtFreshness: htfWtF,
+        htfTsiZone: t.htfTsiZone,
+        htfTsiRegime: t.htfTsiRegime,
+        htfTsiFreshness: htfTsiF,
+      },
+      t
+    );
+
+    // Macro high-sample group (ensures strong N >= 20 setups emerge reliably)
+    const sigMacro = [
+      'M',
+      t.ctfWtZone,
+      ctfWtF,
+      t.ctfTsiRegime,
+      t.htfWtZone,
+      t.htfWtRegime,
+      t.htfTsiZone,
+      t.htfTsiRegime,
+    ].join('|');
+
+    pushGroup(
+      sigMacro,
+      {
+        tier: 'MACRO',
+        ctfWtZone: t.ctfWtZone,
+        ctfWtFreshness: ctfWtF,
+        ctfTsiZone: t.ctfTsiZone,
+        ctfTsiRegime: t.ctfTsiRegime,
+        ctfTsiFreshness: ctfTsiF,
+        htfWtZone: t.htfWtZone,
+        htfWtRegime: t.htfWtRegime,
+        htfWtFreshness: htfWtF,
+        htfTsiZone: t.htfTsiZone,
+        htfTsiRegime: t.htfTsiRegime,
+        htfTsiFreshness: htfTsiF,
+      },
+      t
+    );
+  }
+
+  const candidates: { bp: SetupBlueprint; dedupeKey: string }[] = [];
+
+  for (const g of groups.values()) {
+    const isTrades = g.trades.filter((t) => t.split === 'IS');
+    const oosTrades = g.trades.filter((t) => t.split === 'OOS');
+    // STRICT PROVEN RULE GATE: Never rank N < 20 or OOS < 6 flukes
+    if (g.trades.length < EXPLORER_MIN_SAMPLES || oosTrades.length < EXPLORER_MIN_OOS_SAMPLES) {
+      continue;
+    }
+
+    const isSt = computeStats(isTrades);
+    const oosSt = computeStats(oosTrades);
+    const allSt = computeStats(g.trades);
+
+    const htfVec = g.trades.map((tr) =>
+      direction === 'BULL' ? -(tr.htfWt1 + tr.htfTsi) / 2 : (tr.htfWt1 + tr.htfTsi) / 2
+    );
+    const moveVec = g.trades.map((tr) => tr.netPct);
+    const htfCorr = pearsonCorrelation(htfVec, moveVec);
+
+    const score = computeSetupScore({
+      tf: config.timeframe,
+      oosWinRate: oosSt.winRate,
+      oosAvgMovePct: oosSt.avgMovePct,
+      oosProfitFactor: oosSt.profitFactor,
+      htfCorr,
+      totalSamples: g.trades.length,
+    });
+
+    const avg = (arr: number[]) => (arr.length ? r2(arr.reduce((a, b) => a + b, 0) / arr.length) : 0);
+
+    const dominantCtfTsiZone = modeValue(
+      g.trades.map((t) => t.ctfTsiZone),
+      g.ctfTsiZone
+    );
+    const dominantCtfTsiF = modeValue(
+      g.trades.map((t) => classifyFreshness(t.ctfTsiBars)),
+      g.ctfTsiFreshness
+    );
+    const dominantHtfWtF = modeValue(
+      g.trades.map((t) => classifyFreshness(t.htfWtBars)),
+      g.htfWtFreshness
+    );
+    const dominantHtfTsiF = modeValue(
+      g.trades.map((t) => classifyFreshness(t.htfTsiBars)),
+      g.htfTsiFreshness
+    );
+
+    const dedupeKey = `${g.ctfWtZone}|${g.ctfWtFreshness}|${g.ctfTsiRegime}|${g.htfWtZone}|${g.htfWtRegime}|${g.htfTsiZone}|${g.htfTsiRegime}`;
+
+    candidates.push({
+      dedupeKey,
+      bp: {
+        id: `${direction.toLowerCase()}_${crypto.createHash('md5').update(g.signature).digest('hex').slice(0, 8)}`,
+        rank: 0,
+        score,
+        direction,
+        timeframe: config.timeframe,
+        watchlist: config.watchlist,
+        ctfWtZone: g.ctfWtZone,
+        ctfWtFreshness: g.ctfWtFreshness,
+        ctfTsiZone: dominantCtfTsiZone,
+        ctfTsiRegime: g.ctfTsiRegime,
+        ctfTsiFreshness: dominantCtfTsiF,
+        htfWtZone: g.htfWtZone,
+        htfWtRegime: g.htfWtRegime,
+        htfWtFreshness: g.tier === 'FINE' ? g.htfWtFreshness : dominantHtfWtF,
+        htfTsiZone: g.htfTsiZone,
+        htfTsiRegime: g.htfTsiRegime,
+        htfTsiFreshness: dominantHtfTsiF,
+        avgCtfWt: avg(g.trades.map((t) => t.ctfWt1)),
+        avgCtfWtBars: Math.max(1, Math.round(avg(g.trades.map((t) => t.ctfWtBars)))),
+        avgCtfTsi: avg(g.trades.map((t) => t.ctfTsi)),
+        avgHtfWt: avg(g.trades.map((t) => t.htfWt1)),
+        avgHtfWtBars: Math.max(1, Math.round(avg(g.trades.map((t) => t.htfWtBars)))),
+        avgHtfTsi: avg(g.trades.map((t) => t.htfTsi)),
+        avgHtfTsiBars: Math.max(1, Math.round(avg(g.trades.map((t) => t.htfTsiBars)))),
+        totalSamples: g.trades.length,
+        isSamples: isTrades.length,
+        oosSamples: oosTrades.length,
+        meetsMinSamples: true,
+        oosWinRate: oosSt.winRate,
+        oosProfitFactor: oosSt.profitFactor,
+        oosExpectancyR: oosSt.expectancyR,
+        oosAvgMovePct: oosSt.avgMovePct,
+        oosAvgMfePct: oosSt.avgMfePct,
+        oosAvgMaePct: oosSt.avgMaePct,
+        isWinRate: isSt.winRate,
+        avgRet6Pct: allSt.avgRet6,
+        avgRet12Pct: allSt.avgRet12,
+        avgRet24Pct: allSt.avgRet24,
+        htfPositionCorr: htfCorr,
+        sampleSymbols: [],
+      },
+    });
+  }
+
+  candidates.sort((a, b) => {
+    if (b.bp.score !== a.bp.score) return b.bp.score - a.bp.score;
+    if (b.bp.oosWinRate !== a.bp.oosWinRate) return b.bp.oosWinRate - a.bp.oosWinRate;
+    return b.bp.totalSamples - a.bp.totalSamples;
+  });
+
+  const selected: SetupBlueprint[] = [];
+  const seen = new Set<string>();
+  for (const c of candidates) {
+    if (selected.length >= 20) break;
+    if (seen.has(c.dedupeKey)) continue;
+    seen.add(c.dedupeKey);
+    selected.push({ ...c.bp, rank: selected.length + 1 });
+  }
+  return { proven: selected, rulesTested: groups.size };
+}
+
+function simulateSymbol(
+  symbol: string,
+  config: BacktestConfig,
+  ctfCandles: Candle[],
+  htf1Candles: Candle[]
+): { trades: BacktestTrade[]; barsScanned: number } {
+  const minBars = 55;
+  if (ctfCandles.length < minBars) return { trades: [], barsScanned: 0 };
+
+  const cutoffSec = Math.floor(Date.now() / 1000) - config.lookbackDays * 86400;
+  const series = computePureOscillatorSeries({
+    ctf: config.timeframe,
+    ctfCandles,
+    htf1Candles,
+  });
+  if (series.length < 15) return { trades: [], barsScanned: 0 };
+
+  const atrPctArr = computeAtr14Pct(ctfCandles);
+  const idxByTime = new Map<number, number>();
+  for (let i = 0; i < ctfCandles.length; i++) {
+    idxByTime.set(ctfCandles[i].time, i);
+  }
+
+  const swing = isSwingTf(config.timeframe);
+  const includeTime = !swing;
+  const costFrac = Math.max(0, config.costBps) / 10000;
+  const holdBars = swing ? 10 : 12;
+  const maxScanHorizon = swing ? 20 : 24;
+
+  const trades: BacktestTrade[] = [];
+  let barsScanned = 0;
+
+  // Strict 1-event-per-cross-cycle deduplication per direction
+  let bullCycleLocked = false;
+  let bearCycleLocked = false;
+  let lastBullIdx = -999;
+  let lastBearIdx = -999;
+
+  for (let b = 0; b < series.length; b++) {
+    const ind: TsiWtBar = series[b];
+    const cIdx = idxByTime.get(ind.time);
+    if (cIdx == null || cIdx < 14 || cIdx >= ctfCandles.length - 4) continue;
+
+    // Unlock cycle only once BOTH oscillators leave the prior reversal cross regime
+    if (bullCycleLocked && ind.wtRegime !== 'BULL' && ind.tsiRegime !== 'BULL') {
+      bullCycleLocked = false;
+    }
+    if (bearCycleLocked && ind.wtRegime !== 'BEAR' && ind.tsiRegime !== 'BEAR') {
+      bearCycleLocked = false;
+    }
+
+    if (ind.time < cutoffSec) continue;
+    barsScanned++;
+
+    const direction = evaluatePureReversalTrigger(ind);
+    if (!direction) continue;
+
+    if (direction === 'BULL') {
+      if (bullCycleLocked || cIdx - lastBullIdx < 6) continue;
+      bullCycleLocked = true;
+      lastBullIdx = cIdx;
+    } else {
+      if (bearCycleLocked || cIdx - lastBearIdx < 6) continue;
+      bearCycleLocked = true;
+      lastBearIdx = cIdx;
+    }
+
+    const entryIdx = config.entryMode === 'next_open' ? cIdx + 1 : cIdx;
+    const entryBar = ctfCandles[entryIdx];
+    const entryPrice = config.entryMode === 'next_open' ? entryBar.open : entryBar.close;
+    if (!Number.isFinite(entryPrice) || entryPrice <= 0) continue;
+
+    const maxRiskCap = swing ? 8.0 : 2.2;
+    const minRiskFloor = swing ? 1.2 : 0.35;
+    const riskPct = clamp(atrPctArr[cIdx] * 1.25, minRiskFloor, maxRiskCap);
+
+    const stopPrice =
+      direction === 'BULL' ? entryPrice * (1 - riskPct / 100) : entryPrice * (1 + riskPct / 100);
+    const targetPrice =
+      direction === 'BULL'
+        ? entryPrice * (1 + (riskPct * 2.4) / 100)
+        : entryPrice * (1 - (riskPct * 2.4) / 100);
+
+    const entryDay = getIstDateKey(entryBar.time);
+    const maxExitIdx = Math.min(ctfCandles.length - 1, entryIdx + maxScanHorizon);
+
+    let mfePct = 0;
+    let maePct = 0;
+    let exitIdx = Math.min(ctfCandles.length - 1, entryIdx + holdBars);
+    let exitPrice = ctfCandles[exitIdx].close;
+    let exited = false;
+
+    for (let k = entryIdx; k <= maxExitIdx; k++) {
+      const ck = ctfCandles[k];
+      const sameDay = getIstDateKey(ck.time) === entryDay;
+
+      const favPct =
+        direction === 'BULL'
+          ? ((ck.high - entryPrice) / entryPrice) * 100
+          : ((entryPrice - ck.low) / entryPrice) * 100;
+      const advPct =
+        direction === 'BULL'
+          ? ((entryPrice - ck.low) / entryPrice) * 100
+          : ((ck.high - entryPrice) / entryPrice) * 100;
+
+      if (k <= entryIdx + holdBars) {
+        if (favPct > mfePct) mfePct = favPct;
+        if (advPct > maePct) maePct = advPct;
+      }
+
+      if (!exited && k > entryIdx) {
+        if (direction === 'BULL') {
+          if (ck.low <= stopPrice) {
+            exitIdx = k;
+            exitPrice = stopPrice;
+            exited = true;
+          } else if (ck.high >= targetPrice) {
+            exitIdx = k;
+            exitPrice = targetPrice;
+            exited = true;
+          } else if (!swing && config.timeframe !== '60m' && !sameDay) {
+            exitIdx = Math.max(entryIdx, k - 1);
+            exitPrice = ctfCandles[exitIdx].close;
+            exited = true;
+          } else if (k === entryIdx + holdBars) {
+            exitIdx = k;
+            exitPrice = ck.close;
+            exited = true;
+          }
+        } else {
+          if (ck.high >= stopPrice) {
+            exitIdx = k;
+            exitPrice = stopPrice;
+            exited = true;
+          } else if (ck.low <= targetPrice) {
+            exitIdx = k;
+            exitPrice = targetPrice;
+            exited = true;
+          } else if (!swing && config.timeframe !== '60m' && !sameDay) {
+            exitIdx = Math.max(entryIdx, k - 1);
+            exitPrice = ctfCandles[exitIdx].close;
+            exited = true;
+          } else if (k === entryIdx + holdBars) {
+            exitIdx = k;
+            exitPrice = ck.close;
+            exited = true;
+          }
+        }
+      }
+    }
+
+    const rawRetPct =
+      direction === 'BULL'
+        ? ((exitPrice - entryPrice) / entryPrice) * 100
+        : ((entryPrice - exitPrice) / entryPrice) * 100;
+    const netPct = rawRetPct - costFrac * 100;
+    const rMultiple = netPct / riskPct;
+
+    const calcHorizon = (offset: number) => {
+      const hi = Math.min(ctfCandles.length - 1, entryIdx + offset);
+      const px = ctfCandles[hi].close;
+      const raw =
+        direction === 'BULL'
+          ? ((px - entryPrice) / entryPrice) * 100
+          : ((entryPrice - px) / entryPrice) * 100;
+      return r2(raw - costFrac * 100);
+    };
+
+    trades.push({
+      id: `${symbol}_${ind.time}_${direction}`,
+      symbol,
+      timeframe: config.timeframe,
+      direction,
+      setupId: '',
+      setupScore: 0,
+      split: 'IS',
+      signalTime: ind.time,
+      signalTimeIst: formatIstTimestamp(ind.time, includeTime),
+      entryTime: entryBar.time,
+      entryPrice: r2(entryPrice),
+      exitTime: ctfCandles[exitIdx].time,
+      exitPrice: r2(exitPrice),
+      netPct: r2(netPct),
+      rMultiple: r2(rMultiple),
+      mfePct: r2(mfePct),
+      maePct: r2(maePct),
+      ret6Pct: calcHorizon(6),
+      ret12Pct: calcHorizon(12),
+      ret24Pct: calcHorizon(24),
+      ctfWt1: ind.wt1,
+      ctfWt2: ind.wt2,
+      ctfWtRegime: ind.wtRegime,
+      ctfWtBars: ind.ctfWtBars,
+      ctfWtZone: ind.ctfWtZone,
+      ctfTsi: ind.scaledTsi,
+      ctfTsiRegime: ind.tsiRegime,
+      ctfTsiBars: ind.ctfTsiBars,
+      ctfTsiZone: ind.ctfTsiZone,
+      htfWt1: ind.htfWt1,
+      htfWtRegime: ind.htfWtRegime,
+      htfWtBars: ind.htfWtBars,
+      htfWtZone: ind.htfWtZone,
+      htfTsi: ind.htfTsi,
+      htfTsiRegime: ind.htfTsiRegime,
+      htfTsiBars: ind.htfTsiBars,
+      htfTsiZone: ind.htfTsiZone,
+    });
+  }
+
+  return { trades, barsScanned };
 }
 
 let progressState: BacktestProgress = {
   running: false,
   runId: null,
-  watchlist: 'nifty50',
+  watchlist: 'fno',
   timeframe: '5m',
   totalSymbols: 0,
   processedSymbols: 0,
   currentSymbol: null,
   tradesFound: 0,
   stage: 'idle',
-  message: 'Ready to run reversal discovery scan',
+  message: 'Ready to run pure reversal correlation scan',
   startedAt: null,
   finishedAt: null,
 };
 
 let latestResultCache: BacktestRunResult | null = null;
+let activeBacktestRunId: string | null = null;
 
 export function getBacktestProgress(): BacktestProgress {
   return { ...progressState };
@@ -210,591 +991,56 @@ export function getCachedOrPersistedBacktest(
   return latestResultCache;
 }
 
-function computeStats(trades: RawTradeRecord[]) {
-  const n = trades.length;
-  if (n === 0) {
-    return {
-      winRate: 0,
-      profitFactor: 0,
-      expectancyR: 0,
-      avgMovePct: 0,
-      avgMfePct: 0,
-      avgMaePct: 0,
-      avgRet6: 0,
-      avgRet12: 0,
-      avgRet24: 0,
-      avgRetEod: 0,
-    };
-  }
-  let wins = 0;
-  let grossWin = 0;
-  let grossLoss = 0;
-  let sumR = 0;
-  let sumPct = 0;
-  let sumMfe = 0;
-  let sumMae = 0;
-  let sum6 = 0;
-  let sum12 = 0;
-  let sum24 = 0;
-  let sumEod = 0;
+export function startReversalBacktestAsync(config: BacktestConfig): BacktestProgress {
+  const runId = `bt_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+  activeBacktestRunId = runId;
+  const allWatchlistSyms = config.watchlist === 'all' ? [] : getWatchlistSymbols(config.watchlist);
+  const estTotal =
+    config.maxSymbols && config.maxSymbols > 0
+      ? Math.min(allWatchlistSyms.length || config.maxSymbols, config.maxSymbols)
+      : allWatchlistSyms.length;
 
-  for (const t of trades) {
-    if (t.netPct > 0) {
-      wins++;
-      grossWin += t.netPct;
-    } else {
-      grossLoss += Math.abs(t.netPct);
-    }
-    sumR += t.rMultiple;
-    sumPct += t.netPct;
-    sumMfe += t.mfePct;
-    sumMae += t.maePct;
-    sum6 += t.ret6Pct;
-    sum12 += t.ret12Pct;
-    sum24 += t.ret24Pct;
-    sumEod += t.retEodPct;
-  }
-
-  const pf = grossLoss > 1e-6 ? grossWin / grossLoss : grossWin > 0 ? 5.0 : 0;
-  return {
-    winRate: r2((wins / n) * 100),
-    profitFactor: r2(Math.min(pf, 9.99)),
-    expectancyR: r2(sumR / n),
-    avgMovePct: r2(sumPct / n),
-    avgMfePct: r2(sumMfe / n),
-    avgMaePct: r2(sumMae / n),
-    avgRet6: r2(sum6 / n),
-    avgRet12: r2(sum12 / n),
-    avgRet24: r2(sum24 / n),
-    avgRetEod: r2(sumEod / n),
-  };
-}
-
-function buildHeatmap(trades: RawTradeRecord[], direction: SignalDirection): HeatmapCell[] {
-  const dirTrades = trades.filter((t) => t.direction === direction);
-  const map = new Map<string, RawTradeRecord[]>();
-  for (const t of dirTrades) {
-    const key = `${t.htfWtBucket}|${t.htfTsiBucket}`;
-    const arr = map.get(key);
-    if (arr) arr.push(t);
-    else map.set(key, [t]);
-  }
-
-  const cells: HeatmapCell[] = [];
-  for (const htfWtBucket of WT_BUCKETS) {
-    for (const htfTsiBucket of WT_BUCKETS) {
-      const list = map.get(`${htfWtBucket}|${htfTsiBucket}`) || [];
-      if (list.length === 0) continue;
-      const st = computeStats(list);
-      cells.push({
-        htfWtBucket,
-        htfTsiBucket,
-        direction,
-        samples: list.length,
-        winRate: st.winRate,
-        avgMfePct: st.avgMfePct,
-        avgNetPct: st.avgMovePct,
-        profitFactor: st.profitFactor,
-      });
-    }
-  }
-  return cells;
-}
-
-function formatTriggerDisplay(trigger: SignalLabel): string {
-  return trigger.replace(/_BULL|_BEAR|_UP|_DN/g, (m) => {
-    if (m === '_UP') return ' Up';
-    if (m === '_DN') return ' Dn';
-    return '';
-  });
-}
-
-function buildTop20Blueprints(
-  trades: RawTradeRecord[],
-  direction: SignalDirection,
-  config: BacktestConfig
-): SetupBlueprint[] {
-  const dirTrades = trades.filter((t) => t.direction === direction);
-  if (dirTrades.length === 0) return [];
-
-  interface CandidateGroup {
-    signature: string;
-    trigger: SignalLabel;
-    ctfWtBucket: WtBucket;
-    htfWtBucket: WtBucket;
-    htfWtAligned: boolean;
-    htfActiveState: HtfActiveState | 'ANY';
-    htfTsiBucket: WtBucket;
-    htfTsiAligned: boolean;
-    htfTsiWidening: boolean | null;
-    specificTsiAligned: boolean | null;
-    smcConfluence: string;
-    trades: RawTradeRecord[];
-  }
-
-  const groups = new Map<string, CandidateGroup>();
-
-  const addTradeToGroup = (sig: string, meta: Omit<CandidateGroup, 'signature' | 'trades'>, t: RawTradeRecord) => {
-    const g = groups.get(sig);
-    if (g) {
-      g.trades.push(t);
-    } else {
-      groups.set(sig, { signature: sig, ...meta, trades: [t] });
-    }
+  progressState = {
+    running: true,
+    runId,
+    watchlist: config.watchlist,
+    timeframe: config.timeframe,
+    totalSymbols: estTotal,
+    processedSymbols: 0,
+    currentSymbol: null,
+    tradesFound: 0,
+    stage: 'fetching_candles',
+    message: `Preparing ${estTotal || '...'} symbols for ${config.timeframe} reversal scan...`,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
   };
 
-  for (const t of dirTrades) {
-    // Tier A (Granular): Trigger + CTF WT Bucket + HTF WT Bucket + HTF TSI Aligned + SMC
-    const sigA = `A|${t.trigger}|${t.ctfWtBucket}|${t.htfWtBucket}|${t.htfTsiAligned ? 1 : 0}|${t.smcGroup}`;
-    addTradeToGroup(
-      sigA,
-      {
-        trigger: t.trigger,
-        ctfWtBucket: t.ctfWtBucket,
-        htfWtBucket: t.htfWtBucket,
-        htfWtAligned: t.htfWtAligned,
-        htfActiveState: t.htfActiveState,
-        htfTsiBucket: t.htfTsiBucket,
-        htfTsiAligned: t.htfTsiAligned,
-        htfTsiWidening: t.htfTsiWidening,
-        specificTsiAligned: t.specificTsiAligned,
-        smcConfluence: t.smcGroup,
-      },
-      t
-    );
-
-    // Tier B (Core Oscillator Matrix): Trigger + CTF WT Bucket + HTF WT Bucket + HTF TSI Aligned
-    const sigB = `B|${t.trigger}|${t.ctfWtBucket}|${t.htfWtBucket}|${t.htfTsiAligned ? 1 : 0}`;
-    addTradeToGroup(
-      sigB,
-      {
-        trigger: t.trigger,
-        ctfWtBucket: t.ctfWtBucket,
-        htfWtBucket: t.htfWtBucket,
-        htfWtAligned: t.htfWtAligned,
-        htfActiveState: 'ANY',
-        htfTsiBucket: t.htfTsiBucket,
-        htfTsiAligned: t.htfTsiAligned,
-        htfTsiWidening: null,
-        specificTsiAligned: t.specificTsiAligned,
-        smcConfluence: 'Any SMC',
-      },
-      t
-    );
-
-    // Tier C (Broad High-Sample Setup): Trigger + CTF WT Bucket + HTF WT Aligned + HTF TSI Aligned
-    const sigC = `C|${t.trigger}|${t.ctfWtBucket}|${t.htfWtAligned ? 1 : 0}|${t.htfTsiAligned ? 1 : 0}`;
-    addTradeToGroup(
-      sigC,
-      {
-        trigger: t.trigger,
-        ctfWtBucket: t.ctfWtBucket,
-        htfWtBucket: t.htfWtBucket,
-        htfWtAligned: t.htfWtAligned,
-        htfActiveState: 'ANY',
-        htfTsiBucket: t.htfTsiBucket,
-        htfTsiAligned: t.htfTsiAligned,
-        htfTsiWidening: null,
-        specificTsiAligned: null,
-        smcConfluence: 'Any SMC',
-      },
-      t
-    );
-  }
-
-  const scored: { bp: SetupBlueprint; rankScore: number; dedupeKey: string }[] = [];
-
-  for (const g of groups.values()) {
-    const isTrades = g.trades.filter((t) => t.split === 'IS');
-    const oosTrades = g.trades.filter((t) => t.split === 'OOS');
-    if (g.trades.length < 6 || oosTrades.length < 2) continue;
-
-    const isStats = computeStats(isTrades);
-    const oosStats = computeStats(oosTrades);
-    const allStats = computeStats(g.trades);
-
-    // Compute mode HTF TSI bucket & HTF active state for accurate description
-    const tsiBucketCounts = new Map<WtBucket, number>();
-    const stateCounts = new Map<HtfActiveState, number>();
-    for (const tr of g.trades) {
-      tsiBucketCounts.set(tr.htfTsiBucket, (tsiBucketCounts.get(tr.htfTsiBucket) ?? 0) + 1);
-      stateCounts.set(tr.htfActiveState, (stateCounts.get(tr.htfActiveState) ?? 0) + 1);
-    }
-    const dominantHtfTsiBucket =
-      Array.from(tsiBucketCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ?? g.htfTsiBucket;
-    const dominantState =
-      g.htfActiveState !== 'ANY'
-        ? g.htfActiveState
-        : (Array.from(stateCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'ANY');
-
-    // Correlation between HTF WT + HTF TSI composite positioning and net move
-    const htfPosVec = g.trades.map((tr) =>
-      direction === 'BULL' ? -(tr.htfWt1 + tr.htfTsi) / 2 : (tr.htfWt1 + tr.htfTsi) / 2
-    );
-    const retVec = g.trades.map((tr) => tr.mfePct);
-    const corr = pearsonCorrelation(htfPosVec, retVec);
-
-    const meetsMinSamples = g.trades.length >= 30;
-    const trigLabel = formatTriggerDisplay(g.trigger);
-    const htfTsiTag = g.htfTsiAligned ? 'HTF TSI Aligned' : 'HTF TSI Counter';
-    const smcSuffix = g.smcConfluence !== 'Any SMC' && g.smcConfluence !== 'No SMC Filter' ? ` + ${g.smcConfluence}` : '';
-    const name = `${trigLabel} · CTF WT [${g.ctfWtBucket}] · HTF WT [${g.htfWtBucket}] · ${htfTsiTag}${smcSuffix}`;
-
-    // Ranking score strongly prioritizes N >= 30, then Out-of-Sample Expectancy & Profit Factor
-    const sampleBonus = meetsMinSamples ? 10 : Math.min(4, g.trades.length / 10);
-    const pfTerm = Math.log(1 + Math.max(0.05, oosStats.profitFactor));
-    const rankScore = sampleBonus + oosStats.expectancyR * 3.0 + pfTerm * 1.4 + (oosStats.winRate - 50) * 0.04;
-
-    const dedupeKey = `${g.trigger}|${g.ctfWtBucket}|${g.htfWtBucket}|${g.htfTsiAligned ? 1 : 0}|${g.smcConfluence}`;
-
-    scored.push({
-      dedupeKey,
-      rankScore,
-      bp: {
-        id: `${direction.toLowerCase()}_${crypto.createHash('md5').update(g.signature).digest('hex').slice(0, 8)}`,
-        rank: 0,
-        direction,
-        name,
-        timeframe: config.timeframe,
-        watchlist: config.watchlist,
-        trigger: g.trigger,
-        ctfWtBucket: g.ctfWtBucket,
-        htfWtBucket: g.htfWtBucket,
-        htfWtAligned: g.htfWtAligned,
-        htfActiveState: dominantState,
-        htfTsiBucket: dominantHtfTsiBucket,
-        htfTsiAligned: g.htfTsiAligned,
-        htfTsiWidening: g.htfTsiWidening,
-        specificTsiAligned: g.specificTsiAligned,
-        smcConfluence: g.smcConfluence,
-        totalSamples: g.trades.length,
-        isSamples: isTrades.length,
-        oosSamples: oosTrades.length,
-        meetsMinSamples,
-        oosWinRate: oosStats.winRate,
-        oosProfitFactor: oosStats.profitFactor,
-        oosExpectancyR: oosStats.expectancyR,
-        oosAvgMovePct: oosStats.avgMovePct,
-        oosAvgMfePct: oosStats.avgMfePct,
-        oosAvgMaePct: oosStats.avgMaePct,
-        isWinRate: isStats.winRate,
-        isProfitFactor: isStats.profitFactor,
-        isExpectancyR: isStats.expectancyR,
-        avgRet6Pct: allStats.avgRet6,
-        avgRet12Pct: allStats.avgRet12,
-        avgRet24Pct: allStats.avgRet24,
-        avgRetEodPct: allStats.avgRetEod,
-        htfPositionCorr: corr,
-      },
+  setImmediate(() => {
+    executeReversalBacktest(config, runId).catch(() => {
+      // progressState captures error cleanly when active
     });
-  }
-
-  // Sort by rankScore descending, ensuring diversity across trigger/bucket archetypes
-  scored.sort((a, b) => b.rankScore - a.rankScore);
-
-  const selected: SetupBlueprint[] = [];
-  const seenKeys = new Set<string>();
-  const triggerCounts = new Map<SignalLabel, number>();
-
-  for (const item of scored) {
-    if (selected.length >= 20) break;
-    if (seenKeys.has(item.dedupeKey)) continue;
-    const tCnt = triggerCounts.get(item.bp.trigger) ?? 0;
-    // Allow at most 4 variants of the same trigger so Top 20 explores rich combinations
-    if (tCnt >= 4 && scored.length > 25) continue;
-    seenKeys.add(item.dedupeKey);
-    triggerCounts.set(item.bp.trigger, tCnt + 1);
-    selected.push({ ...item.bp, rank: selected.length + 1 });
-  }
-
-  // Fill remaining slots up to 20 if diversity cap left room
-  if (selected.length < 20) {
-    for (const item of scored) {
-      if (selected.length >= 20) break;
-      if (seenKeys.has(item.dedupeKey)) continue;
-      seenKeys.add(item.dedupeKey);
-      selected.push({ ...item.bp, rank: selected.length + 1 });
-    }
-  }
-
-  return selected;
-}
-
-function simulateSymbol(
-  symbol: string,
-  config: BacktestConfig,
-  ctfCandles: Candle[],
-  htf1Candles: Candle[],
-  hhtfCandles: Candle[],
-  candles5m: Candle[],
-  candles15m: Candle[]
-): { trades: RawTradeRecord[]; barsScanned: number } {
-  if (ctfCandles.length < 60) return { trades: [], barsScanned: 0 };
-
-  const cutoffSec = Math.floor(Date.now() / 1000) - config.lookbackDays * 86400;
-  const indicatorSeries = computeTsiWaveTrendSeries({
-    ctf: config.timeframe,
-    ctfCandles,
-    htf1Candles,
-    hhtfCandles,
-    candles5m,
-    candles15m,
   });
-  if (indicatorSeries.length < 30) return { trades: [], barsScanned: 0 };
 
-  const smcMap = computeSmcTimeline(ctfCandles, 2);
-  const atrPctArr = computeAtr14Pct(ctfCandles);
-
-  // Build time -> candle index map
-  const idxByTime = new Map<number, number>();
-  for (let i = 0; i < ctfCandles.length; i++) {
-    idxByTime.set(ctfCandles[i].time, i);
-  }
-
-  const trades: RawTradeRecord[] = [];
-  const lastFiredBarByKey = new Map<string, number>();
-  const costFrac = Math.max(0, config.costBps) / 10000;
-
-  let barsScanned = 0;
-
-  for (let b = 0; b < indicatorSeries.length; b++) {
-    const ind: TsiWtBar = indicatorSeries[b];
-    const cIdx = idxByTime.get(ind.time);
-    if (cIdx == null || cIdx < 14 || cIdx >= ctfCandles.length - 6) continue;
-    if (ind.time < cutoffSec) continue;
-    barsScanned++;
-
-    if (ind.signals.length === 0) continue;
-
-    const cNow = ctfCandles[cIdx];
-    const cPrior8 = ctfCandles[cIdx - 8];
-    const priorMovePct = cPrior8.close > 0 ? ((cNow.close - cPrior8.close) / cPrior8.close) * 100 : 0;
-
-    // Trailing 12-bar swing high/low distance
-    let trailHi = -Infinity;
-    let trailLo = Infinity;
-    for (let k = cIdx - 12; k <= cIdx; k++) {
-      if (ctfCandles[k].high > trailHi) trailHi = ctfCandles[k].high;
-      if (ctfCandles[k].low < trailLo) trailLo = ctfCandles[k].low;
-    }
-    const ddFromHiPct = trailHi > 0 ? ((cNow.close - trailHi) / trailHi) * 100 : 0;
-    const rallyFromLoPct = trailLo > 0 ? ((cNow.close - trailLo) / trailLo) * 100 : 0;
-
-    const smc = smcMap.get(ind.time) ?? null;
-
-    for (const sig of ind.signals) {
-      const isBullSig = BULL_SIGNALS.has(sig);
-      const isBearSig = BEAR_SIGNALS.has(sig);
-      if (!isBullSig && !isBearSig) continue;
-
-      const direction: SignalDirection = isBullSig ? 'BULL' : 'BEAR';
-
-      // Reversal Qualification (filter out mid-trend continuations)
-      let reversalQualifier = '';
-      if (direction === 'BULL') {
-        if (smc?.pdlSweep) reversalQualifier = 'PDL Liquidity Sweep';
-        else if (smc?.orLoSweep) reversalQualifier = 'OR-Low Sweep';
-        else if (priorMovePct <= -0.3) reversalQualifier = `Prior Drop ${r2(priorMovePct)}%`;
-        else if (ddFromHiPct <= -0.55) reversalQualifier = `Swing Pullback ${r2(ddFromHiPct)}%`;
-        else continue;
-      } else {
-        if (smc?.pdhSweep) reversalQualifier = 'PDH Liquidity Sweep';
-        else if (smc?.orHiSweep) reversalQualifier = 'OR-High Sweep';
-        else if (priorMovePct >= 0.3) reversalQualifier = `Prior Run-Up +${r2(priorMovePct)}%`;
-        else if (rallyFromLoPct >= 0.55) reversalQualifier = `Swing Extension +${r2(rallyFromLoPct)}%`;
-        else continue;
-      }
-
-      const dirSmcTags = getDirectionalSmcTags(direction, smc);
-      if (config.requireSmc && dirSmcTags.length === 0) continue;
-
-      // Cooldown per symbol+direction+trigger
-      const coolKey = `${direction}|${sig}`;
-      const prevBar = lastFiredBarByKey.get(coolKey) ?? -999;
-      if (cIdx - prevBar < 6) continue;
-      lastFiredBarByKey.set(coolKey, cIdx);
-
-      // Entry execution (zero lookahead: next bar open or signal bar close)
-      const entryIdx = config.entryMode === 'next_open' ? cIdx + 1 : cIdx;
-      const entryBar = ctfCandles[entryIdx];
-      const entryPrice = config.entryMode === 'next_open' ? entryBar.open : entryBar.close;
-      if (!Number.isFinite(entryPrice) || entryPrice <= 0) continue;
-
-      const riskPct = Math.max(0.35, Math.min(2.0, atrPctArr[cIdx] * 1.15));
-      const stopPrice =
-        direction === 'BULL' ? entryPrice * (1 - riskPct / 100) : entryPrice * (1 + riskPct / 100);
-      const targetPrice =
-        direction === 'BULL'
-          ? entryPrice * (1 + (riskPct * 2.2) / 100)
-          : entryPrice * (1 - (riskPct * 2.2) / 100);
-
-      const entryDay = getIstDateKey(entryBar.time);
-      const maxExitIdx = Math.min(ctfCandles.length - 1, entryIdx + 24);
-
-      let mfePct = 0;
-      let maePct = 0;
-      let exitIdx = Math.min(ctfCandles.length - 1, entryIdx + 12);
-      let exitPrice = ctfCandles[exitIdx].close;
-      let exited = false;
-      let eodIdx = entryIdx;
-
-      for (let k = entryIdx; k <= maxExitIdx; k++) {
-        const ck = ctfCandles[k];
-        const sameDay = getIstDateKey(ck.time) === entryDay;
-        if (sameDay) eodIdx = k;
-
-        const favPct =
-          direction === 'BULL'
-            ? ((ck.high - entryPrice) / entryPrice) * 100
-            : ((entryPrice - ck.low) / entryPrice) * 100;
-        const advPct =
-          direction === 'BULL'
-            ? ((entryPrice - ck.low) / entryPrice) * 100
-            : ((ck.high - entryPrice) / entryPrice) * 100;
-
-        if (k <= entryIdx + 12) {
-          if (favPct > mfePct) mfePct = favPct;
-          if (advPct > maePct) maePct = advPct;
-        }
-
-        if (!exited && k > entryIdx) {
-          if (direction === 'BULL') {
-            if (ck.low <= stopPrice) {
-              exitIdx = k;
-              exitPrice = stopPrice;
-              exited = true;
-            } else if (ck.high >= targetPrice) {
-              exitIdx = k;
-              exitPrice = targetPrice;
-              exited = true;
-            } else if (!sameDay && config.timeframe !== '60m') {
-              exitIdx = Math.max(entryIdx, k - 1);
-              exitPrice = ctfCandles[exitIdx].close;
-              exited = true;
-            } else if (k === entryIdx + 12) {
-              exitIdx = k;
-              exitPrice = ck.close;
-              exited = true;
-            }
-          } else {
-            if (ck.high >= stopPrice) {
-              exitIdx = k;
-              exitPrice = stopPrice;
-              exited = true;
-            } else if (ck.low <= targetPrice) {
-              exitIdx = k;
-              exitPrice = targetPrice;
-              exited = true;
-            } else if (!sameDay && config.timeframe !== '60m') {
-              exitIdx = Math.max(entryIdx, k - 1);
-              exitPrice = ctfCandles[exitIdx].close;
-              exited = true;
-            } else if (k === entryIdx + 12) {
-              exitIdx = k;
-              exitPrice = ck.close;
-              exited = true;
-            }
-          }
-        }
-      }
-
-      const rawRetPct =
-        direction === 'BULL'
-          ? ((exitPrice - entryPrice) / entryPrice) * 100
-          : ((entryPrice - exitPrice) / entryPrice) * 100;
-      const netPct = rawRetPct - costFrac * 100;
-      const rMultiple = netPct / riskPct;
-
-      const calcHorizonRet = (offset: number) => {
-        const hi = Math.min(ctfCandles.length - 1, entryIdx + offset);
-        const px = ctfCandles[hi].close;
-        const raw =
-          direction === 'BULL'
-            ? ((px - entryPrice) / entryPrice) * 100
-            : ((entryPrice - px) / entryPrice) * 100;
-        return r2(raw - costFrac * 100);
-      };
-
-      const eodPx = ctfCandles[eodIdx].close;
-      const retEodPct = r2(
-        (direction === 'BULL'
-          ? ((eodPx - entryPrice) / entryPrice) * 100
-          : ((entryPrice - eodPx) / entryPrice) * 100) -
-          costFrac * 100
-      );
-
-      const ctfWtBucket = classifyWtBucket(ind.wt1);
-      const htfWtBucket = classifyWtBucket(ind.htfWt1);
-      const htfTsiBucket = classifyWtBucket(ind.htfScaledTsi);
-      const htfWtAligned = direction === 'BULL' ? ind.htfWt1 > ind.htfWt2 : ind.htfWt1 < ind.htfWt2;
-      const htfTsiAligned = direction === 'BULL' ? ind.htfTsiBull : ind.htfTsiBear;
-
-      let specificTsiAligned: boolean | null = null;
-      if (config.timeframe === '1m' && ind.extraTsi5m != null && ind.extraTsiSig5m != null) {
-        specificTsiAligned =
-          direction === 'BULL' ? ind.extraTsi5m > ind.extraTsiSig5m : ind.extraTsi5m < ind.extraTsiSig5m;
-      } else if (config.timeframe === '5m' && ind.extraTsi15m != null && ind.extraTsiSig15m != null) {
-        specificTsiAligned =
-          direction === 'BULL' ? ind.extraTsi15m > ind.extraTsiSig15m : ind.extraTsi15m < ind.extraTsiSig15m;
-      }
-
-      const smcGroup = primarySmcLabel(dirSmcTags);
-
-      trades.push({
-        id: `${symbol}_${ind.time}_${sig}`,
-        symbol,
-        timeframe: config.timeframe,
-        direction,
-        setupId: '',
-        setupName: `${formatTriggerDisplay(sig)} · CTF [${ctfWtBucket}] · HTF [${htfWtBucket}]`,
-        trigger: sig,
-        split: 'IS', // Assigned chronologically after aggregating all symbols
-        signalTime: ind.time,
-        signalTimeIst: formatIstTimestamp(ind.time, true),
-        entryTime: entryBar.time,
-        entryPrice: r2(entryPrice),
-        exitTime: ctfCandles[exitIdx].time,
-        exitPrice: r2(exitPrice),
-        netPct: r2(netPct),
-        rMultiple: r2(rMultiple),
-        mfePct: r2(mfePct),
-        maePct: r2(maePct),
-        ret6Pct: calcHorizonRet(6),
-        ret12Pct: calcHorizonRet(12),
-        ret24Pct: calcHorizonRet(24),
-        retEodPct,
-        ctfWt1: ind.wt1,
-        ctfWtBucket,
-        htfWt1: ind.htfWt1,
-        htfWtBucket,
-        htfActiveState: ind.htfActiveState,
-        htfTsi: ind.htfScaledTsi,
-        htfTsiBucket,
-        htfTsiAligned,
-        smcTags: dirSmcTags,
-        priorMovePct: r2(priorMovePct),
-        reversalQualifier,
-        htfWtAligned,
-        htfTsiWidening: ind.htfTsiSpreadWidening,
-        specificTsiAligned,
-        smcGroup,
-      });
-    }
-  }
-
-  return { trades, barsScanned };
+  return { ...progressState };
 }
 
 export async function runReversalBacktest(config: BacktestConfig): Promise<BacktestRunResult> {
-  if (progressState.running) {
-    throw new Error('A reversal backtest run is already in progress');
-  }
-
   const runId = `bt_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
-  const brokerUsed = getActiveBroker().id;
+  activeBacktestRunId = runId;
+  return executeReversalBacktest(config, runId);
+}
+
+async function executeReversalBacktest(
+  config: BacktestConfig,
+  runId: string
+): Promise<BacktestRunResult> {
+  const providerUsed = getActiveDataProvider().id;
 
   if (config.watchlist === 'all') {
     await ensureAllNseSymbols();
+    if (activeBacktestRunId !== runId) {
+      throw new Error('Superseded by newer backtest run');
+    }
   }
 
   const allWatchlistSyms = getWatchlistSymbols(config.watchlist);
@@ -811,55 +1057,60 @@ export async function runReversalBacktest(config: BacktestConfig): Promise<Backt
     currentSymbol: null,
     tradesFound: 0,
     stage: 'fetching_candles',
-    message: `Loading SQLite warehouse & fetching missing ${config.timeframe} candles for ${symbols.length} symbols...`,
-    startedAt: new Date().toISOString(),
+    message: `Loading SQLite warehouse & fetching ${config.timeframe} history for ${symbols.length} symbols...`,
+    startedAt: progressState.runId === runId ? progressState.startedAt : new Date().toISOString(),
     finishedAt: null,
   };
 
   try {
-    const reqTfs = getRequiredTfsForCtf(config.timeframe);
-    const { htf1, hhtf } = getMappedHtfs(config.timeframe);
+    const reqTfSet = new Set<CandleTf>([...getRequiredTfsForCtf(config.timeframe), '1D', '1W']);
+    const reqTfs = Array.from(reqTfSet);
+    const htf1Tf = getMappedHtf1(config.timeframe);
+    const minCtfBars = 60;
 
-    const allTrades: RawTradeRecord[] = [];
+    const allTrades: BacktestTrade[] = [];
     let totalBarsScanned = 0;
     let symbolsEvaluated = 0;
 
-    // Process with bounded concurrency (4 workers) to respect broker limits while staying fast
     let cursor = 0;
     const workerCount = Math.min(4, Math.max(1, symbols.length));
 
     const workers = Array.from({ length: workerCount }, async () => {
       while (cursor < symbols.length) {
-        const sym = symbols[cursor++];
+        if (activeBacktestRunId !== runId) return;
+        const symIdx = cursor++;
+        const sym = symbols[symIdx];
+        if (symIdx > 0 && symIdx % 6 === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (activeBacktestRunId !== runId) return;
+        }
         progressState.currentSymbol = sym;
         try {
-          // Ensure all required TFs are in SQLite (instant if already cached)
           for (const tf of reqTfs) {
+            const minNeeded =
+              tf === '1M'
+                ? 36
+                : tf === '1W'
+                  ? 60
+                  : tf === '1D'
+                    ? 160
+                    : tf === '60m'
+                      ? 1200
+                      : 1800;
             const stored = getStoredCandles(sym, tf);
-            if (stored.length < 70) {
+            if (stored.length < minNeeded) {
               await fetchAndPersistCandles(sym, tf, false).catch(() => null);
+              if (activeBacktestRunId !== runId) return;
             }
           }
 
           const ctfCandles = getStoredCandles(sym, config.timeframe);
-          const htf1Candles = getStoredCandles(sym, htf1);
-          const hhtfCandles = getStoredCandles(sym, hhtf);
-          const candles5m = config.timeframe === '1m' ? getStoredCandles(sym, '5m') : [];
-          const candles15m =
-            config.timeframe === '1m' || config.timeframe === '5m' ? getStoredCandles(sym, '15m') : [];
+          const htf1Candles = getStoredCandles(sym, htf1Tf);
 
-          if (ctfCandles.length >= 60) {
+          if (ctfCandles.length >= minCtfBars) {
             progressState.stage = 'simulating';
-            progressState.message = `Simulating zero-lookahead 2x_TSI_WT + SMC on ${sym} (${progressState.processedSymbols + 1}/${symbols.length})...`;
-            const sim = simulateSymbol(
-              sym,
-              config,
-              ctfCandles,
-              htf1Candles,
-              hhtfCandles,
-              candles5m,
-              candles15m
-            );
+            progressState.message = `Correlating pure WT/TSI reversals on ${sym} (${progressState.processedSymbols + 1}/${symbols.length})...`;
+            const sim = simulateSymbol(sym, config, ctfCandles, htf1Candles);
             totalBarsScanned += sim.barsScanned;
             if (sim.trades.length > 0) {
               allTrades.push(...sim.trades);
@@ -868,53 +1119,126 @@ export async function runReversalBacktest(config: BacktestConfig): Promise<Backt
             symbolsEvaluated++;
           }
         } catch {
-          // Continue scanning other symbols if one fails
+          // continue on symbol error
         } finally {
-          progressState.processedSymbols++;
+          if (activeBacktestRunId === runId) {
+            progressState.processedSymbols++;
+          }
         }
       }
     });
 
     await Promise.all(workers);
+    if (activeBacktestRunId !== runId) {
+      throw new Error('Superseded by newer backtest run');
+    }
 
     progressState.stage = 'ranking';
-    progressState.message = `Splitting 70% IS / 30% OOS walk-forward & ranking Top 20 Bull / Top 20 Bear setups...`;
+    progressState.message = 'Scoring 70% IS / 30% OOS walk-forward setups and 5×5 HTF heatmap...';
 
-    // Sort all trades chronologically for strict 70% In-Sample / 30% Out-of-Sample split
     allTrades.sort((a, b) => a.signalTime - b.signalTime);
     const splitIdx = Math.floor(allTrades.length * 0.7);
-    const isSplitCutoffTime = allTrades.length > 0 ? allTrades[Math.min(splitIdx, allTrades.length - 1)].signalTime : 0;
+    const isSplitCutoffTime =
+      allTrades.length > 0 ? allTrades[Math.min(splitIdx, allTrades.length - 1)].signalTime : 0;
 
     for (let i = 0; i < allTrades.length; i++) {
       allTrades[i].split = i <= splitIdx ? 'IS' : 'OOS';
     }
 
-    const top20Bull = buildTop20Blueprints(allTrades, 'BULL', config);
-    const top20Bear = buildTop20Blueprints(allTrades, 'BEAR', config);
+    const bullDiscovered = buildTop20Blueprints(allTrades, 'BULL', config);
+    const bearDiscovered = buildTop20Blueprints(allTrades, 'BEAR', config);
+    const top20Bull = bullDiscovered.proven;
+    const top20Bear = bearDiscovered.proven;
+    const allProvenBlueprints = [...top20Bull, ...top20Bear];
+    const rulesTested = bullDiscovered.rulesTested + bearDiscovered.rulesTested;
 
-    const heatmapBull = buildHeatmap(allTrades, 'BULL');
-    const heatmapBear = buildHeatmap(allTrades, 'BEAR');
+    const heatmapBull = buildHeatmap5x5(allTrades, 'BULL');
+    const heatmapBear = buildHeatmap5x5(allTrades, 'BEAR');
 
-    // Compute overall & split summaries
-    const overallStats = computeStats(allTrades);
-    const bullStats = computeStats(allTrades.filter((t) => t.direction === 'BULL'));
-    const bearStats = computeStats(allTrades.filter((t) => t.direction === 'BEAR'));
-    const oosTrades = allTrades.filter((t) => t.split === 'OOS');
-    const oosStats = computeStats(oosTrades);
+    const overallSt = computeStats(allTrades);
+    const bullSt = computeStats(allTrades.filter((t) => t.direction === 'BULL'));
+    const bearSt = computeStats(allTrades.filter((t) => t.direction === 'BEAR'));
+    const oosSt = computeStats(allTrades.filter((t) => t.split === 'OOS'));
 
-    const htfPosScore = allTrades.map((t) =>
+    const bestBullRuleWinRate =
+      top20Bull.length > 0 ? Math.max(...top20Bull.map((b) => b.oosWinRate)) : 0;
+    const bestBearRuleWinRate =
+      top20Bear.length > 0 ? Math.max(...top20Bear.map((b) => b.oosWinRate)) : 0;
+
+    const htfVec = allTrades.map((t) =>
       t.direction === 'BULL' ? -(t.htfWt1 + t.htfTsi) / 2 : (t.htfWt1 + t.htfTsi) / 2
     );
-    const mfeVec = allTrades.map((t) => t.mfePct);
-    const htfTsiWtCorrelation = pearsonCorrelation(htfPosScore, mfeVec);
+    const retVec = allTrades.map((t) => t.netPct);
+    const htfTsiWtCorrelation = pearsonCorrelation(htfVec, retVec);
 
-    // Build Equity Curve (downsampled to max 220 points for crisp rendering)
+    // Attach matched setupId & 0-100 score onto trades
+    const bpMap = new Map<string, SetupBlueprint>();
+    for (const bp of allProvenBlueprints) {
+      const k = `${bp.direction}|${bp.ctfWtZone}|${bp.htfWtZone}|${bp.htfTsiZone}`;
+      if (!bpMap.has(k)) bpMap.set(k, bp);
+    }
+
+    // STRICT LATEST-BAR EVALUATION FOR ACTIONABLE TOP 20 LIVE STOCK PICKS (CURRENT / NEXT SESSION)
+    progressState.message = `Evaluating latest candles across ${symbols.length} symbols against ${allProvenBlueprints.length} proven rules...`;
+    const liveBullCandidates: LiveReversalAlert[] = [];
+    const liveBearCandidates: LiveReversalAlert[] = [];
+    let liveExhaustionBlockedCount = 0;
+
+    for (let sIdx = 0; sIdx < symbols.length; sIdx++) {
+      if (activeBacktestRunId !== runId) {
+        throw new Error('Superseded by newer backtest run');
+      }
+      if (sIdx > 0 && sIdx % 16 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const sym = symbols[sIdx];
+      const candlesByTf: Partial<Record<CandleTf, Candle[]>> = {
+        '5m': getStoredCandles(sym, '5m'),
+        '60m': getStoredCandles(sym, '60m'),
+        '1D': getStoredCandles(sym, '1D'),
+        '1W': getStoredCandles(sym, '1W'),
+        '1M': getStoredCandles(sym, '1M'),
+      };
+      const evalRes = evaluateLiveExplorerForSymbol({
+        symbol: sym,
+        ctf: config.timeframe,
+        candlesByTf,
+        provenBlueprints: allProvenBlueprints,
+      });
+      if (evalRes.blockedByExhaustion) {
+        liveExhaustionBlockedCount++;
+        continue;
+      }
+      if (!evalRes.pick) continue;
+      if (evalRes.pick.direction === 'BULL') liveBullCandidates.push(evalRes.pick);
+      else liveBearCandidates.push(evalRes.pick);
+    }
+
+    const rankLivePicks = (list: LiveReversalAlert[]) =>
+      list
+        .sort((a, b) => {
+          if (b.setupScore !== a.setupScore) return b.setupScore - a.setupScore;
+          if (b.proof.oosWinRate !== a.proof.oosWinRate) return b.proof.oosWinRate - a.proof.oosWinRate;
+          return a.ctfWtBars - b.ctfWtBars;
+        })
+        .slice(0, 20)
+        .map((item, idx) => ({ ...item, setupRank: idx + 1 }));
+
+    const liveTop20Bull = rankLivePicks(liveBullCandidates);
+    const liveTop20Bear = rankLivePicks(liveBearCandidates);
+    const liveScannedAt = new Date().toISOString();
+
     const equityCurve: EquityPoint[] = [];
     let cumEq = 0;
     let oosEq = 0;
     const step = Math.max(1, Math.floor(allTrades.length / 220));
     for (let i = 0; i < allTrades.length; i++) {
       const tr = allTrades[i];
+      const matched = bpMap.get(`${tr.direction}|${tr.ctfWtZone}|${tr.htfWtZone}|${tr.htfTsiZone}`);
+      if (matched) {
+        tr.setupId = matched.id;
+        tr.setupScore = matched.score;
+      }
       cumEq += tr.netPct;
       if (tr.split === 'OOS') oosEq += tr.netPct;
       if (i % step === 0 || i === allTrades.length - 1) {
@@ -929,88 +1253,47 @@ export async function runReversalBacktest(config: BacktestConfig): Promise<Backt
       }
     }
 
-    // Link trades to matched Top 20 setupId where applicable & return most recent 350 trades for audit table
-    const bpByDirTrigger = new Map<string, SetupBlueprint>();
-    for (const bp of [...top20Bull, ...top20Bear]) {
-      const k = `${bp.direction}|${bp.trigger}|${bp.ctfWtBucket}|${bp.htfWtBucket}`;
-      if (!bpByDirTrigger.has(k)) bpByDirTrigger.set(k, bp);
-    }
-
-    const auditTrades: BacktestTrade[] = allTrades
-      .slice(-350)
-      .reverse()
-      .map((t) => {
-        const matched = bpByDirTrigger.get(`${t.direction}|${t.trigger}|${t.ctfWtBucket}|${t.htfWtBucket}`);
-        return {
-          id: t.id,
-          symbol: t.symbol,
-          timeframe: t.timeframe,
-          direction: t.direction,
-          setupId: matched?.id ?? '',
-          setupName: matched?.name ?? t.setupName,
-          trigger: t.trigger,
-          split: t.split,
-          signalTime: t.signalTime,
-          signalTimeIst: t.signalTimeIst,
-          entryTime: t.entryTime,
-          entryPrice: t.entryPrice,
-          exitTime: t.exitTime,
-          exitPrice: t.exitPrice,
-          netPct: t.netPct,
-          rMultiple: t.rMultiple,
-          mfePct: t.mfePct,
-          maePct: t.maePct,
-          ret6Pct: t.ret6Pct,
-          ret12Pct: t.ret12Pct,
-          ret24Pct: t.ret24Pct,
-          retEodPct: t.retEodPct,
-          ctfWt1: t.ctfWt1,
-          ctfWtBucket: t.ctfWtBucket,
-          htfWt1: t.htfWt1,
-          htfWtBucket: t.htfWtBucket,
-          htfActiveState: t.htfActiveState,
-          htfTsi: t.htfTsi,
-          htfTsiBucket: t.htfTsiBucket,
-          htfTsiAligned: t.htfTsiAligned,
-          smcTags: t.smcTags,
-          priorMovePct: t.priorMovePct,
-          reversalQualifier: t.reversalQualifier,
-        };
-      });
-
-    const lowSampleWarning =
-      [...top20Bull, ...top20Bear].length > 0 &&
-      [...top20Bull, ...top20Bear].every((b) => !b.meetsMinSamples);
-
     const result: BacktestRunResult = {
       runId,
       config,
-      createdAt: new Date().toISOString(),
-      brokerUsed,
+      createdAt: liveScannedAt,
+      providerUsed,
       symbolsEvaluated,
       totalBarsScanned,
       totalQualifiedTrades: allTrades.length,
       isSplitCutoffTime,
-      isSplitCutoffIst: formatIstTimestamp(isSplitCutoffTime, true),
+      isSplitCutoffIst: formatIstTimestamp(isSplitCutoffTime, !isSwingTf(config.timeframe)),
       summary: {
-        overallWinRate: overallStats.winRate,
-        overallProfitFactor: overallStats.profitFactor,
-        overallExpectancyR: overallStats.expectancyR,
-        bullWinRate: bullStats.winRate,
-        bearWinRate: bearStats.winRate,
-        oosWinRate: oosStats.winRate,
-        oosProfitFactor: oosStats.profitFactor,
+        overallWinRate: overallSt.winRate,
+        overallProfitFactor: overallSt.profitFactor,
+        overallExpectancyR: overallSt.expectancyR,
+        bullWinRate: bullSt.winRate,
+        bearWinRate: bearSt.winRate,
+        oosWinRate: oosSt.winRate,
+        oosProfitFactor: oosSt.profitFactor,
+        oosAvgMovePct: oosSt.avgMovePct,
         htfTsiWtCorrelation,
-        minSampleThreshold: 30,
-        lowSampleWarning,
+        minSampleThreshold: 20,
+        rulesTested,
+        provenRulesCount: allProvenBlueprints.length,
+        bestBullRuleWinRate: r2(bestBullRuleWinRate),
+        bestBearRuleWinRate: r2(bestBearRuleWinRate),
       },
       top20Bull,
       top20Bear,
+      liveTop20Bull,
+      liveTop20Bear,
+      liveScannedAt,
+      liveExhaustionBlockedCount,
       heatmapBull,
       heatmapBear,
       equityCurve,
-      trades: auditTrades,
+      trades: allTrades.slice(-400).reverse(),
     };
+
+    if (activeBacktestRunId !== runId) {
+      throw new Error('Superseded by newer backtest run');
+    }
 
     saveBacktestRun(result);
     latestResultCache = result;
@@ -1020,21 +1303,23 @@ export async function runReversalBacktest(config: BacktestConfig): Promise<Backt
       running: false,
       stage: 'completed',
       currentSymbol: null,
-      message: `Completed: ${allTrades.length} qualified reversals across ${symbolsEvaluated} symbols (${top20Bull.length} Bull / ${top20Bear.length} Bear blueprints ranked)`,
+      message: `Completed: ${allProvenBlueprints.length} proven rules (N>=20) · ${liveTop20Bull.length} Live Bull & ${liveTop20Bear.length} Live Bear picks on latest candle`,
       finishedAt: new Date().toISOString(),
     };
 
     return result;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    progressState = {
-      ...progressState,
-      running: false,
-      stage: 'error',
-      currentSymbol: null,
-      message: `Backtest error: ${msg}`,
-      finishedAt: new Date().toISOString(),
-    };
+    if (activeBacktestRunId === runId) {
+      const msg = err instanceof Error ? err.message : String(err);
+      progressState = {
+        ...progressState,
+        running: false,
+        stage: 'error',
+        currentSymbol: null,
+        message: `Backtest error: ${msg}`,
+        finishedAt: new Date().toISOString(),
+      };
+    }
     throw err;
   }
 }

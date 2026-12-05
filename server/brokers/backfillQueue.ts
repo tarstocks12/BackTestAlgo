@@ -1,9 +1,9 @@
 import crypto from 'crypto';
 import type { BackfillJobStatus, CandleTf, WatchlistKey } from '../../src/types/lab.ts';
-import { fetchAndPersistCandles, getActiveBroker } from './brokerManager.ts';
+import { fetchAndPersistCandles, getActiveDataProvider } from './brokerManager.ts';
 import { ensureAllNseSymbols, getWatchlistSymbols } from './nseSession.ts';
 
-const MIN_INTERVAL_MS = 380; // ~2.6 req/sec strict pacing
+const MIN_INTERVAL_MS = 380; // ~2.6 req/sec
 const MAX_RETRIES = 3;
 
 let cancelRequested = false;
@@ -11,9 +11,9 @@ let cancelRequested = false;
 let jobStatus: BackfillJobStatus = {
   running: false,
   jobId: null,
-  watchlist: 'nifty50',
-  timeframes: ['5m', '60m', '1D'],
-  broker: getActiveBroker().id,
+  watchlist: 'fno',
+  timeframes: ['5m', '60m', '1D', '1W'],
+  provider: getActiveDataProvider().id,
   totalTasks: 0,
   completedTasks: 0,
   failedTasks: 0,
@@ -61,8 +61,8 @@ export async function startBackfillJob(params: {
       ? allSymbols.slice(0, params.maxSymbols)
       : allSymbols;
 
-  const tfs = params.timeframes.length ? params.timeframes : (['5m', '15m', '60m', '1D'] as CandleTf[]);
-  const broker = getActiveBroker();
+  const tfs = params.timeframes.length ? params.timeframes : (['5m', '60m', '1D', '1W'] as CandleTf[]);
+  const provider = getActiveDataProvider();
 
   cancelRequested = false;
   jobStatus = {
@@ -70,7 +70,7 @@ export async function startBackfillJob(params: {
     jobId: crypto.randomUUID().slice(0, 8),
     watchlist: params.watchlist,
     timeframes: tfs,
-    broker: broker.id,
+    provider: provider.id,
     totalTasks: symbols.length * tfs.length,
     completedTasks: 0,
     failedTasks: 0,
@@ -83,7 +83,6 @@ export async function startBackfillJob(params: {
     rateBackoffCount: 0,
   };
 
-  // Run asynchronous rate-limited queue in background without blocking HTTP response
   (async () => {
     let lastReqTs = 0;
     try {

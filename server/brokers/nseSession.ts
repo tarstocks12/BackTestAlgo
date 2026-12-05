@@ -78,29 +78,20 @@ export function formatIstTimestamp(unixSec: number, includeTime = true): string 
   const d = new Date((unixSec + IST_OFFSET_SEC) * 1000);
   const day = String(d.getUTCDate()).padStart(2, '0');
   const mon = SHORT_MONTHS[d.getUTCMonth()] || '';
-  if (!includeTime) return `${day} ${mon}`;
+  const yr = String(d.getUTCFullYear()).slice(-2);
+  if (!includeTime) return `${day} ${mon} ${yr}`;
   const hh = String(d.getUTCHours()).padStart(2, '0');
   const mm = String(d.getUTCMinutes()).padStart(2, '0');
   return `${day} ${mon} ${hh}:${mm}`;
 }
 
-export function formatIstHm(unixSec: number): string {
-  if (!unixSec || !Number.isFinite(unixSec)) return '';
-  const d = new Date((unixSec + IST_OFFSET_SEC) * 1000);
-  const hh = String(d.getUTCHours()).padStart(2, '0');
-  const mm = String(d.getUTCMinutes()).padStart(2, '0');
-  return `${hh}:${mm}`;
-}
-
 /**
  * Aligns raw candles to exact NSE cash session buckets (09:15–15:30 IST):
- * - 1m: 375 bars/day (09:15 .. 15:29)
  * - 5m: 75 bars/day (09:15 .. 15:25)
- * - 15m: 25 bars/day (09:15 .. 15:15)
- * - 60m: 7 bars/day (09:15, 10:15, 11:15, 12:15, 13:15, 14:15, 15:15)
+ * - 60m: 7 bars/day (09:15 .. 15:15)
  * - 1D: IST calendar date anchored at 09:15 IST
  * - 1W: IST Monday-start week anchored at 09:15 IST
- * - 1M: IST calendar month anchored at 09:15 IST
+ * - 1M: IST calendar month anchored at 09:15 IST (silent Macro Gate for 1W)
  */
 export function normalizeNseCandles(raw: Candle[], tf: CandleTf): Candle[] {
   if (!raw.length) return [];
@@ -121,14 +112,14 @@ export function normalizeNseCandles(raw: Candle[], tf: CandleTf): Candle[] {
     let key: string;
     let bucketTime = c.time;
 
-    if (tf === '1m' || tf === '5m' || tf === '15m' || tf === '60m') {
+    if (tf === '5m' || tf === '60m') {
       const istSec = c.time + IST_OFFSET_SEC;
       const dayStartIst = Math.floor(istSec / 86400) * 86400;
       const sessionOpenIst = dayStartIst + 9 * 3600 + 15 * 60;
       if (istSec < sessionOpenIst) continue;
 
-      const stepSec = tf === '1m' ? 60 : tf === '5m' ? 300 : tf === '15m' ? 900 : 3600;
-      const maxSlot = tf === '1m' ? 374 : tf === '5m' ? 74 : tf === '15m' ? 24 : 6;
+      const stepSec = tf === '5m' ? 300 : 3600;
+      const maxSlot = tf === '5m' ? 74 : 6;
       const slot = Math.min(maxSlot, Math.floor((istSec - sessionOpenIst) / stepSec));
       bucketTime = sessionOpenIst + slot * stepSec - IST_OFFSET_SEC;
       key = String(bucketTime);
@@ -167,16 +158,13 @@ export function normalizeNseCandles(raw: Candle[], tf: CandleTf): Candle[] {
   return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
 }
 
-/**
- * Computes the NSE session bucket start timestamp (Unix sec) for any timestamp `t` in target timeframe `targetTf`.
- */
 export function getBucketStartTime(unixSec: number, targetTf: CandleTf): number {
-  if (targetTf === '1m' || targetTf === '5m' || targetTf === '15m' || targetTf === '60m') {
+  if (targetTf === '5m' || targetTf === '60m') {
     const istSec = unixSec + IST_OFFSET_SEC;
     const dayStartIst = Math.floor(istSec / 86400) * 86400;
     const sessionOpenIst = dayStartIst + 9 * 3600 + 15 * 60;
-    const stepSec = targetTf === '1m' ? 60 : targetTf === '5m' ? 300 : targetTf === '15m' ? 900 : 3600;
-    const maxSlot = targetTf === '1m' ? 374 : targetTf === '5m' ? 74 : targetTf === '15m' ? 24 : 6;
+    const stepSec = targetTf === '5m' ? 300 : 3600;
+    const maxSlot = targetTf === '5m' ? 74 : 6;
     const slot = Math.max(0, Math.min(maxSlot, Math.floor((istSec - sessionOpenIst) / stepSec)));
     return sessionOpenIst + slot * stepSec - IST_OFFSET_SEC;
   }
@@ -192,10 +180,10 @@ export function getBucketStartTime(unixSec: number, targetTf: CandleTf): number 
   return Math.floor(new Date(`${mk}-01T09:15:00+05:30`).getTime() / 1000);
 }
 
-export function buildMonthlyFromWeekly(weeklyCandles: Candle[]): Candle[] {
-  if (!weeklyCandles.length) return [];
+export function buildMonthlyFromDailyOrWeekly(candles: Candle[]): Candle[] {
+  if (!candles.length) return [];
   const byMonth = new Map<string, Candle>();
-  for (const w of weeklyCandles) {
+  for (const w of candles) {
     const monthKey = getIstMonthKey(w.time);
     const existing = byMonth.get(monthKey);
     if (!existing) {
@@ -233,10 +221,6 @@ export function buildWeeklyFromDaily(dailyCandles: Candle[]): Candle[] {
   }
   return Array.from(byWeek.values()).sort((a, b) => a.time - b.time);
 }
-
-// =========================================================================
-// FULL NSE EQUITY DIRECTORY (for 'all' watchlist)
-// =========================================================================
 
 const BASE_ALL_NSE_SYMBOLS: string[] = Array.from(
   new Set([

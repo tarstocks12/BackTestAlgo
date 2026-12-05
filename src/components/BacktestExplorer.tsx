@@ -1,935 +1,1199 @@
-import { useMemo, useState } from 'react';
-import { Play, Search, ArrowUpRight, ArrowDownRight, SlidersHorizontal, LineChart } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  ChevronDown,
+  ChevronUp,
+  FilterX,
+  Play,
+  TrendingDown,
+  TrendingUp,
+} from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   BacktestConfig,
   BacktestProgress,
   BacktestRunResult,
   BacktestTrade,
   HeatmapCell,
+  LiveAlertsPayload,
+  LiveReversalAlert,
+  OscZone,
   ScanTf,
   SetupBlueprint,
   SignalDirection,
   WatchlistKey,
-  WtBucket,
 } from '../types/lab';
-import type { ChartModalRequest } from './ChartModal';
+import { LiveActionablePicksBoard } from './LiveActionablePicksBoard';
+import { TvLink } from './TvLink';
 
 interface BacktestExplorerProps {
-  result: BacktestRunResult | null;
-  progress: BacktestProgress;
-  watchlistCounts: Record<WatchlistKey, number>;
   config: BacktestConfig;
   onConfigChange: (next: BacktestConfig) => void;
+  result: BacktestRunResult | null;
+  progress: BacktestProgress | null;
   onRunBacktest: () => void;
-  onOpenChart: (req: ChartModalRequest) => void;
+  onOpenChart: (
+    symbol: string,
+    tf: ScanTf,
+    tradeOverlay?: {
+      direction: SignalDirection;
+      entryTime: number;
+      entryPrice: number;
+      exitTime: number;
+      exitPrice: number;
+      netPct: number;
+      score?: number;
+    } | null
+  ) => void;
 }
 
-const WATCHLISTS: { key: WatchlistKey; label: string }[] = [
-  { key: 'nifty50', label: 'Nifty 50' },
-  { key: 'personal', label: 'Personal 143' },
-  { key: 'fno', label: 'NSE F&O' },
-  { key: 'nifty500', label: 'Nifty 500' },
-  { key: 'all', label: 'All NSE' },
+const ALL_TFS: { id: ScanTf; label: string; htfLabel: string; defaultDays: number }[] = [
+  { id: '5m', label: '5m', htfLabel: '1H', defaultDays: 180 },
+  { id: '60m', label: '1H', htfLabel: '1D', defaultDays: 365 },
+  { id: '1D', label: '1D', htfLabel: '1W', defaultDays: 1825 },
+  { id: '1W', label: '1W', htfLabel: '1M Gate', defaultDays: 3650 },
 ];
 
-const TIMEFRAMES: { key: ScanTf; label: string }[] = [
-  { key: '1m', label: '1m' },
-  { key: '5m', label: '5m' },
-  { key: '15m', label: '15m' },
-  { key: '60m', label: '1H' },
-];
+const ZONES: OscZone[] = ['DEEP_OS', 'OS', 'NEUTRAL', 'OB', 'DEEP_OB'];
 
-const LOOKBACKS = [7, 14, 30, 60];
+const ZONE_META: Record<OscZone, { short: string; range: string }> = {
+  DEEP_OS: { short: 'Deep OS', range: '< -40' },
+  OS: { short: 'Oversold', range: '-40..-15' },
+  NEUTRAL: { short: 'Neutral', range: '-15..+15' },
+  OB: { short: 'Overbought', range: '+15..+40' },
+  DEEP_OB: { short: 'Deep OB', range: '> +40' },
+};
 
-const WT_BUCKETS: WtBucket[] = [
-  '<-60',
-  '-60..-53',
-  '-53..-40',
-  '-40..-25',
-  '-25..0',
-  '0..25',
-  '25..40',
-  '40..53',
-  '53..60',
-  '>60',
-];
+type TradeSortKey =
+  | 'signalTime'
+  | 'setupScore'
+  | 'netPct'
+  | 'mfePct'
+  | 'ctfWtBars'
+  | 'htfWtBars';
 
-function fmtSigned(v: number, suffix = '%'): string {
-  const s = v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2);
-  return `${s}${suffix}`;
+function fmtTf(tf: ScanTf): string {
+  return tf === '60m' ? '1H' : tf;
 }
 
-function heatCellBg(cell: HeatmapCell | undefined, metric: 'mfe' | 'win' | 'pf'): string {
-  if (!cell || cell.samples === 0) return 'bg-[#0D131F] text-slate-600';
-  if (metric === 'win') {
-    if (cell.winRate >= 62) return 'bg-emerald-500/35 text-emerald-100';
-    if (cell.winRate >= 54) return 'bg-emerald-500/20 text-emerald-200';
-    if (cell.winRate >= 46) return 'bg-slate-800/80 text-slate-200';
-    return 'bg-rose-500/20 text-rose-200';
+function fmtHtf(tf: ScanTf): string {
+  return ALL_TFS.find((t) => t.id === tf)?.htfLabel ?? '1D';
+}
+
+function fmtSigned(n: number, digits = 1): string {
+  const s = n > 0 ? '+' : '';
+  return `${s}${n.toFixed(digits)}`;
+}
+
+function scoreColor(score: number): string {
+  if (score >= 70) return 'text-emerald-400';
+  if (score >= 52) return 'text-sky-400';
+  if (score >= 38) return 'text-amber-300';
+  return 'text-slate-400';
+}
+
+function heatmapCellBg(cell: HeatmapCell | undefined, selected: boolean): string {
+  if (!cell || cell.samples === 0) {
+    return 'bg-[#090d14] border-slate-800/70 text-slate-600';
   }
-  if (metric === 'pf') {
-    if (cell.profitFactor >= 1.8) return 'bg-emerald-500/35 text-emerald-100';
-    if (cell.profitFactor >= 1.25) return 'bg-emerald-500/20 text-emerald-200';
-    if (cell.profitFactor >= 0.95) return 'bg-slate-800/80 text-slate-200';
-    return 'bg-rose-500/20 text-rose-200';
+  const ring = selected ? ' ring-2 ring-sky-400 border-sky-400' : '';
+  if (cell.lowConfidence) {
+    return `bg-[#0c111b] border-slate-800/80 opacity-45 hover:opacity-80${ring}`;
   }
-  // mfe
-  if (cell.avgMfePct >= 1.4) return 'bg-sky-500/35 text-sky-100';
-  if (cell.avgMfePct >= 0.9) return 'bg-sky-500/20 text-sky-200';
-  if (cell.avgMfePct >= 0.5) return 'bg-slate-800/80 text-slate-200';
-  return 'bg-slate-900/90 text-slate-400';
+  if (cell.winRate >= 62 && cell.avgMovePct > 0) {
+    return `bg-emerald-950/55 border-emerald-500/45 hover:border-emerald-400/80${ring}`;
+  }
+  if (cell.winRate >= 52 && cell.avgMovePct >= 0) {
+    return `bg-emerald-950/30 border-emerald-700/40 hover:border-emerald-500/60${ring}`;
+  }
+  if (cell.winRate < 42 || cell.avgMovePct < -0.25) {
+    return `bg-rose-950/45 border-rose-500/40 hover:border-rose-400/70${ring}`;
+  }
+  return `bg-[#111927] border-slate-700/80 hover:border-slate-500${ring}`;
 }
 
-function EquityCurveChart({ result }: { result: BacktestRunResult }) {
-  const pts = result.equityCurve;
-  if (pts.length < 2) {
+export function BacktestExplorer({
+  config,
+  onConfigChange,
+  result,
+  progress,
+  onRunBacktest,
+  onOpenChart,
+}: BacktestExplorerProps) {
+  const [heatmapDir, setHeatmapDir] = useState<SignalDirection>('BULL');
+  const [selectedZoneCell, setSelectedZoneCell] = useState<{
+    htfWtZone: OscZone;
+    htfTsiZone: OscZone;
+    direction: SignalDirection;
+  } | null>(null);
+  const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null);
+  const [showRulesSummary, setShowRulesSummary] = useState(true);
+
+  // Live latest-bar picks (initialized from backtest result, refreshable independently)
+  const [liveOverride, setLiveOverride] = useState<{
+    runId: string;
+    bull: LiveReversalAlert[];
+    bear: LiveReversalAlert[];
+    scannedAt: string;
+    exhaustionBlockedCount: number;
+  } | null>(null);
+  const [scanningLive, setScanningLive] = useState(false);
+  const [liveScanError, setLiveScanError] = useState<string | null>(null);
+
+  // Trade Audit Table controls
+  const [tradeDirFilter, setTradeDirFilter] = useState<'ALL' | SignalDirection>('ALL');
+  const [tradeSplitFilter, setTradeSplitFilter] = useState<'ALL' | 'IS' | 'OOS'>('ALL');
+  const [tradeSortKey, setTradeSortKey] = useState<TradeSortKey>('signalTime');
+  const [tradeSortDir, setTradeSortDir] = useState<'asc' | 'desc'>('desc');
+
+  const isRunning = Boolean(progress?.running);
+  const isSameConfigRunning = Boolean(
+    isRunning &&
+      progress?.timeframe === config.timeframe &&
+      progress?.watchlist === config.watchlist
+  );
+  const pct =
+    progress && progress.totalSymbols > 0
+      ? Math.min(100, Math.round((progress.processedSymbols / progress.totalSymbols) * 100))
+      : 0;
+
+  useEffect(() => {
+    setSelectedZoneCell(null);
+    setSelectedRuleId(null);
+    setLiveOverride(null);
+    setLiveScanError(null);
+  }, [result?.runId]);
+
+  function handleTfSelect(tf: ScanTf) {
+    const meta = ALL_TFS.find((t) => t.id === tf);
+    const isSwing = tf === '1D' || tf === '1W';
+    onConfigChange({
+      ...config,
+      timeframe: tf,
+      lookbackDays: meta?.defaultDays ?? 180,
+      costBps: isSwing ? 15 : 6.5,
+    });
+  }
+
+  async function handleScanLatestBars() {
+    const activeTf = result?.config.timeframe ?? config.timeframe;
+    const activeWl = result?.config.watchlist ?? config.watchlist;
+    setScanningLive(true);
+    setLiveScanError(null);
+    try {
+      const qs = new URLSearchParams({
+        source: 'explorer',
+        watchlist: activeWl,
+        timeframes: activeTf,
+        force: '1',
+      });
+      const res = await fetch(`/api/alerts/live?${qs.toString()}`);
+      const data = await res.json();
+      if (!res.ok) {
+        setLiveScanError(data.error || 'Failed to scan latest market bars');
+      } else {
+        const payload = data as LiveAlertsPayload;
+        setLiveOverride({
+          runId: result?.runId ?? 'live',
+          bull: payload.bullAlerts ?? [],
+          bear: payload.bearAlerts ?? [],
+          scannedAt: payload.updatedAt,
+          exhaustionBlockedCount: payload.exhaustionBlockedCount ?? 0,
+        });
+      }
+    } catch (e) {
+      setLiveScanError(e instanceof Error ? e.message : 'Network error during live scan');
+    } finally {
+      setScanningLive(false);
+    }
+  }
+
+  function handleTradeSort(key: TradeSortKey) {
+    if (tradeSortKey === key) {
+      setTradeSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setTradeSortKey(key);
+      setTradeSortDir(key === 'ctfWtBars' || key === 'htfWtBars' ? 'asc' : 'desc');
+    }
+  }
+
+  const heatmapMap = useMemo(() => {
+    const map = new Map<string, HeatmapCell>();
+    const list = heatmapDir === 'BULL' ? (result?.heatmapBull ?? []) : (result?.heatmapBear ?? []);
+    for (const c of list) {
+      map.set(`${c.htfWtZone}__${c.htfTsiZone}`, c);
+    }
+    return map;
+  }, [result, heatmapDir]);
+
+  const provenBullRules = useMemo(
+    () =>
+      (result?.top20Bull ?? []).filter((b) => {
+        if (b.totalSamples < 20 || b.oosSamples < 6) return false;
+        if (
+          selectedZoneCell &&
+          selectedZoneCell.direction === 'BULL' &&
+          (b.htfWtZone !== selectedZoneCell.htfWtZone || b.htfTsiZone !== selectedZoneCell.htfTsiZone)
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [result, selectedZoneCell]
+  );
+
+  const provenBearRules = useMemo(
+    () =>
+      (result?.top20Bear ?? []).filter((b) => {
+        if (b.totalSamples < 20 || b.oosSamples < 6) return false;
+        if (
+          selectedZoneCell &&
+          selectedZoneCell.direction === 'BEAR' &&
+          (b.htfWtZone !== selectedZoneCell.htfWtZone || b.htfTsiZone !== selectedZoneCell.htfTsiZone)
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [result, selectedZoneCell]
+  );
+
+  const activeLiveBull =
+    liveOverride && liveOverride.runId === (result?.runId ?? 'live')
+      ? liveOverride.bull
+      : (result?.liveTop20Bull ?? []);
+  const activeLiveBear =
+    liveOverride && liveOverride.runId === (result?.runId ?? 'live')
+      ? liveOverride.bear
+      : (result?.liveTop20Bear ?? []);
+  const activeLiveScannedAt =
+    liveOverride && liveOverride.runId === (result?.runId ?? 'live')
+      ? liveOverride.scannedAt
+      : (result?.liveScannedAt ?? result?.createdAt ?? null);
+  const activeLiveBlocked =
+    liveOverride && liveOverride.runId === (result?.runId ?? 'live')
+      ? liveOverride.exhaustionBlockedCount
+      : result?.liveExhaustionBlockedCount;
+
+  const filteredTrades = useMemo<BacktestTrade[]>(() => {
+    let list = result?.trades ?? [];
+    if (tradeDirFilter !== 'ALL') {
+      list = list.filter((t) => t.direction === tradeDirFilter);
+    }
+    if (tradeSplitFilter !== 'ALL') {
+      list = list.filter((t) => t.split === tradeSplitFilter);
+    }
+    if (selectedZoneCell) {
+      list = list.filter(
+        (t) =>
+          t.direction === selectedZoneCell.direction &&
+          t.htfWtZone === selectedZoneCell.htfWtZone &&
+          t.htfTsiZone === selectedZoneCell.htfTsiZone
+      );
+    }
+    if (selectedRuleId) {
+      list = list.filter((t) => t.setupId === selectedRuleId);
+    }
+    return [...list]
+      .sort((a, b) => {
+        const cmp = a[tradeSortKey] - b[tradeSortKey];
+        return tradeSortDir === 'asc' ? cmp : -cmp;
+      })
+      .slice(0, 200);
+  }, [
+    result,
+    tradeDirFilter,
+    tradeSplitFilter,
+    selectedZoneCell,
+    selectedRuleId,
+    tradeSortKey,
+    tradeSortDir,
+  ]);
+
+  function renderTradeSortIcon(key: TradeSortKey) {
+    if (tradeSortKey !== key) return <ArrowUpDown className="w-3 h-3 text-slate-600" />;
+    return tradeSortDir === 'asc' ? (
+      <ArrowUp className="w-3 h-3 text-sky-400" />
+    ) : (
+      <ArrowDown className="w-3 h-3 text-sky-400" />
+    );
+  }
+
+  function renderProvenRulesColumn(
+    title: string,
+    direction: SignalDirection,
+    rules: SetupBlueprint[]
+  ) {
+    const isBull = direction === 'BULL';
     return (
-      <div className="flex h-44 items-center justify-center text-xs text-slate-500">
-        Run a backtest with at least 2 qualified trades to plot the walk-forward equity curve.
+      <div className="rounded-xl border border-slate-800 bg-[#0d131f] overflow-hidden">
+        <div className="px-4 py-2.5 border-b border-slate-800 bg-[#0a0f18] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {isBull ? (
+              <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
+            ) : (
+              <TrendingDown className="w-3.5 h-3.5 text-rose-400" />
+            )}
+            <span className="text-xs font-semibold text-slate-100">{title}</span>
+          </div>
+          <span className="font-mono-num text-[11px] text-slate-400">
+            {rules.length} proven (N ≥ 20)
+          </span>
+        </div>
+        <div className="overflow-x-auto max-h-[300px] overflow-y-auto">
+          <table className="w-full text-left border-collapse">
+            <thead className="sticky top-0 bg-[#0b111b] z-10">
+              <tr className="border-b border-slate-800/80 text-[10px] uppercase tracking-wider text-slate-400">
+                <th className="px-3 py-2 font-medium">Score</th>
+                <th className="px-3 py-2 font-medium">Oscillator Condition</th>
+                <th className="px-3 py-2 font-medium text-right">Win %</th>
+                <th className="px-3 py-2 font-medium text-right">Avg Move</th>
+                <th className="px-3 py-2 font-medium text-right">N (OOS)</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70 text-xs">
+              {rules.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                    No {isBull ? 'bullish' : 'bearish'} rules met strict N ≥ 20 &amp; OOS ≥ 6 sample proof.
+                  </td>
+                </tr>
+              ) : (
+                rules.slice(0, 10).map((bp) => {
+                  const isSelected = selectedRuleId === bp.id;
+                  return (
+                    <tr
+                      key={bp.id}
+                      onClick={() => setSelectedRuleId((cur) => (cur === bp.id ? null : bp.id))}
+                      className={`cursor-pointer transition-colors ${
+                        isSelected ? 'bg-sky-950/35' : 'hover:bg-slate-800/35'
+                      }`}
+                    >
+                      <td className="px-3 py-2 whitespace-nowrap font-mono-num">
+                        <span className="text-[10px] text-slate-500 mr-1.5">#{bp.rank}</span>
+                        <span className={`font-semibold ${scoreColor(bp.score)}`}>{bp.score}</span>
+                      </td>
+                      <td className="px-3 py-2 font-mono-num text-[11px]">
+                        <div className="text-slate-200 whitespace-nowrap">
+                          CTF {ZONE_META[bp.ctfWtZone].short} ({bp.ctfWtFreshness}) · WT{' '}
+                          {fmtSigned(bp.avgCtfWt, 0)}
+                        </div>
+                        <div className="text-slate-400 whitespace-nowrap">
+                          HTF WT {ZONE_META[bp.htfWtZone].short}/{bp.htfWtRegime} · TSI{' '}
+                          {ZONE_META[bp.htfTsiZone].short}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap text-right font-mono-num">
+                        <span
+                          className={`font-semibold ${
+                            bp.oosWinRate >= 55 ? 'text-emerald-400' : 'text-slate-200'
+                          }`}
+                        >
+                          {bp.oosWinRate.toFixed(1)}%
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap text-right font-mono-num">
+                        <span className={bp.oosAvgMovePct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                          {fmtSigned(bp.oosAvgMovePct, 2)}%
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap text-right font-mono-num text-slate-300">
+                        {bp.totalSamples}{' '}
+                        <span className="text-[10px] text-slate-500">({bp.oosSamples})</span>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     );
   }
 
-  const width = 920;
-  const height = 188;
-  const padL = 48;
-  const padR = 16;
-  const padT = 14;
-  const padB = 26;
-  const plotW = width - padL - padR;
-  const plotH = height - padT - padB;
+  // Equity Curve SVG builder
+  const equitySvg = useMemo(() => {
+    const pts = result?.equityCurve ?? [];
+    if (pts.length < 2) return null;
+    const width = 920;
+    const height = 160;
+    const padX = 12;
+    const padY = 14;
+    const vals = pts.map((p) => p.equityPct);
+    const minV = Math.min(0, ...vals);
+    const maxV = Math.max(1, ...vals);
+    const range = Math.max(0.5, maxV - minV);
 
-  const vals = pts.map((p) => p.equityPct);
-  const minV = Math.min(0, ...vals);
-  const maxV = Math.max(0.5, ...vals);
-  const span = Math.max(1, maxV - minV);
+    const toX = (idx: number) => padX + (idx / (pts.length - 1)) * (width - padX * 2);
+    const toY = (v: number) => height - padY - ((v - minV) / range) * (height - padY * 2);
 
-  const toX = (i: number) => padL + (i / (pts.length - 1)) * plotW;
-  const toY = (v: number) => padT + ((maxV - v) / span) * plotH;
+    const isPts: string[] = [];
+    const oosPts: string[] = [];
+    let splitX: number | null = null;
 
-  const firstOosIdx = pts.findIndex((p) => p.split === 'OOS');
-  const oosX = firstOosIdx >= 0 ? toX(firstOosIdx) : width - padR;
-  const zeroY = toY(0);
-
-  const pathD = pts
-    .map((p, i) => `${i === 0 ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toY(p.equityPct).toFixed(1)}`)
-    .join(' ');
-
-  const areaD = `${pathD} L ${toX(pts.length - 1).toFixed(1)} ${zeroY.toFixed(1)} L ${toX(0).toFixed(1)} ${zeroY.toFixed(1)} Z`;
-
-  const lastPt = pts[pts.length - 1];
-
-  return (
-    <div className="w-full overflow-x-auto">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-3 text-xs font-mono-num">
-        <div className="flex items-center gap-3 text-slate-400">
-          <span>Chronological Walk-Forward Curve (70% IS / 30% OOS)</span>
-          <span aria-hidden="true">·</span>
-          <span>OOS Cutoff: {result.isSplitCutoffIst || '—'}</span>
-        </div>
-        <div className="flex items-center gap-4">
-          <span className={lastPt.equityPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-            Total Net: {fmtSigned(lastPt.equityPct)}
-          </span>
-          {lastPt.oosEquityPct != null && (
-            <span className={lastPt.oosEquityPct >= 0 ? 'text-sky-400' : 'text-rose-400'}>
-              OOS Net: {fmtSigned(lastPt.oosEquityPct)}
-            </span>
-          )}
-        </div>
-      </div>
-
-      <svg viewBox={`0 0 ${width} ${height}`} className="h-48 w-full">
-        {/* OOS Shaded Region */}
-        {firstOosIdx >= 0 && (
-          <rect
-            x={oosX}
-            y={padT}
-            width={Math.max(0, width - padR - oosX)}
-            height={plotH}
-            fill="rgba(56, 189, 248, 0.07)"
-          />
-        )}
-
-        {/* Zero line */}
-        <line
-          x1={padL}
-          y1={zeroY}
-          x2={width - padR}
-          y2={zeroY}
-          stroke="#334155"
-          strokeDasharray="3 3"
-          strokeWidth="1"
-        />
-
-        {/* IS / OOS Vertical Divider */}
-        {firstOosIdx >= 0 && (
-          <>
-            <line
-              x1={oosX}
-              y1={padT}
-              x2={oosX}
-              y2={height - padB}
-              stroke="#38BDF8"
-              strokeDasharray="4 4"
-              strokeWidth="1"
-              opacity="0.7"
-            />
-            <text
-              x={oosX + 6}
-              y={padT + 11}
-              fill="#38BDF8"
-              fontSize="10"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              30% Walk-Forward OOS
-            </text>
-          </>
-        )}
-
-        {/* Area + Line */}
-        <path d={areaD} fill="rgba(16, 185, 129, 0.08)" />
-        <path
-          d={pathD}
-          fill="none"
-          stroke={lastPt.equityPct >= 0 ? '#10B981' : '#F43F5E'}
-          strokeWidth="2"
-        />
-
-        {/* Y Axis labels */}
-        <text x={padL - 6} y={padT + 8} textAnchor="end" fill="#64748B" fontSize="10" fontFamily="JetBrains Mono, monospace">
-          {maxV.toFixed(1)}%
-        </text>
-        <text x={padL - 6} y={zeroY + 3} textAnchor="end" fill="#94A3B8" fontSize="10" fontFamily="JetBrains Mono, monospace">
-          0.0%
-        </text>
-        <text x={padL - 6} y={height - padB} textAnchor="end" fill="#64748B" fontSize="10" fontFamily="JetBrains Mono, monospace">
-          {minV.toFixed(1)}%
-        </text>
-
-        {/* X Axis start / end */}
-        <text x={padL} y={height - 6} fill="#64748B" fontSize="10" fontFamily="JetBrains Mono, monospace">
-          {pts[0].timeIst}
-        </text>
-        <text x={width - padR} y={height - 6} textAnchor="end" fill="#64748B" fontSize="10" fontFamily="JetBrains Mono, monospace">
-          {lastPt.timeIst}
-        </text>
-      </svg>
-    </div>
-  );
-}
-
-export default function BacktestExplorer({
-  result,
-  progress,
-  watchlistCounts,
-  config,
-  onConfigChange,
-  onRunBacktest,
-  onOpenChart,
-}: BacktestExplorerProps) {
-  const [boardSide, setBoardSide] = useState<SignalDirection>('BULL');
-  const [heatmapSide, setHeatmapSide] = useState<SignalDirection>('BULL');
-  const [heatmapMetric, setHeatmapMetric] = useState<'mfe' | 'win' | 'pf'>('mfe');
-  const [selectedBlueprint, setSelectedBlueprint] = useState<SetupBlueprint | null>(null);
-  const [tradeSearch, setTradeSearch] = useState('');
-  const [tradeDirFilter, setTradeDirFilter] = useState<'ALL' | 'BULL' | 'BEAR'>('ALL');
-  const [tradeSplitFilter, setTradeSplitFilter] = useState<'ALL' | 'IS' | 'OOS'>('ALL');
-
-  const activeBlueprints = useMemo(() => {
-    if (!result) return [];
-    return boardSide === 'BULL' ? result.top20Bull : result.top20Bear;
-  }, [result, boardSide]);
-
-  const heatmapLookup = useMemo(() => {
-    const map = new Map<string, HeatmapCell>();
-    if (!result) return map;
-    const cells = heatmapSide === 'BULL' ? result.heatmapBull : result.heatmapBear;
-    for (const c of cells) {
-      map.set(`${c.htfWtBucket}|${c.htfTsiBucket}`, c);
-    }
-    return map;
-  }, [result, heatmapSide]);
-
-  const filteredTrades = useMemo(() => {
-    if (!result) return [];
-    const q = tradeSearch.trim().toUpperCase();
-    return result.trades.filter((t) => {
-      if (tradeDirFilter !== 'ALL' && t.direction !== tradeDirFilter) return false;
-      if (tradeSplitFilter !== 'ALL' && t.split !== tradeSplitFilter) return false;
-      if (selectedBlueprint) {
-        if (
-          t.direction !== selectedBlueprint.direction ||
-          t.trigger !== selectedBlueprint.trigger ||
-          t.ctfWtBucket !== selectedBlueprint.ctfWtBucket
-        ) {
-          return false;
+    pts.forEach((p, idx) => {
+      const x = toX(idx).toFixed(1);
+      const y = toY(p.equityPct).toFixed(1);
+      if (p.split === 'IS') {
+        isPts.push(`${x},${y}`);
+      } else {
+        if (splitX === null) {
+          splitX = Number(x);
+          if (idx > 0) {
+            oosPts.push(`${toX(idx - 1).toFixed(1)},${toY(pts[idx - 1].equityPct).toFixed(1)}`);
+          }
         }
+        oosPts.push(`${x},${y}`);
       }
-      if (q) {
-        return (
-          t.symbol.includes(q) ||
-          t.trigger.toUpperCase().includes(q) ||
-          t.reversalQualifier.toUpperCase().includes(q) ||
-          t.smcTags.some((tag) => tag.toUpperCase().includes(q))
-        );
-      }
-      return true;
     });
-  }, [result, tradeSearch, tradeDirFilter, tradeSplitFilter, selectedBlueprint]);
 
-  const pct =
-    progress.totalSymbols > 0
-      ? Math.min(100, Math.round((progress.processedSymbols / progress.totalSymbols) * 100))
-      : 0;
+    return {
+      width,
+      height,
+      isPts: isPts.join(' '),
+      oosPts: oosPts.join(' '),
+      splitX,
+      zeroY: toY(0),
+      finalVal: pts[pts.length - 1].equityPct,
+    };
+  }, [result?.equityCurve]);
 
-  function openTradeChart(t: BacktestTrade) {
-    onOpenChart({
-      symbol: t.symbol,
-      timeframe: t.timeframe,
-      tradeOverlay: {
-        direction: t.direction,
-        entryTime: t.entryTime,
-        entryPrice: t.entryPrice,
-        exitTime: t.exitTime,
-        exitPrice: t.exitPrice,
-        setupName: t.setupName,
-        netPct: t.netPct,
-      },
-    });
-  }
+  const totalProvenCount = provenBullRules.length + provenBearRules.length;
+  const rulesTestedCount =
+    result?.summary.rulesTested ?? (result ? result.top20Bull.length + result.top20Bear.length : 0);
+  const bestBullRuleWinRate =
+    result?.summary.bestBullRuleWinRate ??
+    (provenBullRules.length > 0 ? Math.max(...provenBullRules.map((b) => b.oosWinRate)) : 0);
+  const bestBearRuleWinRate =
+    result?.summary.bestBearRuleWinRate ??
+    (provenBearRules.length > 0 ? Math.max(...provenBearRules.map((b) => b.oosWinRate)) : 0);
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       {/* Configuration Toolbar */}
-      <section className="rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h1 className="font-display text-xl font-bold tracking-tight text-slate-50">
-              Reversal Discovery Backtest Explorer
-            </h1>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Zero-lookahead Pine Script v6 2x_TSI_WT (EMA) + Smart Money Concepts · 70% In-Sample Discovery / 30% Walk-Forward OOS Validation
-            </p>
-          </div>
-
-          <button
-            type="button"
-            disabled={progress.running}
-            onClick={onRunBacktest}
-            className={`flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-              progress.running
-                ? 'bg-sky-500/20 text-sky-300 cursor-wait'
-                : 'bg-sky-500 text-slate-950 hover:bg-sky-400 cursor-pointer'
-            }`}
-          >
-            <Play className="h-3.5 w-3.5 fill-current" />
-            {progress.running ? `Scanning ${pct}%...` : 'Run Reversal Discovery'}
-          </button>
-        </div>
-
-        {/* Control Row */}
-        <div className="flex flex-wrap items-center gap-4 border-t border-slate-800/80 pt-4">
-          {/* Watchlist */}
-          <div className="flex items-center gap-1 rounded-lg bg-[#0B0F17] p-1 border border-slate-800">
-            {WATCHLISTS.map((w) => (
-              <button
-                key={w.key}
-                type="button"
-                onClick={() => onConfigChange({ ...config, watchlist: w.key })}
-                className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  config.watchlist === w.key
-                    ? 'bg-slate-800 text-slate-50'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
+      <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="flex flex-wrap items-end gap-4">
+            {/* Watchlist */}
+            <div>
+              <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1.5">
+                Watchlist
+              </label>
+              <select
+                value={config.watchlist}
+                onChange={(e) =>
+                  onConfigChange({ ...config, watchlist: e.target.value as WatchlistKey })
+                }
+                className="rounded-lg border border-slate-700 bg-[#090d14] px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
               >
-                {w.label}
-                <span className="ml-1 text-[11px] text-slate-500 font-mono-num">
-                  {watchlistCounts[w.key] ?? ''}
-                </span>
-              </button>
-            ))}
-          </div>
-
-          {/* Timeframe */}
-          <div className="flex items-center gap-1 rounded-lg bg-[#0B0F17] p-1 border border-slate-800">
-            {TIMEFRAMES.map((tf) => (
-              <button
-                key={tf.key}
-                type="button"
-                onClick={() => onConfigChange({ ...config, timeframe: tf.key })}
-                className={`rounded-md px-2.5 py-1.5 text-xs font-medium font-mono-num transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  config.timeframe === tf.key
-                    ? 'bg-sky-500/20 text-sky-300'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {tf.label}
-              </button>
-            ))}
-          </div>
-
-          {/* Lookback */}
-          <div className="flex items-center gap-1 rounded-lg bg-[#0B0F17] p-1 border border-slate-800">
-            {LOOKBACKS.map((days) => (
-              <button
-                key={days}
-                type="button"
-                onClick={() => onConfigChange({ ...config, lookbackDays: days })}
-                className={`rounded-md px-2 py-1.5 text-xs font-mono-num transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  config.lookbackDays === days
-                    ? 'bg-slate-800 text-slate-100'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {days}d
-              </button>
-            ))}
-          </div>
-
-          {/* Entry Mode */}
-          <div className="flex items-center gap-1 rounded-lg bg-[#0B0F17] p-1 border border-slate-800">
-            <button
-              type="button"
-              onClick={() => onConfigChange({ ...config, entryMode: 'next_open' })}
-              className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                config.entryMode === 'next_open'
-                  ? 'bg-slate-800 text-slate-100'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Next Open
-            </button>
-            <button
-              type="button"
-              onClick={() => onConfigChange({ ...config, entryMode: 'signal_close' })}
-              className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                config.entryMode === 'signal_close'
-                  ? 'bg-slate-800 text-slate-100'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Signal Close
-            </button>
-          </div>
-
-          {/* Require SMC Toggle */}
-          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none whitespace-nowrap">
-            <input
-              type="checkbox"
-              checked={config.requireSmc}
-              onChange={(e) => onConfigChange({ ...config, requireSmc: e.target.checked })}
-              className="rounded border-slate-600 bg-[#0B0F17] text-sky-500 focus:ring-sky-500"
-            />
-            Require SMC Confirmation (CHoCH / Sweep / OB)
-          </label>
-        </div>
-
-        {/* Live Progress Bar */}
-        {progress.running && (
-          <div className="space-y-1.5 border-t border-slate-800/80 pt-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono-num">
-              <span className="text-sky-300">{progress.message}</span>
-              <span className="text-slate-400">
-                {progress.processedSymbols}/{progress.totalSymbols} symbols · {progress.tradesFound} reversals found
-              </span>
+                <option value="nifty50">Nifty 50 (50)</option>
+                <option value="personal">Personal 143 (143)</option>
+                <option value="fno">NSE F&amp;O (225)</option>
+                <option value="nifty500">Nifty 500 (507)</option>
+                <option value="all">All NSE Directory</option>
+              </select>
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-              <div
-                className="h-full bg-sky-400 transition-all duration-300"
-                style={{ width: `${Math.max(4, pct)}%` }}
-              />
-            </div>
-          </div>
-        )}
-      </section>
 
-      {/* Empty State before first backtest */}
-      {!result && !progress.running && (
-        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-[#0F1522] px-6 py-16 text-center">
-          <SlidersHorizontal className="h-8 w-8 text-slate-500 mb-3" />
-          <h2 className="font-display text-lg font-semibold text-slate-100">
-            No Backtest Run Stored Yet
-          </h2>
-          <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-400">
-            Select a watchlist and timeframe above, then run Reversal Discovery to fetch &amp; persist NSE candles into SQLite,
-            discover the Top 20 Bull and Top 20 Bear reversal setups out-of-sample, and arm the Live Reversal Alert feed.
-          </p>
-          <button
-            type="button"
-            onClick={onRunBacktest}
-            className="mt-5 flex items-center gap-2 rounded-lg bg-sky-500 px-5 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 transition-colors cursor-pointer"
-          >
-            <Play className="h-3.5 w-3.5 fill-current" />
-            Run First Discovery Scan ({config.watchlist.toUpperCase()} · {config.timeframe === '60m' ? '1H' : config.timeframe})
-          </button>
-        </div>
-      )}
-
-      {result && (
-        <>
-          {/* 5-Column Quantitative KPI Strip */}
-          <section className="grid grid-cols-2 gap-6 border-b border-slate-800 pb-6 md:grid-cols-5">
+            {/* 4 Timeframes: 5m | 1H | 1D | 1W */}
             <div>
-              <div className="text-xs text-slate-400">Qualified Reversals</div>
-              <div className="mt-1 text-2xl font-semibold text-slate-50 font-mono-num">
-                {result.totalQualifiedTrades.toLocaleString('en-IN')}
-              </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 font-mono-num">
-                {result.symbolsEvaluated} symbols · {result.totalBarsScanned.toLocaleString('en-IN')} bars
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-400">Out-of-Sample Win Rate</div>
-              <div className={`mt-1 text-2xl font-semibold font-mono-num ${result.summary.oosWinRate >= 50 ? 'text-emerald-400' : 'text-amber-300'}`}>
-                {result.summary.oosWinRate.toFixed(1)}%
-              </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 font-mono-num">
-                Bull {result.summary.bullWinRate.toFixed(1)}% · Bear {result.summary.bearWinRate.toFixed(1)}%
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-400">OOS Profit Factor</div>
-              <div className={`mt-1 text-2xl font-semibold font-mono-num ${result.summary.oosProfitFactor >= 1.2 ? 'text-emerald-400' : 'text-slate-100'}`}>
-                {result.summary.oosProfitFactor.toFixed(2)}
-              </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 font-mono-num">
-                Net of {result.config.costBps} bps India intraday cost
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-400">Overall Expectancy</div>
-              <div className={`mt-1 text-2xl font-semibold font-mono-num ${result.summary.overallExpectancyR >= 0 ? 'text-sky-400' : 'text-rose-400'}`}>
-                {result.summary.overallExpectancyR >= 0 ? '+' : ''}
-                {result.summary.overallExpectancyR.toFixed(2)}R
-              </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 font-mono-num">
-                All-sample Win {result.summary.overallWinRate.toFixed(1)}%
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-400">HTF WT + TSI × MFE Corr</div>
-              <div className="mt-1 text-2xl font-semibold text-slate-50 font-mono-num">
-                {result.summary.htfTsiWtCorrelation >= 0 ? '+' : ''}
-                {result.summary.htfTsiWtCorrelation.toFixed(2)}
-              </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 font-mono-num">
-                Run {result.config.watchlist} · {result.config.timeframe === '60m' ? '1H' : result.config.timeframe}
-              </div>
-            </div>
-          </section>
-
-          {/* Top 20 Bull & Top 20 Bear Leaderboards */}
-          <section className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <h2 className="font-display text-lg font-bold text-slate-50">
-                  Top 20 {boardSide === 'BULL' ? 'Bullish' : 'Bearish'} Reversal Setups
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Ranked by 30% Out-of-Sample Expectancy (R) &amp; Profit Factor (prioritizing N &ge; 30). Click any setup row to filter the Trade Audit Table below.
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2">
-                {selectedBlueprint && (
-                  <button
-                    type="button"
-                    onClick={() => setSelectedBlueprint(null)}
-                    className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
-                  >
-                    Clear Setup Filter
-                  </button>
-                )}
-                <div className="flex items-center gap-1 rounded-lg bg-[#111827] p-1 border border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => setBoardSide('BULL')}
-                    className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      boardSide === 'BULL'
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                    Top 20 Bull ({result.top20Bull.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBoardSide('BEAR')}
-                    className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      boardSide === 'BEAR'
-                        ? 'bg-rose-500/20 text-rose-300'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <ArrowDownRight className="h-3.5 w-3.5" />
-                    Top 20 Bear ({result.top20Bear.length})
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#111827]">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-800 text-slate-400">
-                    <th className="px-3 py-3 font-medium">Rank</th>
-                    <th className="px-3 py-3 font-medium">Trigger &amp; Oscillator Coordinates</th>
-                    <th className="px-3 py-3 font-medium">HTF State / SMC</th>
-                    <th className="px-3 py-3 font-medium text-right">Samples (IS/OOS)</th>
-                    <th className="px-3 py-3 font-medium text-right">OOS Win %</th>
-                    <th className="px-3 py-3 font-medium text-right">OOS PF</th>
-                    <th className="px-3 py-3 font-medium text-right">OOS Exp (R)</th>
-                    <th className="px-3 py-3 font-medium text-right">Avg Move</th>
-                    <th className="px-3 py-3 font-medium text-right">MFE / MAE</th>
-                    <th className="px-3 py-3 font-medium text-right">6b / 12b / EOD</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70">
-                  {activeBlueprints.length === 0 ? (
-                    <tr>
-                      <td colSpan={10} className="px-4 py-10 text-center text-slate-500">
-                        No {boardSide.toLowerCase()} setups met walk-forward validation thresholds for this run.
-                        Try expanding the lookback window or disabling the strict SMC filter.
-                      </td>
-                    </tr>
-                  ) : (
-                    activeBlueprints.map((bp) => {
-                      const isSelected = selectedBlueprint?.id === bp.id;
-                      return (
-                        <tr
-                          key={bp.id}
-                          onClick={() => setSelectedBlueprint(isSelected ? null : bp)}
-                          className={`cursor-pointer transition-colors ${
-                            isSelected ? 'bg-sky-500/10' : 'hover:bg-slate-800/40'
-                          }`}
-                        >
-                          <td className="px-3 py-3 font-mono-num font-semibold text-slate-300">
-                            #{bp.rank}
-                          </td>
-                          <td className="px-3 py-3">
-                            <div className="font-medium text-slate-100">
-                              <span className={bp.direction === 'BULL' ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                                {bp.trigger.replace(/_BULL|_BEAR/g, '')}
-                              </span>
-                              <span className="mx-1.5 text-slate-600">·</span>
-                              <span className="font-mono-num text-slate-300">CTF [{bp.ctfWtBucket}]</span>
-                              <span className="mx-1.5 text-slate-600">·</span>
-                              <span className="font-mono-num text-slate-300">HTF WT [{bp.htfWtBucket}]</span>
-                            </div>
-                            <div className="mt-0.5 text-[11px] text-slate-400 font-mono-num">
-                              HTF TSI [{bp.htfTsiBucket}] ({bp.htfTsiAligned ? 'Aligned' : 'Counter'})
-                              {bp.specificTsiAligned != null && (
-                                <> · 5m/15m TSI {bp.specificTsiAligned ? 'Aligned' : 'Divergent'}</>
-                              )}
-                            </div>
-                          </td>
-                          <td className="px-3 py-3 text-slate-300 font-mono-num text-[11px]">
-                            <div>{bp.htfActiveState}</div>
-                            <div className="text-slate-400">{bp.smcConfluence}</div>
-                          </td>
-                          <td className="px-3 py-3 text-right font-mono-num">
-                            <div className={bp.meetsMinSamples ? 'text-slate-100' : 'text-amber-300'}>
-                              N={bp.totalSamples}
-                            </div>
-                            <div className="text-[11px] text-slate-500">
-                              {bp.isSamples} / {bp.oosSamples}
-                            </div>
-                          </td>
-                          <td className="px-3 py-3 text-right font-mono-num">
-                            <span className={bp.oosWinRate >= 52 ? 'text-emerald-400 font-medium' : 'text-slate-300'}>
-                              {bp.oosWinRate.toFixed(1)}%
-                            </span>
-                            <div className="text-[11px] text-slate-500">IS {bp.isWinRate.toFixed(0)}%</div>
-                          </td>
-                          <td className="px-3 py-3 text-right font-mono-num">
-                            <span className={bp.oosProfitFactor >= 1.3 ? 'text-emerald-400 font-semibold' : 'text-slate-200'}>
-                              {bp.oosProfitFactor.toFixed(2)}
-                            </span>
-                          </td>
-                          <td className="px-3 py-3 text-right font-mono-num">
-                            <span className={bp.oosExpectancyR >= 0 ? 'text-sky-400 font-semibold' : 'text-rose-400'}>
-                              {bp.oosExpectancyR >= 0 ? '+' : ''}
-                              {bp.oosExpectancyR.toFixed(2)}R
-                            </span>
-                          </td>
-                          <td className="px-3 py-3 text-right font-mono-num">
-                            <span className={bp.oosAvgMovePct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-                              {fmtSigned(bp.oosAvgMovePct)}
-                            </span>
-                          </td>
-                          <td className="px-3 py-3 text-right font-mono-num text-[11px]">
-                            <span className="text-emerald-400">+{bp.oosAvgMfePct.toFixed(2)}%</span>
-                            <span className="mx-1 text-slate-600">/</span>
-                            <span className="text-rose-400">-{bp.oosAvgMaePct.toFixed(2)}%</span>
-                          </td>
-                          <td className="px-3 py-3 text-right font-mono-num text-[11px] text-slate-300">
-                            {fmtSigned(bp.avgRet6Pct, '')}% / {fmtSigned(bp.avgRet12Pct, '')}% / {fmtSigned(bp.avgRetEodPct, '')}%
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </section>
-
-          {/* HTF TSI × HTF WaveTrend Correlation Heatmap */}
-          <section className="rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <h2 className="font-display text-base font-bold text-slate-50">
-                  HTF1 TSI &times; HTF1 WaveTrend Correlation Heatmap
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Rows = HTF1 WaveTrend level bucket · Columns = HTF1 Normalized TSI level bucket · Cell shows selected metric &amp; sample count
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1 rounded-lg bg-[#0B0F17] p-1 border border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => setHeatmapSide('BULL')}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
-                      heatmapSide === 'BULL' ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-400'
-                    }`}
-                  >
-                    Bull Reversals
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setHeatmapSide('BEAR')}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
-                      heatmapSide === 'BEAR' ? 'bg-rose-500/20 text-rose-300' : 'text-slate-400'
-                    }`}
-                  >
-                    Bear Reversals
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-1 rounded-lg bg-[#0B0F17] p-1 border border-slate-800">
-                  {(
-                    [
-                      ['mfe', 'Avg MFE %'],
-                      ['win', 'Win Rate %'],
-                      ['pf', 'Profit Factor'],
-                    ] as const
-                  ).map(([k, lbl]) => (
+              <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1.5">
+                Timeframe (CTF → HTF1)
+              </label>
+              <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
+                {ALL_TFS.map((tf) => {
+                  const active = config.timeframe === tf.id;
+                  return (
                     <button
-                      key={k}
+                      key={tf.id}
                       type="button"
-                      onClick={() => setHeatmapMetric(k)}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer whitespace-nowrap ${
-                        heatmapMetric === k ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                      onClick={() => handleTfSelect(tf.id)}
+                      className={`px-2.5 py-1.5 rounded-md text-xs font-mono-num font-medium transition-colors ${
+                        active
+                          ? 'bg-sky-500/20 text-sky-300'
+                          : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      {lbl}
+                      {tf.label}
                     </button>
-                  ))}
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Lookback Window */}
+            <div>
+              <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1.5">
+                Lookback
+              </label>
+              <select
+                value={config.lookbackDays}
+                onChange={(e) =>
+                  onConfigChange({ ...config, lookbackDays: Number(e.target.value) })
+                }
+                className="rounded-lg border border-slate-700 bg-[#090d14] px-3 py-2 text-xs font-mono-num text-slate-100 focus:outline-none focus:border-sky-500"
+              >
+                <option value={15}>15 Days</option>
+                <option value={30}>30 Days</option>
+                <option value={60}>60 Days</option>
+                <option value={180}>6 Months</option>
+                <option value={365}>1 Year</option>
+                <option value={1095}>3 Years</option>
+                <option value={1825}>5 Years (1D)</option>
+                <option value={3650}>10 Years (1W)</option>
+              </select>
+            </div>
+
+            {/* Entry Execution */}
+            <div>
+              <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1.5">
+                Entry Fill
+              </label>
+              <select
+                value={config.entryMode}
+                onChange={(e) =>
+                  onConfigChange({
+                    ...config,
+                    entryMode: e.target.value as 'next_open' | 'signal_close',
+                  })
+                }
+                className="rounded-lg border border-slate-700 bg-[#090d14] px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+              >
+                <option value="next_open">Next Bar Open</option>
+                <option value="signal_close">Signal Close</option>
+              </select>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={isSameConfigRunning}
+            onClick={onRunBacktest}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            <span>{isSameConfigRunning ? `Scanning ${pct}%...` : 'Run Reversal Backtest'}</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-xs text-slate-400">
+          <span>
+            Pure EMA WaveTrend (7/18/4) + Normalized TSI (13/25/13) · Mapped HTF1:{' '}
+            <strong className="font-mono-num text-slate-200">{fmtHtf(config.timeframe)}</strong>{' '}
+            · Hard ±35 1D/1W Exhaustion Guard · Proven Rule Gate N ≥ 20 &amp; OOS ≥ 6
+          </span>
+          <span className="font-mono-num text-slate-500">
+            Cost: {config.costBps} bps/side · 70% IS / 30% OOS Walk-Forward
+          </span>
+        </div>
+
+        {isRunning && progress && (
+          <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3 space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-slate-200">{progress.message}</span>
+              <span className="font-mono-num text-sky-400">
+                {progress.processedSymbols}/{progress.totalSymbols} · {progress.tradesFound} setups
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+              <div className="h-full bg-sky-500 transition-all" style={{ width: `${pct}%` }} />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {!result ? (
+        <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-12 text-center">
+          <h3 className="text-base font-semibold text-slate-100">
+            Run a Pure Reversal Correlation Backtest
+          </h3>
+          <p className="text-sm text-slate-400 mt-1.5 max-w-xl mx-auto">
+            Select a watchlist and timeframe (5m, 1H, 1D, or 1W) above to discover proven oscillator rules (N ≥ 20 &amp; OOS ≥ 6), then inspect stocks actively triggering those rules on their latest candle.
+          </p>
+        </div>
+      ) : (
+        <>
+          {/* ================================================================= */}
+          {/* PART 1: HISTORICAL DISCOVERY (WHAT RULES WORK BEST)               */}
+          {/* ================================================================= */}
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs uppercase tracking-wider font-semibold text-slate-400">
+                Part 1 · Historical Discovery — Proven Setup Rules ({fmtTf(result.config.timeframe)} · {result.symbolsEvaluated} Symbols)
+              </h2>
+              {selectedRuleId && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedRuleId(null)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs text-sky-300 border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20"
+                >
+                  <FilterX className="w-3.5 h-3.5" />
+                  <span>Clear Rule Filter</span>
+                </button>
+              )}
+            </div>
+
+            {/* 4 Clean KPI Cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+                <div className="text-xs text-slate-400">Rules Tested</div>
+                <div className="font-mono-num text-2xl font-semibold text-slate-100 mt-1">
+                  {rulesTestedCount.toLocaleString()}
+                </div>
+                <div className="font-mono-num text-[11px] text-slate-500 mt-1">
+                  {totalProvenCount} proven (N≥20) · {result.totalQualifiedTrades.toLocaleString()} trades
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+                <div className="text-xs text-slate-400">Best Bull Rule Win %</div>
+                <div className="font-mono-num text-2xl font-semibold text-emerald-400 mt-1">
+                  {bestBullRuleWinRate.toFixed(1)}%
+                </div>
+                <div className="font-mono-num text-xs text-slate-500 mt-1">
+                  {provenBullRules.length} proven Bull rules · OOS {result.summary.oosWinRate.toFixed(1)}%
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+                <div className="text-xs text-slate-400">Best Bear Rule Win %</div>
+                <div className="font-mono-num text-2xl font-semibold text-rose-400 mt-1">
+                  {bestBearRuleWinRate.toFixed(1)}%
+                </div>
+                <div className="font-mono-num text-xs text-slate-500 mt-1">
+                  {provenBearRules.length} proven Bear rules · PF {result.summary.oosProfitFactor.toFixed(2)}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+                <div className="text-xs text-slate-400">Avg Reversal Move %</div>
+                <div
+                  className={`font-mono-num text-2xl font-semibold mt-1 ${
+                    result.summary.oosAvgMovePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {fmtSigned(result.summary.oosAvgMovePct, 2)}%
+                </div>
+                <div className="font-mono-num text-[11px] text-slate-500 mt-1">
+                  HTF Corr {fmtSigned(result.summary.htfTsiWtCorrelation, 2)} · Split {result.isSplitCutoffIst.split(',')[0]}
                 </div>
               </div>
             </div>
 
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-[11px] font-mono-num">
-                <thead>
-                  <tr>
-                    <th className="border border-slate-800/80 bg-[#0B0F17] px-2 py-2 text-left text-slate-400">
-                      HTF WT \ TSI
-                    </th>
-                    {WT_BUCKETS.map((b) => (
-                      <th
-                        key={b}
-                        className="border border-slate-800/80 bg-[#0B0F17] px-2 py-2 text-center font-medium text-slate-400 whitespace-nowrap"
-                      >
-                        {b}
-                      </th>
+            {/* 5x5 Macro Correlation Heatmap */}
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-5 space-y-4">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-semibold text-slate-100">
+                    5×5 HTF1 ({fmtHtf(result.config.timeframe)}) WaveTrend × TSI Zone Heatmap
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-1">
+                    <strong className="text-slate-300">n</strong> = historical reversals tested in this zone (cells with n &lt; 15 are dimmed as low-sample noise). Click any cell to filter rules, live picks, and trades.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setHeatmapDir('BULL')}
+                      className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                        heatmapDir === 'BULL'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Bull Reversals
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHeatmapDir('BEAR')}
+                      className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                        heatmapDir === 'BEAR'
+                          ? 'bg-rose-500/20 text-rose-300'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Bear Reversals
+                    </button>
+                  </div>
+
+                  {selectedZoneCell && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedZoneCell(null)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-sky-300 border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20"
+                    >
+                      <FilterX className="w-3.5 h-3.5" />
+                      <span>Clear Zone</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <div className="min-w-[680px]">
+                  <div className="grid grid-cols-6 gap-2 mb-2">
+                    <div className="flex items-end pb-1 text-[11px] font-medium text-slate-500">
+                      HTF1 WT ↓ / HTF1 TSI →
+                    </div>
+                    {ZONES.map((z) => (
+                      <div key={z} className="text-center pb-1">
+                        <div className="text-xs font-medium text-slate-200">{ZONE_META[z].short}</div>
+                        <div className="font-mono-num text-[10px] text-slate-500">{ZONE_META[z].range}</div>
+                      </div>
                     ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {WT_BUCKETS.map((wtB) => (
-                    <tr key={wtB}>
-                      <td className="border border-slate-800/80 bg-[#0B0F17] px-2 py-2 font-medium text-slate-300 whitespace-nowrap">
-                        {wtB}
-                      </td>
-                      {WT_BUCKETS.map((tsiB) => {
-                        const cell = heatmapLookup.get(`${wtB}|${tsiB}`);
-                        return (
-                          <td
-                            key={tsiB}
-                            title={
-                              cell
-                                ? `HTF WT ${wtB} × HTF TSI ${tsiB}: N=${cell.samples}, Win ${cell.winRate}%, MFE +${cell.avgMfePct}%, PF ${cell.profitFactor}`
-                                : 'No samples'
-                            }
-                            className={`border border-slate-800/80 px-1.5 py-2 text-center ${heatCellBg(
-                              cell,
-                              heatmapMetric
-                            )}`}
-                          >
-                            {cell ? (
-                              <div>
-                                <div className="font-semibold">
-                                  {heatmapMetric === 'mfe'
-                                    ? `+${cell.avgMfePct.toFixed(2)}%`
-                                    : heatmapMetric === 'win'
-                                      ? `${cell.winRate.toFixed(0)}%`
-                                      : cell.profitFactor.toFixed(2)}
-                                </div>
-                                <div className="text-[10px] opacity-70">n={cell.samples}</div>
-                              </div>
-                            ) : (
-                              <span>—</span>
-                            )}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </div>
+
+                  <div className="space-y-2">
+                    {ZONES.map((wtZone) => (
+                      <div key={wtZone} className="grid grid-cols-6 gap-2 items-stretch">
+                        <div className="flex flex-col justify-center pr-2">
+                          <div className="text-xs font-medium text-slate-200">
+                            {ZONE_META[wtZone].short}
+                          </div>
+                          <div className="font-mono-num text-[10px] text-slate-500">
+                            {ZONE_META[wtZone].range}
+                          </div>
+                        </div>
+
+                        {ZONES.map((tsiZone) => {
+                          const cell = heatmapMap.get(`${wtZone}__${tsiZone}`);
+                          const isSelected =
+                            selectedZoneCell?.direction === heatmapDir &&
+                            selectedZoneCell?.htfWtZone === wtZone &&
+                            selectedZoneCell?.htfTsiZone === tsiZone;
+
+                          return (
+                            <button
+                              key={`${wtZone}-${tsiZone}`}
+                              type="button"
+                              disabled={!cell || cell.samples === 0}
+                              onClick={() => {
+                                if (!cell || cell.samples === 0) return;
+                                setSelectedZoneCell((cur) =>
+                                  cur &&
+                                  cur.direction === heatmapDir &&
+                                  cur.htfWtZone === wtZone &&
+                                  cur.htfTsiZone === tsiZone
+                                    ? null
+                                    : { htfWtZone: wtZone, htfTsiZone: tsiZone, direction: heatmapDir }
+                                );
+                              }}
+                              className={`rounded-lg border px-3 py-2.5 text-center transition-all disabled:cursor-default ${heatmapCellBg(
+                                cell,
+                                isSelected
+                              )}`}
+                            >
+                              {!cell || cell.samples === 0 ? (
+                                <div className="font-mono-num text-xs text-slate-600 py-2">—</div>
+                              ) : (
+                                <>
+                                  <div
+                                    className={`font-mono-num text-sm font-semibold ${
+                                      cell.winRate >= 55
+                                        ? 'text-emerald-300'
+                                        : cell.winRate < 45
+                                          ? 'text-rose-300'
+                                          : 'text-slate-100'
+                                    }`}
+                                  >
+                                    {cell.winRate.toFixed(1)}%
+                                  </div>
+                                  <div
+                                    className={`font-mono-num text-[11px] mt-0.5 ${
+                                      cell.avgMovePct >= 0 ? 'text-emerald-400/90' : 'text-rose-400/90'
+                                    }`}
+                                  >
+                                    {fmtSigned(cell.avgMovePct, 2)}%
+                                  </div>
+                                  <div className="font-mono-num text-[10px] text-slate-400 mt-0.5">
+                                    n={cell.samples}
+                                    {cell.lowConfidence ? ' (low)' : ''}
+                                  </div>
+                                </>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
             </div>
-          </section>
+
+            {/* Compact Proven Setup Rules Summary (NO stale symbol lists) */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-100">
+                    Proven Setup Rules Summary (Strictly N ≥ 20 &amp; OOS ≥ 6)
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Historically validated oscillator rules used to score live stocks below. Click any rule to inspect its historical trades in the audit log.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowRulesSummary((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-700 bg-[#090d14] text-xs text-slate-300 hover:text-white"
+                >
+                  <span>{showRulesSummary ? 'Hide Rules' : 'Show Rules'}</span>
+                  {showRulesSummary ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+
+              {showRulesSummary && (
+                <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                  {renderProvenRulesColumn('Proven Bullish Rules', 'BULL', provenBullRules)}
+                  {renderProvenRulesColumn('Proven Bearish Rules', 'BEAR', provenBearRules)}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* ================================================================= */}
+          {/* PART 2: MAIN ACTIONABLE SECTION — LIVE TOP 20 STOCK PICKS         */}
+          {/* ================================================================= */}
+          <div className="pt-2 border-t border-slate-800/80 space-y-3">
+            <h2 className="text-xs uppercase tracking-wider font-semibold text-emerald-400">
+              Part 2 · Actionable Live / Next-Session Stock Picks ({fmtTf(result.config.timeframe)})
+            </h2>
+            <LiveActionablePicksBoard
+              mode="explorer"
+              timeframe={result.config.timeframe}
+              bullPicks={activeLiveBull}
+              bearPicks={activeLiveBear}
+              scannedAt={activeLiveScannedAt}
+              exhaustionBlockedCount={activeLiveBlocked}
+              provenRuleCount={totalProvenCount}
+              scanningLive={scanningLive}
+              scanError={liveScanError}
+              selectedZoneCell={selectedZoneCell}
+              onScanLatestBars={handleScanLatestBars}
+              onOpenChart={(sym, tf) => onOpenChart(sym, tf)}
+            />
+          </div>
 
           {/* Walk-Forward Equity Curve */}
-          <section className="rounded-xl border border-slate-800 bg-[#111827] p-5">
-            <EquityCurveChart result={result} />
-          </section>
+          {equitySvg && (
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-100">
+                    Walk-Forward Cumulative Net Return Curve (70% IS / 30% OOS)
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Slate line = In-Sample discovery (70%) · Emerald line = Out-of-Sample validation (30%) after {result.config.costBps} bps/side cost.
+                  </p>
+                </div>
+                <div
+                  className={`font-mono-num text-sm font-semibold ${
+                    equitySvg.finalVal >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  Cumulative: {fmtSigned(equitySvg.finalVal, 2)}%
+                </div>
+              </div>
+              <div className="w-full overflow-x-auto">
+                <svg
+                  viewBox={`0 0 ${equitySvg.width} ${equitySvg.height}`}
+                  className="w-full h-40 min-w-[600px]"
+                  preserveAspectRatio="none"
+                >
+                  <line
+                    x1="0"
+                    y1={equitySvg.zeroY}
+                    x2={equitySvg.width}
+                    y2={equitySvg.zeroY}
+                    stroke="#334155"
+                    strokeDasharray="4 4"
+                    strokeWidth="1"
+                  />
+                  {equitySvg.splitX !== null && (
+                    <line
+                      x1={equitySvg.splitX}
+                      y1="0"
+                      x2={equitySvg.splitX}
+                      y2={equitySvg.height}
+                      stroke="#38bdf8"
+                      strokeDasharray="4 4"
+                      strokeWidth="1"
+                      opacity="0.7"
+                    />
+                  )}
+                  {equitySvg.isPts && (
+                    <polyline
+                      fill="none"
+                      stroke="#94a3b8"
+                      strokeWidth="2"
+                      points={equitySvg.isPts}
+                    />
+                  )}
+                  {equitySvg.oosPts && (
+                    <polyline
+                      fill="none"
+                      stroke="#10b981"
+                      strokeWidth="2.2"
+                      points={equitySvg.oosPts}
+                    />
+                  )}
+                </svg>
+              </div>
+            </div>
+          )}
 
-          {/* Trade-by-Trade Audit Table */}
-          <section className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* Historical Trade-by-Trade Audit Table */}
+          <div className="rounded-xl border border-slate-800 bg-[#0d131f] overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="font-display text-base font-bold text-slate-50">
-                  Trade-by-Trade Audit Log ({filteredTrades.length})
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Click any trade row to open the synced candlestick + SMC + 2x_TSI_WT interactive chart modal.
+                <h3 className="text-sm font-semibold text-slate-100">
+                  Historical Trade-by-Trade Reversal Audit Log
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Showing {filteredTrades.length} historical trades · Click any row to inspect candlesticks &amp; oscillators.
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
-                  <input
-                    type="text"
-                    value={tradeSearch}
-                    onChange={(e) => setTradeSearch(e.target.value)}
-                    placeholder="Filter symbol, trigger, SMC..."
-                    className="w-52 rounded-lg border border-slate-800 bg-[#111827] pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
-                  />
-                </div>
-
-                <div className="flex items-center gap-1 rounded-lg bg-[#111827] p-1 border border-slate-800">
+                <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
                   {(['ALL', 'BULL', 'BEAR'] as const).map((d) => (
                     <button
                       key={d}
                       type="button"
                       onClick={() => setTradeDirFilter(d)}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
-                        tradeDirFilter === d ? 'bg-slate-800 text-slate-100' : 'text-slate-400'
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                        tradeDirFilter === d
+                          ? d === 'BULL'
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : d === 'BEAR'
+                              ? 'bg-rose-500/20 text-rose-300'
+                              : 'bg-slate-700 text-slate-100'
+                          : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      {d}
+                      {d === 'ALL' ? 'All' : d === 'BULL' ? 'Bull' : 'Bear'}
                     </button>
                   ))}
                 </div>
 
-                <div className="flex items-center gap-1 rounded-lg bg-[#111827] p-1 border border-slate-800">
+                <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
                   {(['ALL', 'OOS', 'IS'] as const).map((sp) => (
                     <button
                       key={sp}
                       type="button"
                       onClick={() => setTradeSplitFilter(sp)}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
-                        tradeSplitFilter === sp ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400'
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium ${
+                        tradeSplitFilter === sp
+                          ? 'bg-slate-700 text-slate-100'
+                          : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      {sp}
+                      {sp === 'ALL' ? 'All Splits' : sp}
                     </button>
                   ))}
                 </div>
+
+                <select
+                  value={tradeSortKey}
+                  onChange={(e) => setTradeSortKey(e.target.value as TradeSortKey)}
+                  className="rounded-lg border border-slate-700 bg-[#090d14] px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+                >
+                  <option value="signalTime">Sort: Timestamp</option>
+                  <option value="setupScore">Sort: Score</option>
+                  <option value="netPct">Sort: Net Return %</option>
+                  <option value="mfePct">Sort: MFE Move %</option>
+                  <option value="ctfWtBars">Sort: CTF Bars</option>
+                  <option value="htfWtBars">Sort: HTF Bars</option>
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => setTradeSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-700 bg-[#090d14] text-xs font-mono-num text-slate-200 hover:border-slate-500"
+                >
+                  {tradeSortDir === 'asc' ? (
+                    <ArrowUp className="w-3.5 h-3.5 text-sky-400" />
+                  ) : (
+                    <ArrowDown className="w-3.5 h-3.5 text-sky-400" />
+                  )}
+                  <span>{tradeSortDir === 'asc' ? 'Asc' : 'Desc'}</span>
+                </button>
               </div>
             </div>
 
-            <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#111827]">
-              <table className="w-full text-left text-xs">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="border-b border-slate-800 text-slate-400">
-                    <th className="px-3 py-3 font-medium">Symbol</th>
-                    <th className="px-3 py-3 font-medium">Signal &amp; Split</th>
-                    <th className="px-3 py-3 font-medium">Timestamp (IST)</th>
-                    <th className="px-3 py-3 font-medium">Qualifier &amp; SMC</th>
-                    <th className="px-3 py-3 font-medium text-right">CTF / HTF WT / HTF TSI</th>
-                    <th className="px-3 py-3 font-medium text-right">Entry → Exit</th>
-                    <th className="px-3 py-3 font-medium text-right">Net % / R</th>
-                    <th className="px-3 py-3 font-medium text-right">MFE / MAE</th>
-                    <th className="px-3 py-3 font-medium text-right">Chart</th>
+                  <tr className="border-b border-slate-800 bg-[#0a0f18] text-[11px] uppercase tracking-wider text-slate-400">
+                    <th className="px-4 py-2.5 font-medium">Symbol</th>
+                    <th className="px-3 py-2.5 font-medium">Dir / Split</th>
+                    <th className="px-3 py-2.5 font-medium">
+                      <button
+                        type="button"
+                        onClick={() => handleTradeSort('signalTime')}
+                        className="inline-flex items-center gap-1 hover:text-slate-100"
+                      >
+                        <span>Timestamp (IST)</span>
+                        {renderTradeSortIcon('signalTime')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2.5 font-medium text-right">
+                      <button
+                        type="button"
+                        onClick={() => handleTradeSort('setupScore')}
+                        className="inline-flex items-center gap-1 hover:text-slate-100 ml-auto"
+                      >
+                        <span>Score</span>
+                        {renderTradeSortIcon('setupScore')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2.5 font-medium">
+                      <button
+                        type="button"
+                        onClick={() => handleTradeSort('ctfWtBars')}
+                        className="inline-flex items-center gap-1 hover:text-slate-100"
+                      >
+                        <span>CTF WT / TSI &amp; Bars</span>
+                        {renderTradeSortIcon('ctfWtBars')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2.5 font-medium">
+                      <button
+                        type="button"
+                        onClick={() => handleTradeSort('htfWtBars')}
+                        className="inline-flex items-center gap-1 hover:text-slate-100"
+                      >
+                        <span>HTF1 WT / TSI &amp; Bars</span>
+                        {renderTradeSortIcon('htfWtBars')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2.5 font-medium text-right">
+                      <button
+                        type="button"
+                        onClick={() => handleTradeSort('netPct')}
+                        className="inline-flex items-center gap-1 hover:text-slate-100 ml-auto"
+                      >
+                        <span>Net %</span>
+                        {renderTradeSortIcon('netPct')}
+                      </button>
+                    </th>
+                    <th className="px-4 py-2.5 font-medium text-right">
+                      <button
+                        type="button"
+                        onClick={() => handleTradeSort('mfePct')}
+                        className="inline-flex items-center gap-1 hover:text-slate-100 ml-auto"
+                      >
+                        <span>MFE / MAE</span>
+                        {renderTradeSortIcon('mfePct')}
+                      </button>
+                    </th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/70">
-                  {filteredTrades.slice(0, 120).map((t) => (
-                    <tr
-                      key={t.id}
-                      onClick={() => openTradeChart(t)}
-                      className="cursor-pointer hover:bg-slate-800/40 transition-colors"
-                    >
-                      <td className="px-3 py-2.5 font-semibold text-slate-100 whitespace-nowrap">
-                        {t.symbol}
-                      </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap font-mono-num">
-                        <span className={t.direction === 'BULL' ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                          {t.direction} {t.trigger.replace(/_BULL|_BEAR/g, '')}
-                        </span>
-                        <span className="mx-1.5 text-slate-600">·</span>
-                        <span className={t.split === 'OOS' ? 'text-sky-400' : 'text-slate-500'}>
-                          {t.split}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2.5 font-mono-num text-slate-400 whitespace-nowrap">
-                        {t.signalTimeIst}
-                      </td>
-                      <td className="px-3 py-2.5 text-slate-300">
-                        <span>{t.reversalQualifier}</span>
-                        {t.smcTags.length > 0 && (
-                          <span className="ml-1.5 text-[11px] text-sky-300/90">
-                            · {t.smcTags.slice(0, 2).join(' · ')}
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono-num text-[11px] text-slate-300 whitespace-nowrap">
-                        {t.ctfWt1.toFixed(1)} / {t.htfWt1.toFixed(1)} / {t.htfTsi.toFixed(1)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono-num text-slate-300 whitespace-nowrap">
-                        ₹{t.entryPrice.toFixed(1)} → ₹{t.exitPrice.toFixed(1)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono-num whitespace-nowrap">
-                        <span className={t.netPct >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                          {fmtSigned(t.netPct)}
-                        </span>
-                        <span className="ml-1.5 text-[11px] text-slate-400">
-                          ({t.rMultiple >= 0 ? '+' : ''}
-                          {t.rMultiple.toFixed(2)}R)
-                        </span>
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono-num text-[11px] whitespace-nowrap">
-                        <span className="text-emerald-400">+{t.mfePct.toFixed(2)}%</span>
-                        <span className="mx-1 text-slate-600">/</span>
-                        <span className="text-rose-400">-{t.maePct.toFixed(2)}%</span>
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
-                        <LineChart className="inline h-4 w-4 text-slate-400 hover:text-sky-400" />
+                <tbody className="divide-y divide-slate-800/70 text-xs">
+                  {filteredTrades.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
+                        No trades match the active filters.
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    filteredTrades.map((t) => (
+                      <tr
+                        key={t.id}
+                        onClick={() =>
+                          onOpenChart(t.symbol, t.timeframe, {
+                            direction: t.direction,
+                            entryTime: t.entryTime,
+                            entryPrice: t.entryPrice,
+                            exitTime: t.exitTime,
+                            exitPrice: t.exitPrice,
+                            netPct: t.netPct,
+                            score: t.setupScore,
+                          })
+                        }
+                        className="hover:bg-slate-800/35 cursor-pointer transition-colors"
+                      >
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="font-mono-num font-semibold text-slate-100">
+                              {t.symbol}
+                            </span>
+                            <TvLink symbol={t.symbol} compact />
+                          </div>
+                        </td>
+
+                        <td className="px-3 py-2.5 whitespace-nowrap font-mono-num">
+                          <span
+                            className={
+                              t.direction === 'BULL'
+                                ? 'text-emerald-400 font-semibold'
+                                : 'text-rose-400 font-semibold'
+                            }
+                          >
+                            {t.direction}
+                          </span>
+                          <span className="text-slate-500"> · {t.split}</span>
+                        </td>
+
+                        <td className="px-3 py-2.5 whitespace-nowrap font-mono-num text-slate-400">
+                          {t.signalTimeIst}
+                        </td>
+
+                        <td className="px-3 py-2.5 whitespace-nowrap text-right font-mono-num">
+                          <span className={`font-semibold ${scoreColor(t.setupScore)}`}>
+                            {t.setupScore}
+                          </span>
+                        </td>
+
+                        <td className="px-3 py-2.5 whitespace-nowrap font-mono-num">
+                          <span className="text-slate-200">
+                            WT {fmtSigned(t.ctfWt1, 1)} ({t.ctfWtBars}b)
+                          </span>
+                          <span className="text-slate-500"> · </span>
+                          <span className="text-slate-400">
+                            TSI {fmtSigned(t.ctfTsi, 1)} ({t.ctfTsiBars}b)
+                          </span>
+                        </td>
+
+                        <td className="px-3 py-2.5 whitespace-nowrap font-mono-num">
+                          <span className="text-slate-200">
+                            WT {fmtSigned(t.htfWt1, 1)} {t.htfWtRegime} ({t.htfWtBars}b)
+                          </span>
+                          <span className="text-slate-500"> · </span>
+                          <span className="text-slate-400">
+                            TSI {fmtSigned(t.htfTsi, 1)} ({t.htfTsiBars}b)
+                          </span>
+                        </td>
+
+                        <td className="px-3 py-2.5 whitespace-nowrap text-right font-mono-num">
+                          <span
+                            className={`font-semibold ${
+                              t.netPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {fmtSigned(t.netPct, 2)}%
+                          </span>
+                        </td>
+
+                        <td className="px-4 py-2.5 whitespace-nowrap text-right font-mono-num text-slate-400">
+                          <span className="text-emerald-400/90">+{t.mfePct.toFixed(2)}%</span>
+                          <span className="text-slate-600"> / </span>
+                          <span className="text-rose-400/90">-{t.maePct.toFixed(2)}%</span>
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
-          </section>
+          </div>
         </>
       )}
     </div>

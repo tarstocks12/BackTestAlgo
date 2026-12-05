@@ -1,94 +1,118 @@
+import { Activity, BarChart3, Database, KeyRound, Layers, Play } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { BacktestExplorer } from './components/BacktestExplorer';
+import { BrokerStatusPanel } from './components/BrokerStatusPanel';
+import { CandleWarehousePanel } from './components/CandleWarehousePanel';
+import { ChartModal } from './components/ChartModal';
+import { HtfBacktestExplorer } from './components/HtfBacktestExplorer';
+import { LiveAlertsBoard } from './components/LiveAlertsBoard';
 import type {
   BacktestConfig,
   BacktestProgress,
   BacktestRunResult,
-  BrokerStatusPayload,
-  WatchlistKey,
+  DataFeedStatusPayload,
+  HtfBacktestConfig,
+  HtfBacktestProgress,
+  HtfBacktestRunResult,
+  ScanTf,
+  SignalDirection,
+  WarehouseSummary,
 } from './types/lab';
-import BacktestExplorer from './components/BacktestExplorer';
-import BrokerStatusPanel from './components/BrokerStatusPanel';
-import CandleWarehousePanel from './components/CandleWarehousePanel';
-import ChartModal, { type ChartModalRequest } from './components/ChartModal';
-import LiveAlertsBoard from './components/LiveAlertsBoard';
 
-type ActiveTab = 'backtest' | 'alerts' | 'warehouse' | 'brokers';
+type ActiveTab = 'backtest' | 'htf' | 'alerts' | 'warehouse' | 'datafeed';
 
-const DEFAULT_PROGRESS: BacktestProgress = {
-  running: false,
-  runId: null,
-  watchlist: 'nifty50',
-  timeframe: '5m',
-  totalSymbols: 0,
-  processedSymbols: 0,
-  currentSymbol: null,
-  tradesFound: 0,
-  stage: 'idle',
-  message: 'Ready',
-  startedAt: null,
-  finishedAt: null,
-};
-
-const DEFAULT_COUNTS: Record<WatchlistKey, number> = {
-  nifty50: 50,
-  personal: 143,
-  fno: 215,
-  nifty500: 507,
-  all: 507,
-};
+interface ChartModalState {
+  symbol: string;
+  tf: ScanTf;
+  tradeOverlay?: {
+    direction: SignalDirection;
+    entryTime: number;
+    entryPrice: number;
+    exitTime: number;
+    exitPrice: number;
+    netPct: number;
+    score?: number;
+  } | null;
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('backtest');
-  const [brokerStatus, setBrokerStatus] = useState<BrokerStatusPayload | null>(null);
-  const [watchlistCounts, setWatchlistCounts] = useState<Record<WatchlistKey, number>>(DEFAULT_COUNTS);
-  const [warehouseCandles, setWarehouseCandles] = useState<number>(0);
+  const [dataFeedStatus, setDataFeedStatus] = useState<DataFeedStatusPayload | null>(null);
+  const [warehouseSummary, setWarehouseSummary] = useState<WarehouseSummary | null>(null);
 
   const [backtestConfig, setBacktestConfig] = useState<BacktestConfig>({
-    watchlist: 'nifty50',
-    timeframe: '5m',
-    lookbackDays: 30,
-    requireSmc: false,
+    watchlist: 'fno',
+    timeframe: '1D',
+    lookbackDays: 1825,
     entryMode: 'next_open',
-    costBps: 6.5,
+    costBps: 15,
+  });
+
+  const [htfConfig, setHtfConfig] = useState<HtfBacktestConfig>({
+    watchlist: 'fno',
+    timeframe: '1D',
+    setupFilter: 'PULLBACK',
+    lookbackDays: 1825,
+    entryMode: 'next_open',
+    costBps: 15,
   });
 
   const [backtestResult, setBacktestResult] = useState<BacktestRunResult | null>(null);
-  const [backtestProgress, setBacktestProgress] = useState<BacktestProgress>(DEFAULT_PROGRESS);
-  const [alertsWatchlist, setAlertsWatchlist] = useState<WatchlistKey>('nifty50');
-  const [alertsRefreshSignal, setAlertsRefreshSignal] = useState(0);
-  const [chartRequest, setChartRequest] = useState<ChartModalRequest | null>(null);
+  const [backtestProgress, setBacktestProgress] = useState<BacktestProgress | null>(null);
 
-  const fetchBrokerAndMeta = useCallback(async () => {
+  const [htfResult, setHtfResult] = useState<HtfBacktestRunResult | null>(null);
+  const [htfProgress, setHtfProgress] = useState<HtfBacktestProgress | null>(null);
+
+  const [bannerError, setBannerError] = useState<string | null>(null);
+  const [chartModal, setChartModal] = useState<ChartModalState | null>(null);
+
+  const fetchDataFeed = useCallback(async () => {
     try {
-      const [bRes, wRes, hRes] = await Promise.all([
-        fetch('/api/brokers/status'),
-        fetch('/api/watchlists'),
-        fetch('/api/health'),
-      ]);
-      if (bRes.ok) setBrokerStatus((await bRes.json()) as BrokerStatusPayload);
-      if (wRes.ok) {
-        const wJson = await wRes.json();
-        if (wJson.counts) setWatchlistCounts(wJson.counts);
-      }
-      if (hRes.ok) {
-        const hJson = await hRes.json();
-        if (hJson.warehouse?.totalCandles != null) {
-          setWarehouseCandles(hJson.warehouse.totalCandles);
-        }
-      }
+      const res = await fetch('/api/datafeed/status');
+      if (res.ok) setDataFeedStatus(await res.json());
     } catch {
-      // ignore initial network hiccup
+      // ignore transient network errors
     }
   }, []);
 
-  const fetchTopSetups = useCallback(async () => {
+  const fetchWarehouse = useCallback(async () => {
     try {
-      const res = await fetch('/api/backtest/top-setups');
+      const res = await fetch('/api/warehouse/summary');
+      if (res.ok) setWarehouseSummary(await res.json());
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
+
+  const fetchLatestBacktest = useCallback(async (tf?: ScanTf, wl?: string) => {
+    try {
+      const qs = new URLSearchParams();
+      if (tf) qs.set('timeframe', tf);
+      if (wl) qs.set('watchlist', wl);
+      const res = await fetch(`/api/backtest/top-setups?${qs.toString()}`);
       if (!res.ok) return;
-      const json = await res.json();
-      if (json.progress) setBacktestProgress(json.progress as BacktestProgress);
-      if (json.hasResult && json.result) {
-        setBacktestResult(json.result as BacktestRunResult);
+      const data = await res.json();
+      if (data.progress) setBacktestProgress(data.progress);
+      if (data.hasResult && data.result) {
+        setBacktestResult(data.result as BacktestRunResult);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const fetchLatestHtfBacktest = useCallback(async (tf?: ScanTf, wl?: string, sf?: string) => {
+    try {
+      const qs = new URLSearchParams();
+      if (tf) qs.set('timeframe', tf);
+      if (wl) qs.set('watchlist', wl);
+      if (sf) qs.set('setupFilter', sf);
+      const res = await fetch(`/api/htf-backtest/results?${qs.toString()}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.progress) setHtfProgress(data.progress);
+      if (data.hasResult && data.result) {
+        setHtfResult(data.result as HtfBacktestRunResult);
       }
     } catch {
       // ignore
@@ -96,183 +120,294 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetchBrokerAndMeta();
-    fetchTopSetups();
-  }, [fetchBrokerAndMeta, fetchTopSetups]);
+    fetchDataFeed();
+    fetchWarehouse();
+    fetchLatestBacktest();
+    fetchLatestHtfBacktest();
+  }, [fetchDataFeed, fetchWarehouse, fetchLatestBacktest, fetchLatestHtfBacktest]);
 
-  // Poll backtest progress while running
+  // Poll Backtest Explorer progress (keyed on running + runId so changing UI controls never breaks polling)
   useEffect(() => {
-    if (!backtestProgress.running) return;
-    const id = setInterval(async () => {
+    if (!backtestProgress?.running) return;
+    let cancelled = false;
+    const poll = async () => {
       try {
         const res = await fetch('/api/backtest/status');
-        if (!res.ok) return;
-        const p = (await res.json()) as BacktestProgress;
-        setBacktestProgress(p);
-        if (!p.running) {
-          await fetchTopSetups();
-          await fetchBrokerAndMeta();
+        if (!res.ok || cancelled) return;
+        const prog: BacktestProgress = await res.json();
+        if (cancelled) return;
+        setBacktestProgress(prog);
+        if (!prog.running) {
+          if (prog.stage === 'error') {
+            setBannerError(prog.message || 'Backtest failed');
+          } else {
+            await fetchLatestBacktest(prog.timeframe, prog.watchlist);
+            await fetchWarehouse();
+          }
         }
       } catch {
-        // ignore
+        // ignore transient network errors
       }
-    }, 600);
-    return () => clearInterval(id);
-  }, [backtestProgress.running, fetchTopSetups, fetchBrokerAndMeta]);
+    };
+    const fastTimer = window.setTimeout(poll, 250);
+    const id = window.setInterval(poll, 750);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(fastTimer);
+      window.clearInterval(id);
+    };
+  }, [backtestProgress?.running, backtestProgress?.runId, fetchLatestBacktest, fetchWarehouse]);
+
+  // Poll HTF Backtest progress (keyed on running + runId so changing entry timeframe never breaks polling)
+  useEffect(() => {
+    if (!htfProgress?.running) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch('/api/htf-backtest/status');
+        if (!res.ok || cancelled) return;
+        const prog: HtfBacktestProgress = await res.json();
+        if (cancelled) return;
+        setHtfProgress(prog);
+        if (!prog.running) {
+          if (prog.stage === 'error') {
+            setBannerError(prog.message || 'HTF backtest failed');
+          } else {
+            await fetchLatestHtfBacktest(prog.timeframe, prog.watchlist, prog.setupFilter);
+            await fetchWarehouse();
+          }
+        }
+      } catch {
+        // ignore transient network errors
+      }
+    };
+    const fastTimer = window.setTimeout(poll, 250);
+    const id = window.setInterval(poll, 750);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(fastTimer);
+      window.clearInterval(id);
+    };
+  }, [htfProgress?.running, htfProgress?.runId, fetchLatestHtfBacktest, fetchWarehouse]);
+
+  // Poll backfill queue
+  useEffect(() => {
+    if (!warehouseSummary?.backfill?.running) return;
+    const id = window.setInterval(() => {
+      fetchWarehouse();
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [warehouseSummary?.backfill?.running, fetchWarehouse]);
 
   async function handleRunBacktest() {
-    if (backtestProgress.running) return;
+    setBannerError(null);
     setActiveTab('backtest');
+    const reqConfig = { ...backtestConfig };
     try {
       const res = await fetch('/api/backtest/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...backtestConfig, async: true }),
+        body: JSON.stringify({ ...reqConfig, async: true }),
       });
-      const json = await res.json();
-      if (json.progress) {
-        setBacktestProgress(json.progress as BacktestProgress);
+      const data = await res.json();
+      if (!res.ok) {
+        setBannerError(data.error || 'Could not start backtest');
+        return;
       }
-    } catch {
-      // ignore
+      if (data.progress) {
+        const prog = data.progress as BacktestProgress;
+        setBacktestProgress(prog);
+        if (!prog.running) {
+          if (prog.stage === 'error') {
+            setBannerError(prog.message || 'Backtest failed');
+          } else {
+            await fetchLatestBacktest(prog.timeframe, prog.watchlist);
+            await fetchWarehouse();
+          }
+        }
+      }
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : 'Backtest request failed');
     }
   }
 
-  function handlePrimaryAction() {
-    if (activeTab === 'alerts') {
-      setAlertsRefreshSignal((n) => n + 1);
-    } else {
-      handleRunBacktest();
+  async function handleRunHtfBacktest() {
+    setBannerError(null);
+    setActiveTab('htf');
+    const reqConfig = { ...htfConfig };
+    try {
+      const res = await fetch('/api/htf-backtest/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...reqConfig, async: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBannerError(data.error || 'Could not start HTF backtest');
+        return;
+      }
+      if (data.progress) {
+        const prog = data.progress as HtfBacktestProgress;
+        setHtfProgress(prog);
+        if (!prog.running) {
+          if (prog.stage === 'error') {
+            setBannerError(prog.message || 'HTF backtest failed');
+          } else {
+            await fetchLatestHtfBacktest(prog.timeframe, prog.watchlist, prog.setupFilter);
+            await fetchWarehouse();
+          }
+        }
+      }
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : 'HTF backtest request failed');
     }
   }
 
-  const activeProviderName =
-    brokerStatus?.providers.find((p) => p.active)?.name ?? 'Yahoo Finance Fallback (Testing Only)';
+  const navItems: { id: ActiveTab; label: string; icon: typeof BarChart3 }[] = [
+    { id: 'backtest', label: 'Backtest Explorer', icon: BarChart3 },
+    { id: 'htf', label: 'HTF Backtest', icon: Layers },
+    { id: 'alerts', label: 'Live Alerts', icon: Activity },
+    { id: 'warehouse', label: 'Candle Warehouse', icon: Database },
+    { id: 'datafeed', label: 'Broker Feed', icon: KeyRound },
+  ];
+
+  const isHtfTab = activeTab === 'htf';
+  const ctaRunning = isHtfTab
+    ? Boolean(
+        htfProgress?.running &&
+          htfProgress.timeframe === htfConfig.timeframe &&
+          htfProgress.watchlist === htfConfig.watchlist &&
+          htfProgress.setupFilter === htfConfig.setupFilter
+      )
+    : Boolean(
+        backtestProgress?.running &&
+          backtestProgress.timeframe === backtestConfig.timeframe &&
+          backtestProgress.watchlist === backtestConfig.watchlist
+      );
 
   return (
-    <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-[#0b0f17] text-slate-200 flex flex-col">
       {/* Strict 3-Zone Top Navigation Bar */}
-      <header className="sticky top-0 z-30 border-b border-slate-800 bg-[#0B0F17]/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-8 px-6 py-3.5">
-          {/* Zone 1: Single-line Brand Wordmark */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('backtest')}
-            className="font-display text-base font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0 cursor-pointer hover:text-sky-300 transition-colors"
-          >
-            2x TSI WaveTrend Lab
-          </button>
+      <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#090d14]/95 backdrop-blur">
+        <div className="max-w-[1480px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-6">
+          {/* Zone 1: Brand */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center font-mono-num text-xs font-bold text-emerald-400">
+              2×
+            </div>
+            <span className="font-display text-sm sm:text-base font-semibold tracking-tight text-slate-100 whitespace-nowrap">
+              2x TSI WaveTrend Reversal Lab
+            </span>
+          </div>
 
-          {/* Zone 2: 4 Clean Single-Line Nav Links */}
-          <nav className="flex items-center gap-6 overflow-x-auto text-sm font-medium">
-            {(
-              [
-                ['backtest', 'Backtest Explorer'],
-                ['alerts', 'Live Alerts'],
-                ['warehouse', 'Candle Warehouse'],
-                ['brokers', 'Broker Feed'],
-              ] as const
-            ).map(([key, label]) => {
-              const active = activeTab === key;
+          {/* Zone 2: Primary Navigation */}
+          <nav className="flex items-center gap-6 overflow-x-auto">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
               return (
                 <button
-                  key={key}
+                  key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(key)}
-                  className={`relative py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  onClick={() => setActiveTab(item.id)}
+                  className={`inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium whitespace-nowrap py-4 border-b-2 transition-colors ${
                     active
-                      ? 'text-slate-50 after:absolute after:bottom-0 after:left-0 after:right-0 after:h-0.5 after:bg-sky-400'
-                      : 'text-slate-400 hover:text-slate-100'
+                      ? 'border-sky-400 text-slate-100'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  {label}
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{item.label}</span>
                 </button>
               );
             })}
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
-          <div className="shrink-0">
+          {/* Zone 3: Single Primary Action CTA */}
+          <div className="shrink-0 hidden sm:block">
             <button
               type="button"
-              onClick={handlePrimaryAction}
-              disabled={activeTab !== 'alerts' && backtestProgress.running}
-              className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              disabled={ctaRunning}
+              onClick={isHtfTab ? handleRunHtfBacktest : handleRunBacktest}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors"
             >
-              {activeTab === 'alerts'
-                ? 'Scan Live Feed'
-                : backtestProgress.running
-                  ? 'Discovery Running...'
-                  : 'Run Discovery'}
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>
+                {ctaRunning
+                  ? 'Backtesting...'
+                  : isHtfTab
+                    ? 'Run HTF Backtest'
+                    : 'Run Backtest'}
+              </span>
             </button>
           </div>
         </div>
       </header>
 
-      {/* Main Content Container */}
-      <main className="mx-auto w-full max-w-[1440px] flex-1 px-6 py-6 space-y-6">
-        {/* Quiet Structural Data Feed Context Strip (inside content, never in header) */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3 text-xs text-slate-400 font-mono-num">
-          <div className="flex flex-wrap items-center gap-2">
-            <span>Data Feed:</span>
+      {/* Main Content */}
+      <main className="flex-1 max-w-[1480px] w-full mx-auto px-4 sm:px-6 py-6">
+        {bannerError && (
+          <div className="mb-5 rounded-lg border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-sm text-rose-200 flex items-center justify-between">
+            <span>{bannerError}</span>
             <button
               type="button"
-              onClick={() => setActiveTab('brokers')}
-              className={`font-medium underline-offset-4 hover:underline cursor-pointer ${
-                brokerStatus?.usingFallback ? 'text-amber-300' : 'text-emerald-400'
-              }`}
+              onClick={() => setBannerError(null)}
+              className="text-xs text-rose-300 hover:text-white ml-4"
             >
-              {activeProviderName}
+              Dismiss
             </button>
-            <span aria-hidden="true">·</span>
-            <span>SQLite Warehouse: {warehouseCandles.toLocaleString('en-IN')} bars stored</span>
-            {backtestResult && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span>
-                  Active Blueprints: {backtestResult.top20Bull.length} Bull / {backtestResult.top20Bear.length} Bear ({backtestResult.config.timeframe === '60m' ? '1H' : backtestResult.config.timeframe})
-                </span>
-              </>
-            )}
           </div>
-          <div className="text-slate-500">
-            NSE Cash Session 09:15–15:30 IST · Zero-Lookahead Causal HTF Synthesis
-          </div>
-        </div>
+        )}
 
         {activeTab === 'backtest' && (
           <BacktestExplorer
-            result={backtestResult}
-            progress={backtestProgress}
-            watchlistCounts={watchlistCounts}
             config={backtestConfig}
             onConfigChange={setBacktestConfig}
+            result={backtestResult}
+            progress={backtestProgress}
             onRunBacktest={handleRunBacktest}
-            onOpenChart={(req) => setChartRequest(req)}
+            onOpenChart={(symbol, tf, tradeOverlay) =>
+              setChartModal({ symbol, tf, tradeOverlay: tradeOverlay ?? null })
+            }
+          />
+        )}
+
+        {activeTab === 'htf' && (
+          <HtfBacktestExplorer
+            config={htfConfig}
+            onConfigChange={setHtfConfig}
+            result={htfResult}
+            progress={htfProgress}
+            onRunBacktest={handleRunHtfBacktest}
+            onOpenChart={(symbol, tf, tradeOverlay) =>
+              setChartModal({ symbol, tf, tradeOverlay: tradeOverlay ?? null })
+            }
           />
         )}
 
         {activeTab === 'alerts' && (
           <LiveAlertsBoard
-            watchlist={alertsWatchlist}
-            watchlistCounts={watchlistCounts}
-            onWatchlistChange={setAlertsWatchlist}
-            onOpenChart={(req) => setChartRequest(req)}
-            refreshSignal={alertsRefreshSignal}
+            onOpenChart={(symbol, tf) => setChartModal({ symbol, tf, tradeOverlay: null })}
           />
         )}
 
         {activeTab === 'warehouse' && (
-          <CandleWarehousePanel onWarehouseUpdated={fetchBrokerAndMeta} />
+          <CandleWarehousePanel summary={warehouseSummary} onRefresh={fetchWarehouse} />
         )}
 
-        {activeTab === 'brokers' && (
-          <BrokerStatusPanel status={brokerStatus} onRefresh={fetchBrokerAndMeta} />
+        {activeTab === 'datafeed' && (
+          <BrokerStatusPanel status={dataFeedStatus} onRefresh={fetchDataFeed} />
         )}
       </main>
 
-      {/* Interactive Dual-Pane Chart Modal */}
-      <ChartModal request={chartRequest} onClose={() => setChartRequest(null)} />
+      {chartModal && (
+        <ChartModal
+          symbol={chartModal.symbol}
+          initialTf={chartModal.tf}
+          tradeOverlay={chartModal.tradeOverlay}
+          onClose={() => setChartModal(null)}
+        />
+      )}
     </div>
   );
 }

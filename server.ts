@@ -5,17 +5,27 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import type {
   BacktestConfig,
-  BrokerId,
   CandleTf,
   ChartModalPayload,
+  DataProviderId,
+  HtfBacktestConfig,
+  HtfSetupFilter,
+  LiveAlertSource,
   ScanTf,
   WatchlistKey,
 } from './src/types/lab.ts';
 import { scanLiveReversalAlerts } from './server/alerts/liveAlertEngine.ts';
 import {
+  getCachedOrPersistedHtfBacktest,
+  getHtfBacktestProgress,
+  runHtfBacktest,
+  startHtfBacktestAsync,
+} from './server/backtest/htfBacktestEngine.ts';
+import {
   getBacktestProgress,
   getCachedOrPersistedBacktest,
   runReversalBacktest,
+  startReversalBacktestAsync,
 } from './server/backtest/reversalBacktestEngine.ts';
 import {
   cancelBackfillJob,
@@ -24,10 +34,10 @@ import {
 } from './server/brokers/backfillQueue.ts';
 import {
   fetchAndPersistCandles,
-  getActiveBroker,
-  getBrokerStatusPayload,
+  getActiveDataProvider,
+  getDataFeedStatusPayload,
   getRequiredTfsForCtf,
-  setActiveBroker,
+  setActiveDataProvider,
 } from './server/brokers/brokerManager.ts';
 import {
   ensureAllNseSymbols,
@@ -36,10 +46,9 @@ import {
   isAllNseLoaded,
   isValidSymbol,
 } from './server/brokers/nseSession.ts';
-import { readSmc } from './server/indicators/smcEngine.ts';
 import {
-  computeTsiWaveTrendSeries,
-  getMappedHtfs,
+  computePureOscillatorSeries,
+  getMappedHtf1,
 } from './server/indicators/tsiWaveTrendEngine.ts';
 import {
   getCandleDb,
@@ -51,19 +60,42 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const VALID_WATCHLISTS = new Set<WatchlistKey>(['personal', 'fno', 'nifty50', 'nifty500', 'all']);
-const VALID_SCAN_TFS = new Set<ScanTf>(['1m', '5m', '15m', '60m']);
-const VALID_CANDLE_TFS = new Set<CandleTf>(['1m', '5m', '15m', '60m', '1D', '1W']);
-const VALID_BROKERS = new Set<BrokerId>(['zerodha', 'dhan', 'upstox', 'yahoo_fallback']);
+const VALID_SCAN_TFS = new Set<ScanTf>(['5m', '60m', '1D', '1W']);
+const VALID_PROVIDERS = new Set<DataProviderId>(['yahoo', 'upstox_readonly', 'dhan_readonly']);
 
-function parseWatchlist(val: unknown, fallback: WatchlistKey = 'nifty50'): WatchlistKey {
+function parseWatchlist(val: unknown, fallback: WatchlistKey = 'fno'): WatchlistKey {
   const s = String(val ?? '').trim().toLowerCase() as WatchlistKey;
   return VALID_WATCHLISTS.has(s) ? s : fallback;
 }
 
 function parseScanTf(val: unknown, fallback: ScanTf = '5m'): ScanTf {
-  const s = String(val ?? '').trim();
-  if (s === '1H') return '60m';
-  return VALID_SCAN_TFS.has(s as ScanTf) ? (s as ScanTf) : fallback;
+  const raw = String(val ?? '').trim();
+  if (raw === '1H' || raw === '1h') return '60m';
+  if (raw === '1d') return '1D';
+  if (raw === '1w') return '1W';
+  return VALID_SCAN_TFS.has(raw as ScanTf) ? (raw as ScanTf) : fallback;
+}
+
+function parseSetupFilter(val: unknown, fallback: HtfSetupFilter = 'PULLBACK'): HtfSetupFilter {
+  const raw = String(val ?? '').trim().toUpperCase();
+  if (raw === '1H_EARLY_TURN' || raw === 'EARLY_TURN_1H') return 'EARLY_TURN_1H';
+  if (raw === 'ALL' || raw === 'PULLBACK' || raw === 'INFLECTION') return raw;
+  return fallback;
+}
+
+function defaultLookbackDays(tf: ScanTf): number {
+  switch (tf) {
+    case '5m':
+      return 180;
+    case '60m':
+      return 365;
+    case '1D':
+      return 1825;
+    case '1W':
+      return 3650;
+    default:
+      return 180;
+  }
 }
 
 async function createServer() {
@@ -79,12 +111,13 @@ async function createServer() {
 
   app.get('/api/health', (_req, res) => {
     const cov = getWarehouseCoverage();
-    const broker = getActiveBroker();
+    const provider = getActiveDataProvider();
     res.json({
       ok: true,
       service: '2x TSI WaveTrend Reversal Lab',
-      activeBroker: broker.id,
-      usingFallback: broker.isFallback,
+      activeProvider: provider.id,
+      deepIntradayEnabled: provider.id !== 'yahoo',
+      supportedTimeframes: ['5m', '60m', '1D', '1W'],
       warehouse: {
         totalCandles: cov.totalCandles,
         totalSymbols: cov.totalSymbols,
@@ -119,26 +152,35 @@ async function createServer() {
   });
 
   // =========================================================================
-  // MODULE 1: BROKER ADAPTERS & PERSISTENT SQLITE WAREHOUSE
+  // MODULE 1: READ-ONLY DATA FEED & PERSISTENT SQLITE WAREHOUSE
   // =========================================================================
 
-  app.get('/api/brokers/status', (_req, res) => {
-    res.json(getBrokerStatusPayload());
-  });
+  const handleDataFeedStatus = (_req: express.Request, res: express.Response) => {
+    res.json(getDataFeedStatusPayload());
+  };
 
-  app.post('/api/brokers/select', (req, res) => {
-    const brokerId = String(req.body?.brokerId ?? '').trim().toLowerCase() as BrokerId;
-    if (!VALID_BROKERS.has(brokerId)) {
-      res.status(400).json({ error: 'Invalid brokerId. Allowed: zerodha, dhan, upstox, yahoo_fallback' });
+  const handleDataFeedSelect = (req: express.Request, res: express.Response) => {
+    const rawId = String(req.body?.providerId ?? req.body?.brokerId ?? '')
+      .trim()
+      .toLowerCase() as DataProviderId;
+    if (!VALID_PROVIDERS.has(rawId)) {
+      res.status(400).json({
+        error: 'Invalid providerId. Allowed: yahoo, upstox_readonly, dhan_readonly',
+      });
       return;
     }
-    const result = setActiveBroker(brokerId);
+    const result = setActiveDataProvider(rawId);
     if (!result.ok) {
-      res.status(400).json({ error: result.error, status: getBrokerStatusPayload() });
+      res.status(400).json({ error: result.error, status: getDataFeedStatusPayload() });
       return;
     }
-    res.json({ ok: true, status: getBrokerStatusPayload() });
-  });
+    res.json({ ok: true, status: getDataFeedStatusPayload() });
+  };
+
+  app.get('/api/brokers/status', handleDataFeedStatus);
+  app.get('/api/datafeed/status', handleDataFeedStatus);
+  app.post('/api/brokers/select', handleDataFeedSelect);
+  app.post('/api/datafeed/select', handleDataFeedSelect);
 
   app.get('/api/warehouse/summary', (_req, res) => {
     const cov = getWarehouseCoverage();
@@ -156,11 +198,13 @@ async function createServer() {
 
   app.post('/api/backfill/start', async (req, res) => {
     try {
-      const watchlist = parseWatchlist(req.body?.watchlist, 'nifty50');
-      const rawTfs = Array.isArray(req.body?.timeframes) ? req.body.timeframes : ['5m', '15m', '60m', '1D'];
+      const watchlist = parseWatchlist(req.body?.watchlist, 'fno');
+      const rawTfs = Array.isArray(req.body?.timeframes)
+        ? req.body.timeframes
+        : ['5m', '60m', '1D', '1W'];
       const timeframes = rawTfs
-        .map((t: unknown) => (t === '1H' ? '60m' : String(t)))
-        .filter((t: string): t is CandleTf => VALID_CANDLE_TFS.has(t as CandleTf));
+        .map((t: unknown) => parseScanTf(t, '1D'))
+        .filter((t: CandleTf, i: number, arr: CandleTf[]) => arr.indexOf(t) === i);
 
       const forceRefresh = Boolean(req.body?.forceRefresh);
       const maxSymbols =
@@ -168,7 +212,7 @@ async function createServer() {
 
       const status = await startBackfillJob({
         watchlist,
-        timeframes: timeframes.length ? timeframes : ['5m', '60m', '1D'],
+        timeframes: timeframes.length ? timeframes : ['5m', '60m', '1D', '1W'],
         forceRefresh,
         maxSymbols,
       });
@@ -183,7 +227,7 @@ async function createServer() {
   });
 
   // =========================================================================
-  // MODULE 3: REVERSAL DISCOVERY BACKTEST ENGINE
+  // MODULE 3: PURE OSCILLATOR REVERSAL DISCOVERY BACKTEST ENGINE
   // =========================================================================
 
   app.get('/api/backtest/status', (_req, res) => {
@@ -192,12 +236,13 @@ async function createServer() {
 
   app.post('/api/backtest/run', async (req, res) => {
     try {
-      const watchlist = parseWatchlist(req.body?.watchlist, 'nifty50');
+      const watchlist = parseWatchlist(req.body?.watchlist, 'fno');
       const timeframe = parseScanTf(req.body?.timeframe, '5m');
-      const lookbackDays = Math.max(3, Math.min(365, Number(req.body?.lookbackDays ?? 30)));
-      const requireSmc = Boolean(req.body?.requireSmc);
+      const fallbackLookback = defaultLookbackDays(timeframe);
+      const lookbackDays = Math.max(5, Math.min(5500, Number(req.body?.lookbackDays ?? fallbackLookback)));
       const entryMode = req.body?.entryMode === 'signal_close' ? 'signal_close' : 'next_open';
-      const costBps = Math.max(0, Math.min(50, Number(req.body?.costBps ?? 6.5)));
+      const defaultCost = timeframe === '1D' || timeframe === '1W' ? 15 : 6.5;
+      const costBps = Math.max(0, Math.min(50, Number(req.body?.costBps ?? defaultCost)));
       const maxSymbols =
         req.body?.maxSymbols != null && Number(req.body.maxSymbols) > 0
           ? Math.max(5, Math.min(600, Number(req.body.maxSymbols)))
@@ -208,22 +253,14 @@ async function createServer() {
         watchlist,
         timeframe,
         lookbackDays,
-        requireSmc,
         entryMode,
         costBps,
         maxSymbols,
       };
 
-      if (getBacktestProgress().running) {
-        res.status(202).json({ started: false, alreadyRunning: true, progress: getBacktestProgress() });
-        return;
-      }
-
       if (runAsync) {
-        runReversalBacktest(config).catch(() => {
-          // progressState captures error cleanly
-        });
-        res.status(202).json({ started: true, progress: getBacktestProgress() });
+        const progress = startReversalBacktestAsync(config);
+        res.status(202).json({ started: true, progress });
         return;
       }
 
@@ -254,13 +291,86 @@ async function createServer() {
   });
 
   // =========================================================================
-  // MODULE 4: LIVE REVERSAL ALERTS & INTERACTIVE CHART MODAL DATA
+  // MODULE 3B: MULTI-TIMEFRAME HTF BACKTEST ENGINE
+  // =========================================================================
+
+  app.get('/api/htf-backtest/status', (_req, res) => {
+    res.json(getHtfBacktestProgress());
+  });
+
+  app.post('/api/htf-backtest/run', async (req, res) => {
+    try {
+      const watchlist = parseWatchlist(req.body?.watchlist, 'fno');
+      const timeframe = parseScanTf(req.body?.timeframe, '1D');
+      const setupFilter = parseSetupFilter(req.body?.setupFilter, 'PULLBACK');
+      const fallbackLookback = defaultLookbackDays(timeframe);
+      const lookbackDays = Math.max(5, Math.min(5500, Number(req.body?.lookbackDays ?? fallbackLookback)));
+      const entryMode = req.body?.entryMode === 'signal_close' ? 'signal_close' : 'next_open';
+      const defaultCost = timeframe === '1D' || timeframe === '1W' ? 15 : 6.5;
+      const costBps = Math.max(0, Math.min(50, Number(req.body?.costBps ?? defaultCost)));
+      const maxSymbols =
+        req.body?.maxSymbols != null && Number(req.body.maxSymbols) > 0
+          ? Math.max(5, Math.min(600, Number(req.body.maxSymbols)))
+          : undefined;
+      const runAsync = Boolean(req.body?.async);
+
+      const config: HtfBacktestConfig = {
+        watchlist,
+        timeframe,
+        setupFilter,
+        lookbackDays,
+        entryMode,
+        costBps,
+        maxSymbols,
+      };
+
+      if (runAsync) {
+        const progress = startHtfBacktestAsync(config);
+        res.status(202).json({ started: true, progress });
+        return;
+      }
+
+      const result = await runHtfBacktest(config);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'HTF backtest execution failed' });
+    }
+  });
+
+  app.get('/api/htf-backtest/results', (req, res) => {
+    const tf = req.query.timeframe ? parseScanTf(req.query.timeframe) : undefined;
+    const wl = req.query.watchlist ? parseWatchlist(req.query.watchlist) : undefined;
+    const sf = req.query.setupFilter ? parseSetupFilter(req.query.setupFilter) : undefined;
+    const latest =
+      getCachedOrPersistedHtfBacktest(tf, wl, sf) ||
+      getCachedOrPersistedHtfBacktest(tf, wl) ||
+      getCachedOrPersistedHtfBacktest();
+    if (!latest) {
+      res.json({
+        hasResult: false,
+        progress: getHtfBacktestProgress(),
+        result: null,
+      });
+      return;
+    }
+    res.json({
+      hasResult: true,
+      progress: getHtfBacktestProgress(),
+      result: latest,
+    });
+  });
+
+  // =========================================================================
+  // MODULE 4: LIVE REVERSAL ALERTS & CLEAN INTERACTIVE CHART DATA
   // =========================================================================
 
   app.get('/api/alerts/live', async (req, res) => {
     try {
-      const watchlist = parseWatchlist(req.query.watchlist, 'nifty50');
-      const rawTfStr = String(req.query.timeframes ?? '5m,15m');
+      const rawSource = String(req.query.source ?? 'explorer').trim().toLowerCase();
+      const source: LiveAlertSource = rawSource === 'htf' ? 'htf' : 'explorer';
+      const watchlist = parseWatchlist(req.query.watchlist, 'fno');
+      const setupFilter = req.query.setupFilter ? parseSetupFilter(req.query.setupFilter, 'ALL') : 'ALL';
+      const rawTfStr = String(req.query.timeframes ?? '5m,60m,1D,1W');
       const timeframes = rawTfStr
         .split(',')
         .map((s) => parseScanTf(s.trim()))
@@ -271,8 +381,10 @@ async function createServer() {
         : undefined;
 
       const payload = await scanLiveReversalAlerts({
+        source,
         watchlist,
         timeframes: timeframes.length ? timeframes : ['5m'],
+        setupFilter,
         forceRefresh,
         maxSymbols,
       });
@@ -290,12 +402,13 @@ async function createServer() {
         return;
       }
       const timeframe = parseScanTf(req.query.tf ?? req.query.timeframe, '5m');
-      const { htf1, hhtf } = getMappedHtfs(timeframe);
+      const htf1 = getMappedHtf1(timeframe);
       const reqTfs = getRequiredTfsForCtf(timeframe);
 
       for (const tf of reqTfs) {
         const stored = getStoredCandles(rawSym, tf);
-        if (stored.length < 70) {
+        const minBars = tf === '1M' ? 36 : tf === '1W' ? 60 : 70;
+        if (stored.length < minBars) {
           await fetchAndPersistCandles(rawSym, tf, false).catch(() => null);
         }
       }
@@ -306,44 +419,26 @@ async function createServer() {
         return;
       }
 
-      const htf1Candles = getStoredCandles(rawSym, htf1);
-      const hhtfCandles = getStoredCandles(rawSym, hhtf);
-      const candles5m = timeframe === '1m' ? getStoredCandles(rawSym, '5m') : [];
-      const candles15m =
-        timeframe === '1m' || timeframe === '5m' ? getStoredCandles(rawSym, '15m') : [];
+      const htf1Candles = htf1 === timeframe ? ctfCandles : getStoredCandles(rawSym, htf1);
 
-      const indicatorBars = computeTsiWaveTrendSeries({
+      const indicatorBars = computePureOscillatorSeries({
         ctf: timeframe,
         ctfCandles,
         htf1Candles,
-        hhtfCandles,
-        candles5m,
-        candles15m,
       });
 
-      // Limit chart window to latest 320 bars for crisp rendering while preserving full indicator warmup
+      // Limit chart window to latest 320 bars while preserving full indicator warmup
       const chartCandles = ctfCandles.slice(-320);
       const firstChartTime = chartCandles[0]?.time ?? 0;
       const chartIndicators = indicatorBars.filter((b) => b.time >= firstChartTime);
-
-      // Compute PDH/PDL from 1D candles if available
-      const dailyCandles = getStoredCandles(rawSym, '1D');
-      let dailyLevels: { pdh: number; pdl: number } | null = null;
-      if (dailyCandles.length >= 2) {
-        const prevDay = dailyCandles[dailyCandles.length - 2];
-        dailyLevels = { pdh: prevDay.high, pdl: prevDay.low };
-      }
-      const smc = readSmc(chartCandles, 2, dailyLevels);
 
       const payload: ChartModalPayload = {
         symbol: rawSym,
         timeframe,
         htf1,
-        hhtf,
-        brokerUsed: getActiveBroker().id,
+        providerUsed: getActiveDataProvider().id,
         candles: chartCandles,
         indicatorBars: chartIndicators,
-        smc,
         tradeOverlay: null,
       };
       res.json(payload);

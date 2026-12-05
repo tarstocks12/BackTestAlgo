@@ -1,73 +1,53 @@
-import { useEffect, useState } from 'react';
-import { Database, Download, Square, RefreshCw } from 'lucide-react';
-import type { CandleTf, WarehouseSummary, WatchlistKey } from '../types/lab';
+import { ArrowDown, ArrowUp, ArrowUpDown, Download, RefreshCw, Square } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import type { CandleTf, WarehouseCoverageRow, WarehouseSummary, WatchlistKey } from '../types/lab';
 
 interface CandleWarehousePanelProps {
-  onWarehouseUpdated: () => void;
+  summary: WarehouseSummary | null;
+  onRefresh: () => void;
 }
 
-const WATCHLISTS: { key: WatchlistKey; label: string }[] = [
-  { key: 'nifty50', label: 'Nifty 50' },
-  { key: 'personal', label: 'Personal 143' },
-  { key: 'fno', label: 'NSE F&O' },
-  { key: 'nifty500', label: 'Nifty 500' },
-  { key: 'all', label: 'All NSE' },
+const ALL_TFS: { id: CandleTf; label: string }[] = [
+  { id: '5m', label: '5m' },
+  { id: '60m', label: '1H' },
+  { id: '1D', label: '1D' },
+  { id: '1W', label: '1W' },
 ];
 
-const ALL_TFS: { key: CandleTf; label: string }[] = [
-  { key: '1m', label: '1m' },
-  { key: '5m', label: '5m' },
-  { key: '15m', label: '15m' },
-  { key: '60m', label: '1H (60m)' },
-  { key: '1D', label: '1D' },
-  { key: '1W', label: '1W' },
-];
+const TF_ORDER: Record<CandleTf, number> = {
+  '5m': 1,
+  '60m': 2,
+  '1D': 3,
+  '1W': 4,
+  '1M': 5,
+};
+
+type CovSortKey = 'tf' | 'symbolCount' | 'candleCount' | 'earliestTime' | 'latestTime';
 
 function fmtDate(sec: number | null): string {
   if (!sec) return '—';
-  return new Date(sec * 1000).toLocaleString('en-IN', {
-    timeZone: 'Asia/Kolkata',
+  const d = new Date(sec * 1000);
+  return d.toLocaleDateString('en-IN', {
     day: '2-digit',
     month: 'short',
-    year: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata',
   });
 }
 
-export default function CandleWarehousePanel({ onWarehouseUpdated }: CandleWarehousePanelProps) {
-  const [summary, setSummary] = useState<WarehouseSummary | null>(null);
-  const [watchlist, setWatchlist] = useState<WatchlistKey>('nifty50');
-  const [selectedTfs, setSelectedTfs] = useState<CandleTf[]>(['5m', '15m', '60m', '1D']);
+function fmtTfLabel(tf: CandleTf): string {
+  return tf === '60m' ? '1H' : tf;
+}
+
+export function CandleWarehousePanel({ summary, onRefresh }: CandleWarehousePanelProps) {
+  const [watchlist, setWatchlist] = useState<WatchlistKey>('fno');
+  const [selectedTfs, setSelectedTfs] = useState<CandleTf[]>(['5m', '60m', '1D', '1W']);
   const [maxSymbols, setMaxSymbols] = useState<number>(50);
-  const [forceRefresh, setForceRefresh] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  async function fetchSummary() {
-    try {
-      const res = await fetch('/api/warehouse/summary');
-      if (res.ok) {
-        const json = (await res.json()) as WarehouseSummary;
-        setSummary(json);
-      }
-    } catch {
-      // ignore transient
-    }
-  }
-
-  useEffect(() => {
-    fetchSummary();
-  }, []);
-
-  useEffect(() => {
-    if (!summary?.backfill.running) return;
-    const id = setInterval(() => {
-      fetchSummary();
-      onWarehouseUpdated();
-    }, 1200);
-    return () => clearInterval(id);
-  }, [summary?.backfill.running, onWarehouseUpdated]);
+  const [sortKey, setSortKey] = useState<CovSortKey>('tf');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
 
   function toggleTf(tf: CandleTf) {
     setSelectedTfs((prev) =>
@@ -75,258 +55,330 @@ export default function CandleWarehousePanel({ onWarehouseUpdated }: CandleWareh
     );
   }
 
+  function handleSort(key: CovSortKey) {
+    if (sortKey === key) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortKey(key);
+      setSortDir(key === 'tf' ? 'asc' : 'desc');
+    }
+  }
+
   async function startBackfill() {
-    setLoading(true);
+    setError(null);
+    setBusy(true);
     try {
-      await fetch('/api/backfill/start', {
+      const res = await fetch('/api/backfill/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           watchlist,
           timeframes: selectedTfs,
-          forceRefresh,
-          maxSymbols,
+          maxSymbols: maxSymbols > 0 ? maxSymbols : undefined,
         }),
       });
-      await fetchSummary();
+      const data = await res.json();
+      if (!res.ok) setError(data.error || 'Could not start backfill');
+      else onRefresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Request failed');
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   }
 
-  async function cancelBackfill() {
-    await fetch('/api/backfill/cancel', { method: 'POST' });
-    await fetchSummary();
+  async function stopBackfill() {
+    await fetch('/api/backfill/cancel', { method: 'POST' }).catch(() => null);
+    onRefresh();
   }
 
   const bf = summary?.backfill;
   const pct =
     bf && bf.totalTasks > 0 ? Math.min(100, Math.round((bf.completedTasks / bf.totalTasks) * 100)) : 0;
 
+  const sortedCoverage = useMemo<WarehouseCoverageRow[]>(() => {
+    const rows = [...(summary?.coverageByTf ?? [])];
+    rows.sort((a, b) => {
+      let cmp = 0;
+      if (sortKey === 'tf') {
+        cmp = (TF_ORDER[a.tf] ?? 99) - (TF_ORDER[b.tf] ?? 99);
+      } else {
+        const av = a[sortKey] ?? 0;
+        const bv = b[sortKey] ?? 0;
+        cmp = av - bv;
+      }
+      return sortDir === 'asc' ? cmp : -cmp;
+    });
+    return rows;
+  }, [summary?.coverageByTf, sortKey, sortDir]);
+
+  function renderSortIcon(key: CovSortKey) {
+    if (sortKey !== key) return <ArrowUpDown className="w-3 h-3 text-slate-600" />;
+    return sortDir === 'asc' ? (
+      <ArrowUp className="w-3 h-3 text-sky-400" />
+    ) : (
+      <ArrowDown className="w-3 h-3 text-sky-400" />
+    );
+  }
+
   return (
-    <div className="space-y-8">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800 pb-5">
+    <div className="space-y-6">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-slate-800 pb-5">
         <div>
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-50">
-            Persistent SQLite Candle Warehouse
-          </h1>
-          <p className="mt-1 text-sm text-slate-400 max-w-2xl">
-            Rate-limited backfill queue (2.5 req/sec with exponential backoff) persisting NSE session-aligned OHLCV bars locally
-            so repeated backtests and live scans reuse stored history without re-downloading.
+          <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
+            Local SQLite OHLCV Cache
+          </p>
+          <h2 className="text-xl font-semibold text-slate-100 mt-1">
+            Persistent Candle Warehouse
+          </h2>
+          <p className="text-sm text-slate-400 mt-1">
+            Historical NSE candles across all 4 timeframes (5m, 1H, 1D, 1W) are cached locally with incremental updates so repeated backtests and live scans run immediately.
           </p>
         </div>
+
         <button
           type="button"
-          onClick={fetchSummary}
-          className="flex items-center gap-2 rounded-lg border border-slate-700 bg-[#111827] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          onClick={onRefresh}
+          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 border border-slate-700 bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors self-start md:self-auto"
         >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh Stats
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>Refresh Stats</span>
         </button>
       </div>
 
-      {/* Top KPI Strip */}
-      <div className="grid grid-cols-2 gap-4 md:grid-cols-4 border-b border-slate-800 pb-6">
-        <div>
-          <div className="text-xs text-slate-400">Stored OHLCV Bars</div>
-          <div className="mt-1 text-2xl font-semibold text-slate-50 font-mono-num">
-            {(summary?.totalCandles ?? 0).toLocaleString('en-IN')}
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+          <div className="text-xs text-slate-400">Stored Candles</div>
+          <div className="font-mono-num text-2xl font-semibold text-slate-100 mt-1">
+            {(summary?.totalCandles ?? 0).toLocaleString()}
           </div>
         </div>
-        <div>
+        <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
           <div className="text-xs text-slate-400">Unique NSE Symbols</div>
-          <div className="mt-1 text-2xl font-semibold text-slate-50 font-mono-num">
-            {summary?.totalSymbols ?? 0}
+          <div className="font-mono-num text-2xl font-semibold text-slate-100 mt-1">
+            {(summary?.totalSymbols ?? 0).toLocaleString()}
           </div>
         </div>
-        <div>
-          <div className="text-xs text-slate-400">SQLite Store Size</div>
-          <div className="mt-1 text-2xl font-semibold text-slate-50 font-mono-num">
-            {summary ? `${(summary.dbSizeKb / 1024).toFixed(2)} MB` : '0.00 MB'}
+        <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+          <div className="text-xs text-slate-400">SQLite Size</div>
+          <div className="font-mono-num text-2xl font-semibold text-slate-100 mt-1">
+            {summary ? `${(summary.dbSizeKb / 1024).toFixed(2)} MB` : '—'}
           </div>
         </div>
-        <div>
-          <div className="text-xs text-slate-400">Queue State</div>
-          <div className="mt-1 text-2xl font-semibold font-mono-num text-sky-400">
-            {bf?.running ? `${pct}% Running` : 'Idle'}
+        <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+          <div className="text-xs text-slate-400">Timeframes Cached</div>
+          <div className="font-mono-num text-2xl font-semibold text-slate-100 mt-1">
+            {(summary?.coverageByTf ?? []).filter((r) => r.candleCount > 0).length} / 4
           </div>
         </div>
       </div>
 
-      {/* Backfill Queue Launcher */}
-      <div className="rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5">
-            <Database className="h-4 w-4 text-sky-400" />
-            <h2 className="font-display text-base font-semibold text-slate-100">
-              Rate-Limited Watchlist Backfill Queue
-            </h2>
+      {/* Backfill Queue Controls */}
+      <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-5 space-y-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">Rate-Limited Historical Backfill Queue</h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              2.5 req/sec with automatic exponential backoff. Select a watchlist and any combination of the 4 timeframes.
+            </p>
           </div>
-          <div className="text-xs text-slate-400 font-mono-num">
-            Incremental append · Backoff retries on HTTP 429
-          </div>
+          {bf?.running ? (
+            <button
+              type="button"
+              onClick={stopBackfill}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-rose-600 hover:bg-rose-500 text-white transition-colors self-start"
+            >
+              <Square className="w-3.5 h-3.5" />
+              <span>Stop Queue</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={startBackfill}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors self-start"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{busy ? 'Starting...' : 'Start Backfill'}</span>
+            </button>
+          )}
         </div>
 
-        <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
-          {/* Watchlist */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-800/80">
           <div>
-            <label className="block text-xs font-medium text-slate-400 mb-2">Watchlist</label>
-            <div className="flex flex-wrap gap-1.5">
-              {WATCHLISTS.map((w) => {
-                const count = summary?.watchlistCounts?.[w.key];
-                return (
-                  <button
-                    key={w.key}
-                    type="button"
-                    onClick={() => {
-                      setWatchlist(w.key);
-                      if (count) setMaxSymbols(Math.min(count, w.key === 'nifty50' ? 50 : 143));
-                    }}
-                    className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      watchlist === w.key
-                        ? 'bg-sky-500 text-slate-950'
-                        : 'bg-[#0B0F17] text-slate-300 border border-slate-800 hover:border-slate-700'
-                    }`}
-                  >
-                    {w.label} {count != null ? `(${count})` : ''}
-                  </button>
-                );
-              })}
-            </div>
+            <label className="block text-xs text-slate-400 mb-1.5">Watchlist</label>
+            <select
+              value={watchlist}
+              onChange={(e) => setWatchlist(e.target.value as WatchlistKey)}
+              className="w-full rounded-lg border border-slate-700 bg-[#090d14] px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+            >
+              <option value="nifty50">Nifty 50 ({summary?.watchlistCounts.nifty50 ?? 50})</option>
+              <option value="personal">Personal 143 ({summary?.watchlistCounts.personal ?? 143})</option>
+              <option value="fno">NSE F&amp;O ({summary?.watchlistCounts.fno ?? 225})</option>
+              <option value="nifty500">Nifty 500 ({summary?.watchlistCounts.nifty500 ?? 507})</option>
+              <option value="all">All NSE ({summary?.watchlistCounts.all ?? 510}+)</option>
+            </select>
           </div>
 
-          {/* Timeframes */}
           <div>
-            <label className="block text-xs font-medium text-slate-400 mb-2">Timeframes to Persist</label>
+            <label className="block text-xs text-slate-400 mb-1.5">Timeframes</label>
             <div className="flex flex-wrap gap-1.5">
-              {ALL_TFS.map((t) => {
-                const active = selectedTfs.includes(t.key);
+              {ALL_TFS.map((tf) => {
+                const active = selectedTfs.includes(tf.id);
                 return (
                   <button
-                    key={t.key}
+                    key={tf.id}
                     type="button"
-                    onClick={() => toggleTf(t.key)}
-                    className={`rounded-md px-2.5 py-1.5 text-xs font-medium font-mono-num transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    onClick={() => toggleTf(tf.id)}
+                    className={`px-2.5 py-1.5 rounded-md text-xs font-mono-num font-medium border transition-colors ${
                       active
-                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                        : 'bg-[#0B0F17] text-slate-400 border border-slate-800 hover:text-slate-200'
+                        ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
+                        : 'border-slate-700 bg-[#090d14] text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    {t.label}
+                    {tf.label}
                   </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Batch Cap + Action */}
-          <div className="flex flex-col justify-between gap-3">
-            <div className="flex items-center gap-4">
-              <div className="flex-1">
-                <label className="block text-xs font-medium text-slate-400 mb-1.5">
-                  Symbol Batch Limit
-                </label>
-                <input
-                  type="number"
-                  min={5}
-                  max={2500}
-                  value={maxSymbols}
-                  onChange={(e) => setMaxSymbols(Math.max(5, Number(e.target.value) || 50))}
-                  className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-1.5 text-xs font-mono-num text-slate-100 focus:border-sky-500 focus:outline-none"
-                />
-              </div>
-              <label className="mt-5 flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={forceRefresh}
-                  onChange={(e) => setForceRefresh(e.target.checked)}
-                  className="rounded border-slate-600 bg-[#0B0F17] text-sky-500 focus:ring-sky-500"
-                />
-                Force re-fetch
-              </label>
-            </div>
-
-            <div className="flex items-center gap-2">
-              {!bf?.running ? (
-                <button
-                  type="button"
-                  disabled={loading}
-                  onClick={startBackfill}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Start Backfill Queue
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={cancelBackfill}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-rose-500/20 border border-rose-500/40 px-4 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/30 transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  <Square className="h-3.5 w-3.5" />
-                  Stop Queue
-                </button>
-              )}
-            </div>
+          <div>
+            <label className="block text-xs text-slate-400 mb-1.5">Symbol Cap (0 = Full Watchlist)</label>
+            <input
+              type="number"
+              min={0}
+              max={2500}
+              value={maxSymbols}
+              onChange={(e) => setMaxSymbols(Math.max(0, Number(e.target.value) || 0))}
+              className="w-full rounded-lg border border-slate-700 bg-[#090d14] px-3 py-2 text-xs font-mono-num text-slate-100 focus:outline-none focus:border-sky-500"
+            />
           </div>
         </div>
 
-        {/* Progress Bar */}
+        {error && (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+            {error}
+          </div>
+        )}
+
         {bf && (bf.running || bf.completedTasks > 0) && (
-          <div className="space-y-2 border-t border-slate-800 pt-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono-num">
-              <span className="text-slate-200">
+          <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-slate-200 font-medium">
                 {bf.running
-                  ? `Fetching ${bf.currentSymbol ?? '…'} (${bf.currentTf ?? '—'}) via ${bf.broker}`
-                  : `Last run finished · ${bf.candlesStored.toLocaleString('en-IN')} candles written`}
+                  ? `Downloading ${bf.currentSymbol ?? '...'} (${bf.currentTf ? fmtTfLabel(bf.currentTf) : '...'}) via ${bf.provider}`
+                  : `Last job finished · ${bf.completedTasks}/${bf.totalTasks} tasks via ${bf.provider}`}
               </span>
-              <span className="text-slate-400">
-                {bf.completedTasks}/{bf.totalTasks} tasks · {bf.failedTasks} failed · {bf.rateBackoffCount} rate backoffs
+              <span className="font-mono-num text-slate-400">
+                {pct}% · {bf.candlesStored.toLocaleString()} bars stored
+                {bf.failedTasks > 0 ? ` · ${bf.failedTasks} skipped` : ''}
               </span>
             </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+            <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
               <div
-                className="h-full bg-sky-400 transition-all duration-300"
+                className={`h-full transition-all ${bf.running ? 'bg-sky-500' : 'bg-emerald-500'}`}
                 style={{ width: `${pct}%` }}
               />
             </div>
-            {bf.lastError && (
-              <div className="text-[11px] text-amber-400 font-mono-num">
-                Last warning: {bf.lastError}
-              </div>
-            )}
           </div>
         )}
       </div>
 
-      {/* Coverage Table by Timeframe */}
-      <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#111827]">
-        <table className="w-full text-left text-xs">
-          <thead>
-            <tr className="border-b border-slate-800 text-slate-400">
-              <th className="px-4 py-3 font-medium">Timeframe</th>
-              <th className="px-4 py-3 font-medium text-right">Stored Symbols</th>
-              <th className="px-4 py-3 font-medium text-right">Total Candles</th>
-              <th className="px-4 py-3 font-medium text-right">Earliest Bar (IST)</th>
-              <th className="px-4 py-3 font-medium text-right">Latest Bar (IST)</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70 font-mono-num">
-            {(summary?.coverageByTf ?? []).map((row) => (
-              <tr key={row.tf} className="hover:bg-slate-800/30 transition-colors">
-                <td className="px-4 py-3 font-semibold text-slate-100">
-                  {row.tf === '60m' ? '1H (60m)' : row.tf}
-                </td>
-                <td className="px-4 py-3 text-right text-slate-200">{row.symbolCount}</td>
-                <td className="px-4 py-3 text-right text-slate-200">
-                  {row.candleCount.toLocaleString('en-IN')}
-                </td>
-                <td className="px-4 py-3 text-right text-slate-400">{fmtDate(row.earliestTime)}</td>
-                <td className="px-4 py-3 text-right text-slate-300">{fmtDate(row.latestTime)}</td>
+      {/* Sortable Coverage Table */}
+      <div className="rounded-xl border border-slate-800 bg-[#0d131f] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-slate-100">Warehouse Coverage by Timeframe</h3>
+          <span className="text-xs text-slate-500">Click any column header to sort</span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-800 bg-[#0a0f18] text-[11px] uppercase tracking-wider text-slate-400">
+                <th className="px-5 py-3 font-medium">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('tf')}
+                    className="inline-flex items-center gap-1.5 hover:text-slate-100"
+                  >
+                    <span>Timeframe</span>
+                    {renderSortIcon('tf')}
+                  </button>
+                </th>
+                <th className="px-5 py-3 font-medium text-right">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('symbolCount')}
+                    className="inline-flex items-center gap-1.5 hover:text-slate-100 ml-auto"
+                  >
+                    <span>Symbols</span>
+                    {renderSortIcon('symbolCount')}
+                  </button>
+                </th>
+                <th className="px-5 py-3 font-medium text-right">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('candleCount')}
+                    className="inline-flex items-center gap-1.5 hover:text-slate-100 ml-auto"
+                  >
+                    <span>Stored Bars</span>
+                    {renderSortIcon('candleCount')}
+                  </button>
+                </th>
+                <th className="px-5 py-3 font-medium text-right">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('earliestTime')}
+                    className="inline-flex items-center gap-1.5 hover:text-slate-100 ml-auto"
+                  >
+                    <span>Earliest Bar</span>
+                    {renderSortIcon('earliestTime')}
+                  </button>
+                </th>
+                <th className="px-5 py-3 font-medium text-right">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('latestTime')}
+                    className="inline-flex items-center gap-1.5 hover:text-slate-100 ml-auto"
+                  >
+                    <span>Latest Bar</span>
+                    {renderSortIcon('latestTime')}
+                  </button>
+                </th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70 text-xs">
+              {sortedCoverage.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-5 py-8 text-center text-slate-500">
+                    No candles cached yet. Run a backtest or start a backfill above.
+                  </td>
+                </tr>
+              ) : (
+                sortedCoverage.map((row) => (
+                  <tr key={row.tf} className="hover:bg-slate-800/30 transition-colors">
+                    <td className="px-5 py-3 font-mono-num font-semibold text-slate-100">
+                      {fmtTfLabel(row.tf)}
+                    </td>
+                    <td className="px-5 py-3 font-mono-num text-right text-slate-200">
+                      {row.symbolCount.toLocaleString()}
+                    </td>
+                    <td className="px-5 py-3 font-mono-num text-right text-slate-200">
+                      {row.candleCount.toLocaleString()}
+                    </td>
+                    <td className="px-5 py-3 font-mono-num text-right text-slate-400">
+                      {fmtDate(row.earliestTime)}
+                    </td>
+                    <td className="px-5 py-3 font-mono-num text-right text-slate-300">
+                      {fmtDate(row.latestTime)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

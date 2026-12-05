@@ -1,93 +1,79 @@
 import type {
   Candle,
   CandleTf,
-  HtfActiveState,
+  FreshnessBucket,
+  OscRegime,
+  OscSlope,
+  OscZone,
   ScanTf,
-  SignalLabel,
   TsiWtBar,
-  WtBucket,
 } from '../../src/types/lab.ts';
 import { getBucketStartTime } from '../brokers/nseSession.ts';
 
-export interface TsiWtParams {
-  n1: number;
-  n2: number;
-  tsiShort: number;
-  tsiLong: number;
-  tsiSigLen: number;
-  tsiSigLen2: number;
-  tsiNormLen: number;
-  tsiAmp: number;
-  tbThreshold: number;
-  tsThreshold: number;
-  maxSyncSignals: number;
-  syncBullLevel: number;
-  syncBearLevel: number;
-  filterVisAlerts: boolean;
-}
+export const OSC_ZONES: OscZone[] = ['DEEP_OS', 'OS', 'NEUTRAL', 'OB', 'DEEP_OB'];
 
-export const DEFAULT_TSI_WT_PARAMS: TsiWtParams = {
-  n1: 7,
-  n2: 18,
-  tsiShort: 13,
-  tsiLong: 25,
-  tsiSigLen: 13,
-  tsiSigLen2: 9,
-  tsiNormLen: 100,
-  tsiAmp: 1.0,
-  tbThreshold: -25.0,
-  tsThreshold: 25.0,
-  maxSyncSignals: 3,
-  syncBullLevel: -30.0,
-  syncBearLevel: 30.0,
-  filterVisAlerts: true,
+export const OSC_ZONE_LABELS: Record<OscZone, string> = {
+  DEEP_OS: 'Deep OS (< -40)',
+  OS: 'Oversold (-40..-15)',
+  NEUTRAL: 'Neutral (-15..+15)',
+  OB: 'Overbought (+15..+40)',
+  DEEP_OB: 'Deep OB (> +40)',
 };
 
-export function getMappedHtfs(ctf: CandleTf): { htf1: CandleTf; hhtf: CandleTf } {
-  if (ctf === '1m' || ctf === '5m') {
-    return { htf1: '60m', hhtf: '1D' };
-  }
-  if (ctf === '15m' || ctf === '60m') {
-    return { htf1: '1D', hhtf: '1W' };
-  }
-  if (ctf === '1D') {
-    return { htf1: '1W', hhtf: '1M' };
-  }
-  return { htf1: '1M', hhtf: '1M' };
+export function classifyOscZone(val: number): OscZone {
+  if (val < -40) return 'DEEP_OS';
+  if (val < -15) return 'OS';
+  if (val <= 15) return 'NEUTRAL';
+  if (val <= 40) return 'OB';
+  return 'DEEP_OB';
 }
 
-export function classifyWtBucket(val: number): WtBucket {
-  if (val < -60) return '<-60';
-  if (val < -53) return '-60..-53';
-  if (val < -40) return '-53..-40';
-  if (val < -25) return '-40..-25';
-  if (val < 0) return '-25..0';
-  if (val < 25) return '0..25';
-  if (val < 40) return '25..40';
-  if (val < 53) return '40..53';
-  if (val < 60) return '53..60';
-  return '>60';
+export function classifyFreshness(bars: number): FreshnessBucket {
+  if (bars <= 2) return '1-2b';
+  if (bars <= 5) return '3-5b';
+  if (bars <= 12) return '6-12b';
+  return '13b+';
 }
 
-export const WT_BUCKETS: WtBucket[] = [
-  '<-60',
-  '-60..-53',
-  '-53..-40',
-  '-40..-25',
-  '-25..0',
-  '0..25',
-  '25..40',
-  '40..53',
-  '53..60',
-  '>60',
-];
+/**
+ * Exact HTF1 mapping across the 4 active timeframes (1M retained silently for 1W Macro Gate):
+ *   5m -> 1H (60m) | 1H (60m) -> 1D | 1D -> 1W | 1W -> 1M (silent gate)
+ */
+export function getMappedHtf1(ctf: ScanTf): CandleTf {
+  switch (ctf) {
+    case '5m':
+      return '60m';
+    case '60m':
+      return '1D';
+    case '1D':
+      return '1W';
+    case '1W':
+    default:
+      return '1M';
+  }
+}
 
 function r2(v: number): number {
   return Number.isFinite(v) ? Math.round(v * 100) / 100 : 0;
 }
 
+function toRegime(a: number, b: number): OscRegime {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 'NEUTRAL';
+  if (a > b) return 'BULL';
+  if (a < b) return 'BEAR';
+  return 'NEUTRAL';
+}
+
+function toSlope(cur: number, prev: number): OscSlope {
+  if (!Number.isFinite(cur) || !Number.isFinite(prev)) return 'FLAT';
+  const diff = cur - prev;
+  if (diff > 0.15) return 'RISING';
+  if (diff < -0.15) return 'FALLING';
+  return 'FLAT';
+}
+
 // =========================================================================
-// EXACT PINE SCRIPT v6 INCREMENTAL EMA & SMA STATE MACHINES
+// EXACT PINE SCRIPT v6 INCREMENTAL EMA & SMA STATE MACHINES (EMA ONLY)
 // =========================================================================
 
 class IncrementalPineEma {
@@ -106,10 +92,7 @@ class IncrementalPineEma {
   preview(v: number): number {
     if (!Number.isFinite(v)) return NaN;
     if (!this.seeded) {
-      if (this.count + 1 === this.len) {
-        return (this.sum + v) / this.len;
-      }
-      return NaN;
+      return this.count + 1 === this.len ? (this.sum + v) / this.len : NaN;
     }
     return v * this.k + this.prev * (1 - this.k);
   }
@@ -137,80 +120,79 @@ class IncrementalPineEma {
   }
 }
 
-interface OscSnapshot {
+export interface OscSnapshot {
   wt1: number;
   wt2: number;
-  esa: number;
-  d: number;
+  wt1AtCross: number;
+  wtRegime: OscRegime;
+  wtBars: number;
+  wtSlope: OscSlope;
   rawTsi: number;
-  rawTsiSig: number;
-  rawTsiSig2: number;
   scaledTsi: number;
   scaledTsiSig: number;
-  scaledTsiSig2: number;
-  htfOverlayTsiBg: number;
+  tsiRegime: OscRegime;
+  tsiBars: number;
+  tsiSlope: OscSlope;
+  tsiSpread: number;
+  prevTsiSpread1: number;
+  prevTsiSpread2: number;
+  wtSpread: number;
+  prevWtSpread1: number;
+  prevWtSpread2: number;
+  prevClosedWt1: number;
+  prevClosedWtRegime: OscRegime;
+  prevClosedWtBars: number;
+  committedBars: number;
 }
 
 /**
- * Exact Pine Script v6 WaveTrend (n1=7, n2=18, EMA) + Normalized TSI (13, 25, 13, 9, norm=100)
- * implemented as an incremental state machine supporting non-mutating `previewBar(formingCandle)`
- * and permanent `commitBar(closedCandle)`.
- *
- * This guarantees 100% Pine v6 mathematical parity AND 100% ZERO-LOOKAHEAD when simulating
- * higher-timeframe (HTF1, HHTF, 5m, 15m) forming bars at any lower-timeframe timestamp t.
+ * Pure EMA-smoothed WaveTrend (n1=7, n2=18, sma=4) + Normalized TSI (13, 25, 13, 100-bar zero-anchored scale)
+ * with exact contiguous bar-count freshness tracking (matching Nifty_Pulse findContiguousCrossIndex).
  */
-class IncrementalTsiWtState {
-  private readonly p: TsiWtParams;
-  private esaEma: IncrementalPineEma;
-  private dEma: IncrementalPineEma;
-  private wt1Ema: IncrementalPineEma;
+export class IncrementalTsiWtState {
+  private readonly normLen = 100;
+  private esaEma = new IncrementalPineEma(7);
+  private dEma = new IncrementalPineEma(7);
+  private wt1Ema = new IncrementalPineEma(18);
   private wt1Window: number[] = [];
 
   private prevClose = NaN;
-  private pcEma1: IncrementalPineEma;
-  private pcEma2: IncrementalPineEma;
-  private apcEma1: IncrementalPineEma;
-  private apcEma2: IncrementalPineEma;
-  private tsiSigEma: IncrementalPineEma;
-  private tsiSig2Ema: IncrementalPineEma;
+  private pcEma1 = new IncrementalPineEma(25);
+  private pcEma2 = new IncrementalPineEma(13);
+  private apcEma1 = new IncrementalPineEma(25);
+  private apcEma2 = new IncrementalPineEma(13);
+  private tsiSigEma = new IncrementalPineEma(13);
 
   private rawTsiHist: number[] = [];
   private wt1Hist: number[] = [];
 
-  constructor(params: TsiWtParams) {
-    this.p = params;
-    this.esaEma = new IncrementalPineEma(params.n1);
-    this.dEma = new IncrementalPineEma(params.n1);
-    this.wt1Ema = new IncrementalPineEma(params.n2);
-    this.pcEma1 = new IncrementalPineEma(params.tsiLong);
-    this.pcEma2 = new IncrementalPineEma(params.tsiShort);
-    this.apcEma1 = new IncrementalPineEma(params.tsiLong);
-    this.apcEma2 = new IncrementalPineEma(params.tsiShort);
-    this.tsiSigEma = new IncrementalPineEma(params.tsiSigLen);
-    this.tsiSig2Ema = new IncrementalPineEma(params.tsiSigLen2);
-  }
+  // Committed contiguous regime counters
+  private committedWtRegime: OscRegime = 'NEUTRAL';
+  private committedWtBars = 0;
+  private committedWt1 = NaN;
+  private committedWt1AtCross = NaN;
 
-  private computeNormalized(
+  private committedTsiRegime: OscRegime = 'NEUTRAL';
+  private committedTsiBars = 0;
+  private committedScaledTsi = NaN;
+  private prevSpread1 = NaN;
+  private prevSpread2 = NaN;
+  private prevWtSpread1 = NaN;
+  private prevWtSpread2 = NaN;
+  private committedCount = 0;
+
+  private normalize(
     rawTsi: number,
     rawTsiSig: number,
-    rawTsiSig2: number,
     wt1: number,
-    esa: number,
-    d: number,
-    includeCurrentInWindow: boolean
-  ): {
-    scaledTsi: number;
-    scaledTsiSig: number;
-    scaledTsiSig2: number;
-    htfOverlayTsiBg: number;
-  } {
-    const normLen = this.p.tsiNormLen;
+    includeCurrent: boolean
+  ): { scaledTsi: number; scaledTsiSig: number } {
     let tMax = -Infinity;
     let tMin = Infinity;
     let wMax = -Infinity;
     let wMin = Infinity;
 
-    const histCount = includeCurrentInWindow ? normLen - 1 : normLen;
+    const histCount = includeCurrent ? this.normLen - 1 : this.normLen;
     const tStart = Math.max(0, this.rawTsiHist.length - histCount);
     for (let i = tStart; i < this.rawTsiHist.length; i++) {
       const v = this.rawTsiHist[i];
@@ -219,7 +201,7 @@ class IncrementalTsiWtState {
         if (v < tMin) tMin = v;
       }
     }
-    if (includeCurrentInWindow && Number.isFinite(rawTsi)) {
+    if (includeCurrent && Number.isFinite(rawTsi)) {
       if (rawTsi > tMax) tMax = rawTsi;
       if (rawTsi < tMin) tMin = rawTsi;
     }
@@ -232,30 +214,24 @@ class IncrementalTsiWtState {
         if (v < wMin) wMin = v;
       }
     }
-    if (includeCurrentInWindow && Number.isFinite(wt1)) {
+    if (includeCurrent && Number.isFinite(wt1)) {
       if (wt1 > wMax) wMax = wt1;
       if (wt1 < wMin) wMin = wt1;
     }
 
-    const tDiff = tMax > tMin ? tMax - tMin : 0;
-    const wDiff = wMax > wMin ? wMax - wMin : 0;
-    const tRange = tDiff === 0 ? 1 : tDiff;
-    const wRange = wDiff === 0 ? 1 : wDiff;
-    const scaleRatio = wRange / tRange;
+    const tRange = tMax > tMin ? tMax - tMin : 1;
+    const wRange = wMax > wMin ? wMax - wMin : 1;
+    const ratio = wRange / tRange;
 
-    const scaledTsi = Number.isFinite(rawTsi) ? rawTsi * scaleRatio : NaN;
-    const scaledTsiSig = Number.isFinite(rawTsiSig) ? rawTsiSig * scaleRatio : NaN;
-    const scaledTsiSig2 = Number.isFinite(rawTsiSig2) ? rawTsiSig2 * scaleRatio : NaN;
+    return {
+      scaledTsi: Number.isFinite(rawTsi) ? rawTsi * ratio : NaN,
+      scaledTsiSig: Number.isFinite(rawTsiSig) ? rawTsiSig * ratio : NaN,
+    };
+  }
 
-    const tRangeBg = Math.max(tDiff, 0.0001);
-    const wRangeBg = Math.max(wDiff, 0.0001);
-    const sRatioBg = (wRangeBg / tRangeBg) * this.p.tsiAmp;
-    const htfOverlayTsiBg =
-      Number.isFinite(rawTsi) && Number.isFinite(esa) && Number.isFinite(d)
-        ? esa + rawTsi * sRatioBg * 0.015 * d
-        : NaN;
-
-    return { scaledTsi, scaledTsiSig, scaledTsiSig2, htfOverlayTsiBg };
+  private nextBars(regime: OscRegime, prevRegime: OscRegime, prevBars: number): number {
+    if (regime === 'NEUTRAL') return 0;
+    return regime === prevRegime ? prevBars + 1 : 1;
   }
 
   previewBar(c: Candle): OscSnapshot {
@@ -280,24 +256,44 @@ class IncrementalTsiWtState {
 
     const pc = Number.isFinite(this.prevClose) ? c.close - this.prevClose : NaN;
     const apc = Number.isFinite(pc) ? Math.abs(pc) : NaN;
-    const pc1 = this.pcEma1.preview(pc);
-    const pc2 = this.pcEma2.preview(pc1);
-    const apc1 = this.apcEma1.preview(apc);
-    const apc2 = this.apcEma2.preview(apc1);
+    const pc2 = this.pcEma2.preview(this.pcEma1.preview(pc));
+    const apc2 = this.apcEma2.preview(this.apcEma1.preview(apc));
     const rawTsi = Number.isFinite(pc2) && Number.isFinite(apc2) && apc2 !== 0 ? (pc2 / apc2) * 100 : NaN;
     const rawTsiSig = this.tsiSigEma.preview(rawTsi);
-    const rawTsiSig2 = this.tsiSig2Ema.preview(rawTsi);
 
-    const norm = this.computeNormalized(rawTsi, rawTsiSig, rawTsiSig2, wt1, esa, d, true);
+    const { scaledTsi, scaledTsiSig } = this.normalize(rawTsi, rawTsiSig, wt1, true);
+    const wtRegime = toRegime(wt1, wt2);
+    const tsiRegime = toRegime(scaledTsi, scaledTsiSig);
+    const tsiSpread =
+      Number.isFinite(scaledTsi) && Number.isFinite(scaledTsiSig) ? scaledTsi - scaledTsiSig : NaN;
+    const wtSpread = Number.isFinite(wt1) && Number.isFinite(wt2) ? wt1 - wt2 : NaN;
+
+    const wtCrossed = wtRegime !== 'NEUTRAL' && wtRegime !== this.committedWtRegime;
+    const wt1AtCross = wtCrossed ? wt1 : wtRegime === 'NEUTRAL' ? NaN : this.committedWt1AtCross;
+
     return {
       wt1,
       wt2,
-      esa,
-      d,
+      wt1AtCross,
+      wtRegime,
+      wtBars: this.nextBars(wtRegime, this.committedWtRegime, this.committedWtBars),
+      wtSlope: toSlope(wt1, this.committedWt1),
       rawTsi,
-      rawTsiSig,
-      rawTsiSig2,
-      ...norm,
+      scaledTsi,
+      scaledTsiSig,
+      tsiRegime,
+      tsiBars: this.nextBars(tsiRegime, this.committedTsiRegime, this.committedTsiBars),
+      tsiSlope: toSlope(scaledTsi, this.committedScaledTsi),
+      tsiSpread,
+      prevTsiSpread1: this.prevSpread1,
+      prevTsiSpread2: this.prevSpread2,
+      wtSpread,
+      prevWtSpread1: this.prevWtSpread1,
+      prevWtSpread2: this.prevWtSpread2,
+      prevClosedWt1: this.committedWt1,
+      prevClosedWtRegime: this.committedWtRegime,
+      prevClosedWtBars: this.committedWtBars,
+      committedBars: this.committedCount,
     };
   }
 
@@ -321,59 +317,104 @@ class IncrementalTsiWtState {
     const apc = Number.isFinite(pc) ? Math.abs(pc) : NaN;
     this.prevClose = c.close;
 
-    const pc1 = this.pcEma1.commit(pc);
-    const pc2 = this.pcEma2.commit(pc1);
-    const apc1 = this.apcEma1.commit(apc);
-    const apc2 = this.apcEma2.commit(apc1);
+    const pc2 = this.pcEma2.commit(this.pcEma1.commit(pc));
+    const apc2 = this.apcEma2.commit(this.apcEma1.commit(apc));
     const rawTsi = Number.isFinite(pc2) && Number.isFinite(apc2) && apc2 !== 0 ? (pc2 / apc2) * 100 : NaN;
     const rawTsiSig = this.tsiSigEma.commit(rawTsi);
-    const rawTsiSig2 = this.tsiSig2Ema.commit(rawTsi);
 
     this.rawTsiHist.push(rawTsi);
-    if (this.rawTsiHist.length > this.p.tsiNormLen + 2) this.rawTsiHist.shift();
+    if (this.rawTsiHist.length > this.normLen + 2) this.rawTsiHist.shift();
     this.wt1Hist.push(wt1);
-    if (this.wt1Hist.length > this.p.tsiNormLen + 2) this.wt1Hist.shift();
+    if (this.wt1Hist.length > this.normLen + 2) this.wt1Hist.shift();
 
-    const norm = this.computeNormalized(rawTsi, rawTsiSig, rawTsiSig2, wt1, esa, d, false);
+    const { scaledTsi, scaledTsiSig } = this.normalize(rawTsi, rawTsiSig, wt1, false);
+    const wtRegime = toRegime(wt1, wt2);
+    const tsiRegime = toRegime(scaledTsi, scaledTsiSig);
+
+    const prevClosedWt1 = this.committedWt1;
+    const prevClosedWtRegime = this.committedWtRegime;
+    const prevClosedWtBars = this.committedWtBars;
+    const prevSpread1 = this.prevSpread1;
+    const prevSpread2 = this.prevSpread2;
+    const prevWtSpread1 = this.prevWtSpread1;
+    const prevWtSpread2 = this.prevWtSpread2;
+
+    const wtBars = this.nextBars(wtRegime, this.committedWtRegime, this.committedWtBars);
+    const tsiBars = this.nextBars(tsiRegime, this.committedTsiRegime, this.committedTsiBars);
+    const wtSlope = toSlope(wt1, this.committedWt1);
+    const tsiSlope = toSlope(scaledTsi, this.committedScaledTsi);
+    const tsiSpread =
+      Number.isFinite(scaledTsi) && Number.isFinite(scaledTsiSig) ? scaledTsi - scaledTsiSig : NaN;
+    const wtSpread = Number.isFinite(wt1) && Number.isFinite(wt2) ? wt1 - wt2 : NaN;
+
+    const wtCrossed = wtRegime !== 'NEUTRAL' && wtRegime !== this.committedWtRegime;
+    const wt1AtCross = wtCrossed ? wt1 : wtRegime === 'NEUTRAL' ? NaN : this.committedWt1AtCross;
+
+    this.committedWtRegime = wtRegime;
+    this.committedWtBars = wtBars;
+    if (Number.isFinite(wt1)) this.committedWt1 = wt1;
+    this.committedWt1AtCross = wt1AtCross;
+
+    this.committedTsiRegime = tsiRegime;
+    this.committedTsiBars = tsiBars;
+    if (Number.isFinite(scaledTsi)) this.committedScaledTsi = scaledTsi;
+    if (Number.isFinite(tsiSpread)) {
+      this.prevSpread2 = this.prevSpread1;
+      this.prevSpread1 = tsiSpread;
+    }
+    if (Number.isFinite(wtSpread)) {
+      this.prevWtSpread2 = this.prevWtSpread1;
+      this.prevWtSpread1 = wtSpread;
+    }
+    this.committedCount++;
+
     return {
       wt1,
       wt2,
-      esa,
-      d,
+      wt1AtCross,
+      wtRegime,
+      wtBars,
+      wtSlope,
       rawTsi,
-      rawTsiSig,
-      rawTsiSig2,
-      ...norm,
+      scaledTsi,
+      scaledTsiSig,
+      tsiRegime,
+      tsiBars,
+      tsiSlope,
+      tsiSpread,
+      prevTsiSpread1: prevSpread1,
+      prevTsiSpread2: prevSpread2,
+      wtSpread,
+      prevWtSpread1,
+      prevWtSpread2,
+      prevClosedWt1,
+      prevClosedWtRegime,
+      prevClosedWtBars,
+      committedBars: this.committedCount,
     };
   }
 }
 
 /**
- * Causal Zero-Lookahead Higher-Timeframe Synthesizer.
- * Warms up on historical stored HTF candles strictly before CTF starts,
- * then builds forming HTF candles bar-by-bar using ONLY CTF candles <= t.
+ * Zero-Lookahead Causal HTF Synthesizer.
+ * Warms up on historical stored HTF candles strictly prior to CTF start,
+ * then incrementally builds forming HTF bars using ONLY CTF candles <= t.
  */
-class CausalHtfTracker {
+export class CausalHtfTracker {
   private readonly targetTf: CandleTf;
   private readonly histCandles: Candle[];
   private histPtr = 0;
-  private readonly state: IncrementalTsiWtState;
+  private readonly state = new IncrementalTsiWtState();
   private forming: Candle | null = null;
 
-  constructor(targetTf: CandleTf, historicalHtfCandles: Candle[], params: TsiWtParams) {
+  constructor(targetTf: CandleTf, historicalHtfCandles: Candle[]) {
     this.targetTf = targetTf;
     this.histCandles = historicalHtfCandles;
-    this.state = new IncrementalTsiWtState(params);
   }
 
-  /**
-   * Advances causally to CTF candle `ctfBar` and returns the forming HTF oscillator snapshot
-   * computed strictly from data <= `ctfBar.time` (ZERO lookahead).
-   */
   step(ctfBar: Candle): OscSnapshot {
     const bucketStart = getBucketStartTime(ctfBar.time, this.targetTf);
 
-    // Commit any historical HTF bars strictly earlier than `bucketStart`
     if (!this.forming) {
       while (this.histPtr < this.histCandles.length && this.histCandles[this.histPtr].time < bucketStart) {
         this.state.commitBar(this.histCandles[this.histPtr]);
@@ -388,10 +429,8 @@ class CausalHtfTracker {
         volume: ctfBar.volume,
       };
     } else if (bucketStart > this.forming.time) {
-      // Previous forming HTF bar is now closed! Commit it permanently.
       const prevTime = this.forming.time;
       this.state.commitBar(this.forming);
-      // Advance histPtr past prevTime and commit any intermediate missing historical HTF bars strictly < bucketStart
       while (this.histPtr < this.histCandles.length && this.histCandles[this.histPtr].time <= prevTime) {
         this.histPtr++;
       }
@@ -408,7 +447,6 @@ class CausalHtfTracker {
         volume: ctfBar.volume,
       };
     } else if (bucketStart === this.forming.time) {
-      // Update forming HTF bar with new CTF bar <= t
       this.forming.high = Math.max(this.forming.high, ctfBar.high);
       this.forming.low = Math.min(this.forming.low, ctfBar.low);
       this.forming.close = ctfBar.close;
@@ -419,352 +457,71 @@ class CausalHtfTracker {
   }
 }
 
-export interface MultiTfCandleInput {
+export interface PureOscInput {
   ctf: ScanTf;
   ctfCandles: Candle[];
   htf1Candles: Candle[];
-  hhtfCandles: Candle[];
-  candles5m?: Candle[];
-  candles15m?: Candle[];
-}
-
-function crossover(curA: number, curB: number, prevA: number, prevB: number): boolean {
-  return (
-    Number.isFinite(curA) &&
-    Number.isFinite(curB) &&
-    Number.isFinite(prevA) &&
-    Number.isFinite(prevB) &&
-    curA > curB &&
-    prevA <= prevB
-  );
-}
-
-function crossunder(curA: number, curB: number, prevA: number, prevB: number): boolean {
-  return (
-    Number.isFinite(curA) &&
-    Number.isFinite(curB) &&
-    Number.isFinite(prevA) &&
-    Number.isFinite(prevB) &&
-    curA < curB &&
-    prevA >= prevB
-  );
 }
 
 /**
- * Computes the complete Pine Script v6 `2x_TSI_WT` indicator (EMA smoothing only)
- * across every bar of `ctfCandles` with strict ZERO-LOOKAHEAD HTF/HHTF/Specific-TF synthesis.
+ * Computes pure EMA-smoothed WaveTrend & Normalized TSI levels, regimes, and contiguous bar freshness
+ * across CTF and mapped HTF1 (zero-lookahead causal).
  */
-export function computeTsiWaveTrendSeries(
-  input: MultiTfCandleInput,
-  params: TsiWtParams = DEFAULT_TSI_WT_PARAMS
-): TsiWtBar[] {
-  const { ctf, ctfCandles, htf1Candles, hhtfCandles, candles5m = [], candles15m = [] } = input;
+export function computePureOscillatorSeries(input: PureOscInput): TsiWtBar[] {
+  const { ctf, ctfCandles, htf1Candles } = input;
   if (ctfCandles.length < 30) return [];
 
-  const { htf1, hhtf } = getMappedHtfs(ctf);
-  const ctfState = new IncrementalTsiWtState(params);
-  const htf1Tracker = new CausalHtfTracker(htf1, htf1Candles, params);
-  const hhtfTracker = new CausalHtfTracker(hhtf, hhtfCandles, params);
-
-  const track5m = ctf === '1m';
-  const track15m = ctf === '1m' || ctf === '5m';
-  const tracker5m = track5m ? new CausalHtfTracker('5m', candles5m, params) : null;
-  const tracker15m = track15m ? new CausalHtfTracker('15m', candles15m, params) : null;
-
-  const is1mChart = ctf === '1m';
-  const is3mOrBelow = ctf === '1m';
+  const htf1Tf = getMappedHtf1(ctf);
+  const ctfState = new IncrementalTsiWtState();
+  const htf1Tracker = new CausalHtfTracker(htf1Tf, htf1Candles);
 
   const results: TsiWtBar[] = [];
-
-  // Pine `var` state variables
-  let htfActiveState: HtfActiveState = 'NONE';
-  let bullSyncCount = 0;
-  let bearSyncCount = 0;
-
-  let prevCtf: OscSnapshot | null = null;
-  let prevHtf1: OscSnapshot | null = null;
-  let prevHhtf: OscSnapshot | null = null;
-  let prevClose = NaN;
-  let prevSyncBullState = false;
-  let prevSyncBearState = false;
-  let prevBothGreen = false;
-  let prevBothRed = false;
-  let prevHUpCond = false;
-  let prevHDnCond = false;
-  let prevHtfTsiSpread = NaN;
 
   for (let i = 0; i < ctfCandles.length; i++) {
     const bar = ctfCandles[i];
     const curCtf = ctfState.commitBar(bar);
-    const curHtf1 = htf1Tracker.step(bar);
-    const curHhtf = hhtfTracker.step(bar);
-    const cur5m = tracker5m ? tracker5m.step(bar) : null;
-    const cur15m = tracker15m ? tracker15m.step(bar) : null;
+    const curHtf = htf1Tracker.step(bar);
 
-    const wt1 = curCtf.wt1;
-    const wt2 = curCtf.wt2;
-    const htfWt1 = curHtf1.wt1;
-    const htfWt2 = curHtf1.wt2;
-    const hhtfWt1 = curHhtf.wt1;
-    const hhtfWt2 = curHhtf.wt2;
+    if (!Number.isFinite(curCtf.wt1) || !Number.isFinite(curCtf.wt2)) continue;
 
-    const pWt1 = prevCtf?.wt1 ?? NaN;
-    const pWt2 = prevCtf?.wt2 ?? NaN;
-    const pHtfWt1 = prevHtf1?.wt1 ?? NaN;
-    const pHtfWt2 = prevHtf1?.wt2 ?? NaN;
-    const pHhtfWt1 = prevHhtf?.wt1 ?? NaN;
-    const pHhtfWt2 = prevHhtf?.wt2 ?? NaN;
+    const wt1 = r2(curCtf.wt1);
+    const wt2 = r2(curCtf.wt2);
+    const scaledTsi = r2(curCtf.scaledTsi);
+    const scaledTsiSig = r2(curCtf.scaledTsiSig);
 
-    // --- Crosses ---
-    const crossBull = crossover(wt1, wt2, pWt1, pWt2);
-    const crossBear = crossunder(wt1, wt2, pWt1, pWt2);
-    const htfCrossBull = crossover(htfWt1, htfWt2, pHtfWt1, pHtfWt2);
-    const htfCrossBear = crossunder(htfWt1, htfWt2, pHtfWt1, pHtfWt2);
-    const hhtfCrossBull = crossover(hhtfWt1, hhtfWt2, pHhtfWt1, pHhtfWt2);
-    const hhtfCrossBear = crossunder(hhtfWt1, hhtfWt2, pHhtfWt1, pHhtfWt2);
+    const htfWt1 = r2(Number.isFinite(curHtf.wt1) ? curHtf.wt1 : curCtf.wt1);
+    const htfWt2 = r2(Number.isFinite(curHtf.wt2) ? curHtf.wt2 : curCtf.wt2);
+    const htfTsi = r2(Number.isFinite(curHtf.scaledTsi) ? curHtf.scaledTsi : scaledTsi);
+    const htfTsiSig = r2(Number.isFinite(curHtf.scaledTsiSig) ? curHtf.scaledTsiSig : scaledTsiSig);
 
-    // --- HTF Active State ---
-    const htfIs2xb = htfCrossBull && hhtfWt1 > hhtfWt2;
-    const htfIsNormalB = htfCrossBull && !htfIs2xb;
-    const htfIsFilteredB = htfIsNormalB && htfWt2 <= -28;
-    const htfIsRegularB = htfIsNormalB && !htfIsFilteredB;
-
-    const htfIs2xs = htfCrossBear && hhtfWt1 < hhtfWt2;
-    const htfIsNormalS = htfCrossBear && !htfIs2xs;
-    const htfIsFilteredS = htfIsNormalS && htfWt2 >= 28;
-    const htfIsRegularS = htfIsNormalS && !htfIsFilteredS;
-
-    if (htfCrossBull) {
-      htfActiveState = htfIs2xb ? 'H2XB' : htfIsFilteredB ? '$HB' : 'HB';
-      bullSyncCount = 0;
-    } else if (htfCrossBear) {
-      htfActiveState = htfIs2xs ? 'H2XS' : htfIsFilteredS ? '$HS' : 'HS';
-      bearSyncCount = 0;
-    }
-
-    // --- 2x / 4x / Dollar Override Logic ---
-    const baseIs2xb = crossBull && htfWt1 > htfWt2;
-    const is4xb = baseIs2xb && htfActiveState === 'H2XB';
-    const is2xb = baseIs2xb && !is4xb;
-    const isNormalB = crossBull && !baseIs2xb;
-
-    const baseIs2xs = crossBear && htfWt1 < htfWt2;
-    const is4xs = baseIs2xs && htfActiveState === 'H2XS';
-    const is2xs = baseIs2xs && !is4xs;
-    const isNormalS = crossBear && !baseIs2xs;
-
-    const isDollar2xb = is2xb && htfActiveState === '$HB';
-    const isDollar4xb = is4xb && htfActiveState === '$HB';
-    const isDollar2xs = is2xs && htfActiveState === '$HS';
-    const isDollar4xs = is4xs && htfActiveState === '$HS';
-
-    const print2xb = is2xb && !isDollar2xb;
-    const print4xb = is4xb && !isDollar4xb;
-    const print2xs = is2xs && !isDollar2xs;
-    const print4xs = is4xs && !isDollar4xs;
-
-    // --- SYNC Logic ---
-    const syncBullState = wt1 > wt2 && htfWt1 > htfWt2 && hhtfWt1 > hhtfWt2;
-    const syncBearState = wt1 < wt2 && htfWt1 < htfWt2 && hhtfWt1 < hhtfWt2;
-
-    const syncBullTrigger = syncBullState && !prevSyncBullState && wt1 < params.syncBullLevel;
-    const syncBearTrigger = syncBearState && !prevSyncBearState && wt1 > params.syncBearLevel;
-
-    if (syncBullTrigger) bullSyncCount++;
-    if (syncBearTrigger) bearSyncCount++;
-
-    const isSyncBull = syncBullTrigger && bullSyncCount <= params.maxSyncSignals;
-    const isSyncBear = syncBearTrigger && bearSyncCount <= params.maxSyncSignals;
-    const overrideSync = isSyncBull || isSyncBear;
-
-    // --- +B2 / +S2 / +B3 / +S3 Logic ---
-    const ctfGreen = wt1 > wt2;
-    const htf1Green = htfWt1 > htfWt2;
-    const htf2Green = hhtfWt1 > hhtfWt2;
-    const bothGreen = ctfGreen && htf1Green;
-    const isB2 = bothGreen && !prevBothGreen && wt1 < -20 && htfWt1 < -20;
-    const isB3 = isB2 && htf2Green;
-
-    const ctfRed = wt1 < wt2;
-    const htf1Red = htfWt1 < htfWt2;
-    const htf2Red = hhtfWt1 < hhtfWt2;
-    const bothRed = ctfRed && htf1Red;
-    const isS2 = bothRed && !prevBothRed && wt1 > 20 && htfWt1 > 20;
-    const isS3 = isS2 && htf2Red;
-
-    // --- POI Logic (Exhaustion Reversal) ---
-    const htf1PoiBear = htfCrossBull && htfWt1 > 40;
-    const htf2PoiBear = hhtfCrossBull && hhtfWt1 > 40;
-    const htf1PoiBull = htfCrossBear && htfWt1 < -40;
-    const htf2PoiBull = hhtfCrossBear && hhtfWt1 < -40;
-    const isPoiBull = htf1PoiBull || htf2PoiBull;
-    const isPoiBear = htf1PoiBear || htf2PoiBear;
-
-    // --- H-UP / H-DN ---
-    const hUpCond = htfWt1 < -20 && htf1Green && wt1 < 0;
-    const isHUp = hUpCond && !prevHUpCond;
-    const hDnCond = htfWt1 > 20 && htf1Red && wt1 > 0;
-    const isHDn = hDnCond && !prevHDnCond;
-
-    // --- HTF TSI Filter & 1m Zero-Line Rules ---
-    const htfScaledTsi = curHtf1.scaledTsi;
-    const htfScaledTsiSig = curHtf1.scaledTsiSig;
-    const pHtfScaledTsi = prevHtf1?.scaledTsi ?? NaN;
-    const pHtfScaledTsiSig = prevHtf1?.scaledTsiSig ?? NaN;
-
-    const htfTsiBull = Number.isFinite(htfScaledTsi) && Number.isFinite(htfScaledTsiSig) && htfScaledTsi > htfScaledTsiSig;
-    const htfTsiBear = Number.isFinite(htfScaledTsi) && Number.isFinite(htfScaledTsiSig) && htfScaledTsi < htfScaledTsiSig;
-
-    const tf1mBullCond = !is1mChart || wt1 < 15;
-    const tf1mBearCond = !is1mChart || wt1 > -15;
-
-    const allowBull = (!params.filterVisAlerts || htfTsiBull) && tf1mBullCond;
-    const allowBear = (!params.filterVisAlerts || htfTsiBear) && tf1mBearCond;
-
-    // --- BB / SS (WT1 crossing Secondary TSI Signal 2) ---
-    const rawIsBb = crossover(wt1, curCtf.scaledTsiSig2, pWt1, prevCtf?.scaledTsiSig2 ?? NaN);
-    const rawIsSs = crossunder(wt1, curCtf.scaledTsiSig2, pWt1, prevCtf?.scaledTsiSig2 ?? NaN);
-    const isBb = rawIsBb && (!is3mOrBelow || htfWt1 > htfWt2);
-    const isSs = rawIsSs && (!is3mOrBelow || htfWt1 < htfWt2);
-
-    // --- TB / TS (WT Cross + HTF TSI Confluence) ---
-    const isTb = htfTsiBull && crossBull && wt1 < params.tbThreshold;
-    const isTs = htfTsiBear && crossBear && wt1 > params.tsThreshold;
-
-    // --- HTF 1 TSI Cross (X TSI) ---
-    const htf1TsiCrossUp = crossover(htfScaledTsi, htfScaledTsiSig, pHtfScaledTsi, pHtfScaledTsiSig);
-    const htf1TsiCrossDn = crossunder(htfScaledTsi, htfScaledTsiSig, pHtfScaledTsi, pHtfScaledTsiSig);
-
-    // --- PXT (Price Crossing Background HTF TSI Overlay) ---
-    const overlayNow = curHtf1.htfOverlayTsiBg;
-    const overlayPrev = prevHtf1?.htfOverlayTsiBg ?? NaN;
-    const isPxtUp = crossover(bar.close, overlayNow, prevClose, overlayPrev);
-    const isPxtDn = crossunder(bar.close, overlayNow, prevClose, overlayPrev);
-    const isPxt = isPxtUp || isPxtDn;
-
-    // --- Collect all Pine Script Signal Labels fired on this bar ---
-    const signals: SignalLabel[] = [];
-    if (allowBull) {
-      if (!overrideSync && !isB2) {
-        if (isNormalB) signals.push('B');
-        if (print2xb) signals.push('2XB');
-        if (print4xb) signals.push('4XB');
-        if (isDollar2xb) signals.push('$2XB');
-        if (isDollar4xb) signals.push('$4XB');
-        if (htfIsRegularB) signals.push('HB');
-        if (htfIsFilteredB) signals.push('$HB');
-        if (htfIs2xb) signals.push('H2XB');
-      }
-      if (isB3) signals.push('+B3');
-      else if (isB2) signals.push('+B2');
-      if (isSyncBull) signals.push('SYNC_BULL');
-      if (isHUp) signals.push('H-UP');
-      if (isPoiBull) signals.push('POI_BULL');
-      if (isBb) signals.push('BB');
-    }
-    if (allowBear) {
-      if (!overrideSync && !isS2) {
-        if (isNormalS) signals.push('S');
-        if (print2xs) signals.push('2XS');
-        if (print4xs) signals.push('4XS');
-        if (isDollar2xs) signals.push('$2XS');
-        if (isDollar4xs) signals.push('$4XS');
-        if (htfIsRegularS) signals.push('HS');
-        if (htfIsFilteredS) signals.push('$HS');
-        if (htfIs2xs) signals.push('H2XS');
-      }
-      if (isS3) signals.push('+S3');
-      else if (isS2) signals.push('+S2');
-      if (isSyncBear) signals.push('SYNC_BEAR');
-      if (isHDn) signals.push('H-DN');
-      if (isPoiBear) signals.push('POI_BEAR');
-      if (isSs) signals.push('SS');
-    }
-
-    // Unfiltered Pine triggers (already inherently HTF-TSI aligned or standalone)
-    if (isTb) signals.push('TB');
-    if (isTs) signals.push('TS');
-    if (htf1TsiCrossUp) signals.push('X_TSI_UP');
-    if (htf1TsiCrossDn) signals.push('X_TSI_DN');
-    if (isPxtUp) signals.push('PXT_BULL');
-    if (isPxtDn) signals.push('PXT_BEAR');
-
-    const htfTsiSpread =
-      Number.isFinite(htfScaledTsi) && Number.isFinite(htfScaledTsiSig)
-        ? htfScaledTsi - htfScaledTsiSig
-        : 0;
-    const htfTsiSpreadWidening =
-      Number.isFinite(prevHtfTsiSpread) && Math.abs(htfTsiSpread) > Math.abs(prevHtfTsiSpread);
-
-    const wtSlope = Number.isFinite(wt1) && Number.isFinite(pWt1) ? wt1 - pWt1 : 0;
-
-    if (Number.isFinite(wt1) && Number.isFinite(wt2)) {
-      results.push({
-        time: bar.time,
-        close: bar.close,
-        wt1: r2(wt1),
-        wt2: r2(wt2),
-        wtSpread: r2(wt1 - wt2),
-        wtSlope: r2(wtSlope),
-        crossBull,
-        crossBear,
-        htfWt1: r2(htfWt1),
-        htfWt2: r2(htfWt2),
-        htfCrossBull,
-        htfCrossBear,
-        htfActiveState,
-        hhtfWt1: r2(hhtfWt1),
-        hhtfWt2: r2(hhtfWt2),
-        hhtfBull: Number.isFinite(hhtfWt1) && Number.isFinite(hhtfWt2) && hhtfWt1 > hhtfWt2,
-        rawTsi: r2(curCtf.rawTsi),
-        scaledTsi: r2(curCtf.scaledTsi),
-        scaledTsiSig: r2(curCtf.scaledTsiSig),
-        scaledTsiSig2: r2(curCtf.scaledTsiSig2),
-        htfScaledTsi: r2(htfScaledTsi),
-        htfScaledTsiSig: r2(htfScaledTsiSig),
-        htfTsiSpread: r2(htfTsiSpread),
-        htfTsiSpreadWidening,
-        htfTsiBull,
-        htfTsiBear,
-        htf1TsiCrossUp,
-        htf1TsiCrossDn,
-        htfOverlayTsiBg: r2(overlayNow),
-        extraTsi5m: cur5m && Number.isFinite(cur5m.scaledTsi) ? r2(cur5m.scaledTsi) : null,
-        extraTsiSig5m: cur5m && Number.isFinite(cur5m.scaledTsiSig) ? r2(cur5m.scaledTsiSig) : null,
-        extraTsi15m: cur15m && Number.isFinite(cur15m.scaledTsi) ? r2(cur15m.scaledTsi) : null,
-        extraTsiSig15m: cur15m && Number.isFinite(cur15m.scaledTsiSig) ? r2(cur15m.scaledTsiSig) : null,
-        allowBull,
-        allowBear,
-        signals,
-        isTb,
-        isTs,
-        isSyncBull,
-        isSyncBear,
-        isB2,
-        isB3,
-        isS2,
-        isS3,
-        isHUp,
-        isHDn,
-        isPoiBull,
-        isPoiBear,
-        isPxt,
-        isBb,
-        isSs,
-      });
-    }
-
-    prevCtf = curCtf;
-    prevHtf1 = curHtf1;
-    prevHhtf = curHhtf;
-    prevClose = bar.close;
-    prevSyncBullState = syncBullState;
-    prevSyncBearState = syncBearState;
-    prevBothGreen = bothGreen;
-    prevBothRed = bothRed;
-    prevHUpCond = hUpCond;
-    prevHDnCond = hDnCond;
-    prevHtfTsiSpread = htfTsiSpread;
+    results.push({
+      time: bar.time,
+      close: bar.close,
+      wt1,
+      wt2,
+      wt1AtCross: r2(Number.isFinite(curCtf.wt1AtCross) ? curCtf.wt1AtCross : curCtf.wt1),
+      wtRegime: curCtf.wtRegime,
+      ctfWtBars: curCtf.wtBars,
+      ctfWtZone: classifyOscZone(wt1),
+      rawTsi: r2(curCtf.rawTsi),
+      scaledTsi,
+      scaledTsiSig,
+      tsiRegime: curCtf.tsiRegime,
+      ctfTsiBars: curCtf.tsiBars,
+      ctfTsiZone: classifyOscZone(scaledTsi),
+      htfWt1,
+      htfWt2,
+      htfWtRegime: Number.isFinite(curHtf.wt1) ? curHtf.wtRegime : curCtf.wtRegime,
+      htfWtBars: Number.isFinite(curHtf.wt1) ? curHtf.wtBars : curCtf.wtBars,
+      htfWtSlope: Number.isFinite(curHtf.wt1) ? curHtf.wtSlope : curCtf.wtSlope,
+      htfWtZone: classifyOscZone(htfWt1),
+      htfTsi,
+      htfTsiSig,
+      htfTsiRegime: Number.isFinite(curHtf.scaledTsi) ? curHtf.tsiRegime : curCtf.tsiRegime,
+      htfTsiBars: Number.isFinite(curHtf.scaledTsi) ? curHtf.tsiBars : curCtf.tsiBars,
+      htfTsiSlope: Number.isFinite(curHtf.scaledTsi) ? curHtf.tsiSlope : curCtf.tsiSlope,
+      htfTsiZone: classifyOscZone(htfTsi),
+    });
   }
 
   return results;

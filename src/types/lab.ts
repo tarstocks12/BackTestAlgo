@@ -1,62 +1,28 @@
 export type WatchlistKey = 'personal' | 'fno' | 'nifty50' | 'nifty500' | 'all';
 
-export type CandleTf = '1m' | '5m' | '15m' | '60m' | '1D' | '1W' | '1M';
+export type CandleTf = '5m' | '60m' | '1D' | '1W' | '1M';
 
-export type ScanTf = '1m' | '5m' | '15m' | '60m';
+export type ScanTf = '5m' | '60m' | '1D' | '1W';
 
-export type BrokerId = 'zerodha' | 'dhan' | 'upstox' | 'yahoo_fallback';
+export type DataProviderId = 'yahoo' | 'upstox_readonly' | 'dhan_readonly';
 
 export type SignalDirection = 'BULL' | 'BEAR';
 
-export type HtfActiveState = 'NONE' | 'HB' | '$HB' | 'H2XB' | 'HS' | '$HS' | 'H2XS';
+export type OscRegime = 'BULL' | 'BEAR' | 'NEUTRAL';
 
-export type SignalLabel =
-  | 'B'
-  | 'S'
-  | '2XB'
-  | '2XS'
-  | '4XB'
-  | '4XS'
-  | '$2XB'
-  | '$2XS'
-  | '$4XB'
-  | '$4XS'
-  | 'HB'
-  | 'HS'
-  | '$HB'
-  | '$HS'
-  | 'H2XB'
-  | 'H2XS'
-  | 'SYNC_BULL'
-  | 'SYNC_BEAR'
-  | '+B2'
-  | '+S2'
-  | '+B3'
-  | '+S3'
-  | 'H-UP'
-  | 'H-DN'
-  | 'TB'
-  | 'TS'
-  | 'BB'
-  | 'SS'
-  | 'POI_BULL'
-  | 'POI_BEAR'
-  | 'PXT_BULL'
-  | 'PXT_BEAR'
-  | 'X_TSI_UP'
-  | 'X_TSI_DN';
+export type OscSlope = 'RISING' | 'FALLING' | 'FLAT';
 
-export type WtBucket =
-  | '<-60'
-  | '-60..-53'
-  | '-53..-40'
-  | '-40..-25'
-  | '-25..0'
-  | '0..25'
-  | '25..40'
-  | '40..53'
-  | '53..60'
-  | '>60';
+/**
+ * 5-Zone Macro Classification for simplified 5x5 heatmaps & pure reversal setups:
+ * - DEEP_OS : < -40
+ * - OS      : -40 .. -15
+ * - NEUTRAL : -15 .. +15
+ * - OB      : +15 .. +40
+ * - DEEP_OB : > +40
+ */
+export type OscZone = 'DEEP_OS' | 'OS' | 'NEUTRAL' | 'OB' | 'DEEP_OB';
+
+export type FreshnessBucket = '1-2b' | '3-5b' | '6-12b' | '13b+';
 
 export interface Candle {
   time: number; // Unix seconds
@@ -67,21 +33,22 @@ export interface Candle {
   volume: number;
 }
 
-export interface BrokerProviderStatus {
-  id: BrokerId;
+export interface DataFeedProviderStatus {
+  id: DataProviderId;
   name: string;
   configured: boolean;
   active: boolean;
-  isFallback: boolean;
+  isDefault: boolean;
+  supportedTfs: CandleTf[];
   envVars: string[];
-  maskedKeyHint: string | null;
+  maskedTokenHint: string | null;
   note: string;
 }
 
-export interface BrokerStatusPayload {
-  activeBroker: BrokerId;
-  usingFallback: boolean;
-  providers: BrokerProviderStatus[];
+export interface DataFeedStatusPayload {
+  activeProvider: DataProviderId;
+  deepIntradayEnabled: boolean;
+  providers: DataFeedProviderStatus[];
   rateLimitRps: number;
   updatedAt: string;
 }
@@ -91,7 +58,7 @@ export interface BackfillJobStatus {
   jobId: string | null;
   watchlist: WatchlistKey;
   timeframes: CandleTf[];
-  broker: BrokerId;
+  provider: DataProviderId;
   totalTasks: number;
   completedTasks: number;
   failedTasks: number;
@@ -122,203 +89,112 @@ export interface WarehouseSummary {
   backfill: BackfillJobStatus;
 }
 
+/**
+ * Pure Oscillator Regime + Bar-Count Freshness state per bar
+ * (Strictly EMA-smoothed WaveTrend 7/18/4 + 100-bar zero-anchored Normalized TSI 13/25/13)
+ */
 export interface TsiWtBar {
   time: number;
   close: number;
   // CTF WaveTrend
   wt1: number;
   wt2: number;
-  wtSpread: number;
-  wtSlope: number;
-  crossBull: boolean;
-  crossBear: boolean;
-  // HTF1 WaveTrend
-  htfWt1: number;
-  htfWt2: number;
-  htfCrossBull: boolean;
-  htfCrossBear: boolean;
-  htfActiveState: HtfActiveState;
-  // HHTF (HTF2) WaveTrend
-  hhtfWt1: number;
-  hhtfWt2: number;
-  hhtfBull: boolean;
+  wt1AtCross?: number;
+  wtRegime: OscRegime;
+  ctfWtBars: number;
+  ctfWtZone: OscZone;
   // CTF Normalized TSI
   rawTsi: number;
   scaledTsi: number;
   scaledTsiSig: number;
-  scaledTsiSig2: number;
-  // HTF1 Normalized TSI
-  htfScaledTsi: number;
-  htfScaledTsiSig: number;
-  htfTsiSpread: number;
-  htfTsiSpreadWidening: boolean;
-  htfTsiBull: boolean;
-  htfTsiBear: boolean;
-  htf1TsiCrossUp: boolean;
-  htf1TsiCrossDn: boolean;
-  htfOverlayTsiBg: number;
-  // Specific TF TSI Overlays
-  extraTsi5m: number | null;
-  extraTsiSig5m: number | null;
-  extraTsi15m: number | null;
-  extraTsiSig15m: number | null;
-  // Allowance & Labels
-  allowBull: boolean;
-  allowBear: boolean;
-  signals: SignalLabel[];
-  // Detailed flags
-  isTb: boolean;
-  isTs: boolean;
-  isSyncBull: boolean;
-  isSyncBear: boolean;
-  isB2: boolean;
-  isB3: boolean;
-  isS2: boolean;
-  isS3: boolean;
-  isHUp: boolean;
-  isHDn: boolean;
-  isPoiBull: boolean;
-  isPoiBear: boolean;
-  isPxt: boolean;
-  isBb: boolean;
-  isSs: boolean;
-}
-
-export interface SmcStructEvent {
-  time: number;
-  type: 'BOS' | 'CHoCH';
-  dir: 'bull' | 'bear';
-  level: number;
-}
-
-export interface SmcZone {
-  time: number;
-  dir: 1 | -1;
-  lo: number;
-  hi: number;
-  tested?: boolean;
-  status?: string;
-  dist_pct: number;
-}
-
-export interface SmcBarFlags {
-  chochBull: boolean;
-  chochBear: boolean;
-  bosBull: boolean;
-  bosBear: boolean;
-  pdlSweep: boolean;
-  pdhSweep: boolean;
-  orLoSweep: boolean;
-  orHiSweep: boolean;
-  obTapBull: boolean;
-  obTapBear: boolean;
-  fvgTapBull: boolean;
-  fvgTapBear: boolean;
-  vwapReclaimBull: boolean;
-  vwapReclaimBear: boolean;
-  vwap: number | null;
-  buyersPct: number | null;
-  tags: string[];
-}
-
-export interface SmcRead {
-  price: number;
-  vwap: number | null;
-  buyers_pct: number | null;
-  structure: {
-    last: { type: 'BOS' | 'CHoCH'; dir: 'bull' | 'bear'; level: number; time: string } | null;
-    breaks_today: number;
-  };
-  order_blocks: SmcZone[];
-  fvgs: SmcZone[];
-  liquidity: {
-    pdh: number | null;
-    pdl: number | null;
-    or_hi: number | null;
-    or_lo: number | null;
-    swept: string[];
-  };
-  events: { time: string; text: string }[];
-  chart: {
-    events: SmcStructEvent[];
-    obs: (SmcZone & { end: null })[];
-    fvgs: SmcZone[];
-    vwap: { time: number; value: number }[];
-  };
-}
-
-export type LayaRegime =
-  | 'Reversal Turn'
-  | 'Pullback Entry'
-  | 'Trend Continuation'
-  | 'Chop / Abstain';
-
-export type LayaConviction = 'Institutional' | 'High' | 'Moderate' | 'Low';
-
-export type LayaAction = 'STRONG LONG' | 'LONG' | 'STRONG SHORT' | 'SHORT' | 'ABSTAIN';
-
-export interface LayaReversalVerdict {
-  action: LayaAction;
-  regime: LayaRegime;
-  conviction: LayaConviction;
-  followThroughProb: number;
-  trapRisk: number;
-  choiceConfidence: number;
-  abstained: boolean;
-  pillarsAligned: number;
-  reason: string;
+  tsiRegime: OscRegime;
+  ctfTsiBars: number;
+  ctfTsiZone: OscZone;
+  // HTF1 WaveTrend (Zero-Lookahead Causal)
+  htfWt1: number;
+  htfWt2: number;
+  htfWtRegime: OscRegime;
+  htfWtBars: number;
+  htfWtSlope: OscSlope;
+  htfWtZone: OscZone;
+  // HTF1 Normalized TSI (Zero-Lookahead Causal)
+  htfTsi: number;
+  htfTsiSig: number;
+  htfTsiRegime: OscRegime;
+  htfTsiBars: number;
+  htfTsiSlope: OscSlope;
+  htfTsiZone: OscZone;
 }
 
 export interface BacktestConfig {
   watchlist: WatchlistKey;
   timeframe: ScanTf;
   lookbackDays: number;
-  requireSmc: boolean;
   entryMode: 'next_open' | 'signal_close';
-  costBps: number; // default 6.5 bps (0.065%) round-trip intraday cost
+  costBps: number;
   maxSymbols?: number;
+}
+
+export interface SetupSymbolSample {
+  symbol: string;
+  time: number;
+  timeIst: string;
+  ctfWt1: number;
+  ctfWtBars: number;
+  ctfTsi: number;
+  ctfTsiBars: number;
+  htfWt1: number;
+  htfWtBars: number;
+  htfTsi: number;
+  htfTsiBars: number;
+  netPct: number;
 }
 
 export interface SetupBlueprint {
   id: string;
   rank: number;
+  score: number; // 0-100 composite Setup Score
   direction: SignalDirection;
-  name: string;
   timeframe: ScanTf;
   watchlist: WatchlistKey;
-  trigger: SignalLabel;
-  ctfWtBucket: WtBucket;
-  htfWtBucket: WtBucket;
-  htfWtAligned: boolean;
-  htfActiveState: HtfActiveState | 'ANY';
-  htfTsiBucket: WtBucket;
-  htfTsiAligned: boolean;
-  htfTsiWidening: boolean | null;
-  specificTsiAligned: boolean | null;
-  smcConfluence: string;
-  // Sample & Split Stats
+  // Pure Oscillator Profile
+  ctfWtZone: OscZone;
+  ctfWtFreshness: FreshnessBucket;
+  ctfTsiZone: OscZone;
+  ctfTsiRegime: OscRegime;
+  ctfTsiFreshness: FreshnessBucket;
+  htfWtZone: OscZone;
+  htfWtRegime: OscRegime;
+  htfWtFreshness: FreshnessBucket;
+  htfTsiZone: OscZone;
+  htfTsiRegime: OscRegime;
+  htfTsiFreshness: FreshnessBucket;
+  // Averages at entry for clean display
+  avgCtfWt: number;
+  avgCtfWtBars: number;
+  avgCtfTsi: number;
+  avgHtfWt: number;
+  avgHtfWtBars: number;
+  avgHtfTsi: number;
+  avgHtfTsiBars: number;
+  // Sample & Walk-Forward Metrics
   totalSamples: number;
   isSamples: number;
   oosSamples: number;
-  meetsMinSamples: boolean; // N >= 30
-  // Out-of-Sample metrics (primary ranking basis)
+  meetsMinSamples: boolean; // N >= 20
   oosWinRate: number;
   oosProfitFactor: number;
   oosExpectancyR: number;
   oosAvgMovePct: number;
   oosAvgMfePct: number;
   oosAvgMaePct: number;
-  // In-Sample metrics (for comparison)
   isWinRate: number;
-  isProfitFactor: number;
-  isExpectancyR: number;
-  // Horizon returns
   avgRet6Pct: number;
   avgRet12Pct: number;
   avgRet24Pct: number;
-  avgRetEodPct: number;
-  // Correlation
   htfPositionCorr: number;
+  // Recent / representative symbols matching this setup
+  sampleSymbols: SetupSymbolSample[];
 }
 
 export interface BacktestTrade {
@@ -327,8 +203,7 @@ export interface BacktestTrade {
   timeframe: ScanTf;
   direction: SignalDirection;
   setupId: string;
-  setupName: string;
-  trigger: SignalLabel;
+  setupScore: number;
   split: 'IS' | 'OOS';
   signalTime: number;
   signalTimeIst: string;
@@ -343,28 +218,35 @@ export interface BacktestTrade {
   ret6Pct: number;
   ret12Pct: number;
   ret24Pct: number;
-  retEodPct: number;
+  // Pure oscillator coordinates & bar freshness
   ctfWt1: number;
-  ctfWtBucket: WtBucket;
+  ctfWt2: number;
+  ctfWtRegime: OscRegime;
+  ctfWtBars: number;
+  ctfWtZone: OscZone;
+  ctfTsi: number;
+  ctfTsiRegime: OscRegime;
+  ctfTsiBars: number;
+  ctfTsiZone: OscZone;
   htfWt1: number;
-  htfWtBucket: WtBucket;
-  htfActiveState: HtfActiveState;
+  htfWtRegime: OscRegime;
+  htfWtBars: number;
+  htfWtZone: OscZone;
   htfTsi: number;
-  htfTsiBucket: WtBucket;
-  htfTsiAligned: boolean;
-  smcTags: string[];
-  priorMovePct: number;
-  reversalQualifier: string;
+  htfTsiRegime: OscRegime;
+  htfTsiBars: number;
+  htfTsiZone: OscZone;
 }
 
 export interface HeatmapCell {
-  htfWtBucket: WtBucket;
-  htfTsiBucket: WtBucket;
+  htfWtZone: OscZone;
+  htfTsiZone: OscZone;
   direction: SignalDirection;
   samples: number;
+  lowConfidence: boolean; // n < 15
   winRate: number;
+  avgMovePct: number;
   avgMfePct: number;
-  avgNetPct: number;
   profitFactor: number;
 }
 
@@ -396,7 +278,7 @@ export interface BacktestRunResult {
   runId: string;
   config: BacktestConfig;
   createdAt: string;
-  brokerUsed: BrokerId;
+  providerUsed: DataProviderId;
   symbolsEvaluated: number;
   totalBarsScanned: number;
   totalQualifiedTrades: number;
@@ -410,75 +292,235 @@ export interface BacktestRunResult {
     bearWinRate: number;
     oosWinRate: number;
     oosProfitFactor: number;
+    oosAvgMovePct: number;
     htfTsiWtCorrelation: number;
     minSampleThreshold: number;
-    lowSampleWarning: boolean;
+    rulesTested?: number;
+    provenRulesCount?: number;
+    bestBullRuleWinRate?: number;
+    bestBearRuleWinRate?: number;
   };
   top20Bull: SetupBlueprint[];
   top20Bear: SetupBlueprint[];
+  liveTop20Bull?: LiveReversalAlert[];
+  liveTop20Bear?: LiveReversalAlert[];
+  liveScannedAt?: string;
+  liveExhaustionBlockedCount?: number;
   heatmapBull: HeatmapCell[];
   heatmapBear: HeatmapCell[];
   equityCurve: EquityPoint[];
   trades: BacktestTrade[];
 }
 
+export type HtfSetupType = 'PULLBACK' | 'EARLY_TURN_1H' | 'INFLECTION';
+
+export type HtfSetupFilter = 'ALL' | HtfSetupType;
+
+export type LiveAlertSource = 'explorer' | 'htf';
+
+export interface MtfTfSlot {
+  tf: CandleTf;
+  wt1: number;
+  wt2: number;
+  wtRegime: OscRegime;
+  wtBars: number;
+  tsi: number;
+  tsiSig: number;
+  tsiRegime: OscRegime;
+  tsiBars: number;
+  tsiSpreadNarrowing: boolean;
+  available: boolean;
+}
+
+export interface HtfBacktestConfig {
+  watchlist: WatchlistKey;
+  timeframe: ScanTf;
+  setupFilter: HtfSetupFilter;
+  lookbackDays: number;
+  entryMode: 'next_open' | 'signal_close';
+  costBps: number;
+  maxSymbols?: number;
+}
+
+export interface HtfSetupBlueprint {
+  id: string;
+  rank: number;
+  score: number; // 0-100: 60% Empirical + 40% Cascading MTF
+  empiricalScore: number; // 0-100
+  mtfScore: number; // 0-100
+  direction: SignalDirection;
+  setupType: HtfSetupType;
+  timeframe: ScanTf;
+  watchlist: WatchlistKey;
+  // Pure Oscillator Profile
+  ctfWtZone: OscZone;
+  ctfWtFreshness: FreshnessBucket;
+  ctfTsiZone: OscZone;
+  ctfTsiRegime: OscRegime;
+  ctfTsiFreshness: FreshnessBucket;
+  htfWtZone: OscZone;
+  htfWtRegime: OscRegime;
+  htfWtFreshness: FreshnessBucket;
+  htfTsiZone: OscZone;
+  htfTsiRegime: OscRegime;
+  htfTsiFreshness: FreshnessBucket;
+  // Averages at entry
+  avgCtfWt: number;
+  avgCtfWtBars: number;
+  avgCtfTsi: number;
+  avgHtfWt: number;
+  avgHtfWtBars: number;
+  avgHtfTsi: number;
+  avgHtfTsiBars: number;
+  // Representative MTF Stack (latest/top matching bar)
+  mtfStack: MtfTfSlot[];
+  // Sample & Walk-Forward Metrics
+  totalSamples: number;
+  isSamples: number;
+  oosSamples: number;
+  meetsMinSamples: boolean; // N >= 20
+  oosWinRate: number;
+  oosProfitFactor: number;
+  oosExpectancyR: number;
+  oosAvgMovePct: number;
+  oosAvgMfePct: number;
+  oosAvgMaePct: number;
+  isWinRate: number;
+  avgRet6Pct: number;
+  avgRet12Pct: number;
+  avgRet24Pct: number;
+  sampleSymbols: SetupSymbolSample[];
+}
+
+export interface HtfBacktestTrade extends BacktestTrade {
+  setupType: HtfSetupType;
+  mtfScore: number;
+  empiricalScore: number;
+  mtfStack: MtfTfSlot[];
+}
+
+export interface HtfBacktestProgress {
+  running: boolean;
+  runId: string | null;
+  watchlist: WatchlistKey;
+  timeframe: ScanTf;
+  setupFilter: HtfSetupFilter;
+  totalSymbols: number;
+  processedSymbols: number;
+  currentSymbol: string | null;
+  tradesFound: number;
+  stage: 'idle' | 'fetching_candles' | 'simulating' | 'ranking' | 'completed' | 'error';
+  message: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface HtfBacktestRunResult {
+  runId: string;
+  config: HtfBacktestConfig;
+  createdAt: string;
+  providerUsed: DataProviderId;
+  symbolsEvaluated: number;
+  totalBarsScanned: number;
+  totalQualifiedTrades: number;
+  pullbackTradesCount: number;
+  earlyTurnTradesCount: number;
+  inflectionTradesCount: number;
+  exhaustionBlockedCount: number;
+  isSplitCutoffTime: number;
+  isSplitCutoffIst: string;
+  summary: {
+    totalSetupsTested: number;
+    bestBullWinRate: number;
+    bestBearWinRate: number;
+    avgReversalMovePct: number;
+    oosWinRate: number;
+    oosProfitFactor: number;
+    avgMtfScore: number;
+    pullbackWinRate: number;
+    earlyTurnWinRate: number;
+    inflectionWinRate: number;
+    rulesTested?: number;
+    provenRulesCount?: number;
+  };
+  top20Bull: HtfSetupBlueprint[];
+  top20Bear: HtfSetupBlueprint[];
+  liveTop20Bull?: LiveReversalAlert[];
+  liveTop20Bear?: LiveReversalAlert[];
+  liveScannedAt?: string;
+  liveExhaustionBlockedCount?: number;
+  heatmapBull: HeatmapCell[];
+  heatmapBear: HeatmapCell[];
+  equityCurve: EquityPoint[];
+  trades: HtfBacktestTrade[];
+}
+
 export interface LiveReversalAlert {
   id: string;
+  source?: LiveAlertSource;
+  setupType?: HtfSetupType;
+  mtfScore?: number;
+  empiricalScore?: number;
+  mtfStack?: MtfTfSlot[];
   symbol: string;
   timeframe: ScanTf;
   direction: SignalDirection;
   setupRank: number;
+  setupScore: number; // 0-100
   setupId: string;
-  setupName: string;
-  trigger: SignalLabel;
   triggerTime: number;
   triggerTimeIst: string;
-  barsAgo: number;
   ltp: number;
-  priorMovePct: number;
-  reversalQualifier: string;
-  // Live oscillator coordinates
+  // Pure Oscillator Levels & Bar Freshness
   ctfWt1: number;
   ctfWt2: number;
-  ctfWtBucket: WtBucket;
+  ctfWtRegime: OscRegime;
+  ctfWtBars: number;
+  ctfWtZone: OscZone;
+  ctfTsi: number;
+  ctfTsiSig: number;
+  ctfTsiRegime: OscRegime;
+  ctfTsiBars: number;
+  ctfTsiZone: OscZone;
   htfWt1: number;
   htfWt2: number;
-  htfWtBucket: WtBucket;
-  htfActiveState: HtfActiveState;
-  hhtfBull: boolean;
-  ctfTsi: number;
+  htfWtRegime: OscRegime;
+  htfWtBars: number;
+  htfWtSlope: OscSlope;
+  htfWtZone: OscZone;
   htfTsi: number;
   htfTsiSig: number;
-  htfTsiBucket: WtBucket;
-  extraTsi5m: number | null;
-  extraTsi15m: number | null;
-  smcTags: string[];
-  vwap: number | null;
-  // Backtest Proof
+  htfTsiRegime: OscRegime;
+  htfTsiBars: number;
+  htfTsiSlope: OscSlope;
+  htfTsiZone: OscZone;
+  // Matched Rule Summary & Out-of-Sample Proof
+  matchedRuleSummary?: string;
   proof: {
     oosWinRate: number;
     oosProfitFactor: number;
-    oosExpectancyR: number;
     oosAvgMovePct: number;
     oosAvgMfePct: number;
     oosAvgMaePct: number;
     totalSamples: number;
-    oosSamples: number;
+    oosSamples?: number;
     meetsMinSamples: boolean;
   };
-  laya: LayaReversalVerdict;
-  matchScore: number;
 }
 
 export interface LiveAlertsPayload {
+  source: LiveAlertSource;
   watchlist: WatchlistKey;
   timeframes: ScanTf[];
-  brokerUsed: BrokerId;
+  setupFilter?: HtfSetupFilter;
+  providerUsed: DataProviderId;
   updatedAt: string;
-  scanning: boolean;
   scannedSymbols: number;
   totalSymbols: number;
   blueprintSourceRunId: string | null;
+  hasProvenBlueprints?: boolean;
+  provenRuleCount?: number;
+  exhaustionBlockedCount?: number;
   bullAlerts: LiveReversalAlert[];
   bearAlerts: LiveReversalAlert[];
 }
@@ -487,18 +529,16 @@ export interface ChartModalPayload {
   symbol: string;
   timeframe: ScanTf;
   htf1: CandleTf;
-  hhtf: CandleTf;
-  brokerUsed: BrokerId;
+  providerUsed: DataProviderId;
   candles: Candle[];
   indicatorBars: TsiWtBar[];
-  smc: SmcRead | null;
   tradeOverlay?: {
     direction: SignalDirection;
     entryTime: number;
     entryPrice: number;
     exitTime: number;
     exitPrice: number;
-    setupName: string;
     netPct: number;
+    score?: number;
   } | null;
 }

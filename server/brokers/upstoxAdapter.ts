@@ -1,6 +1,6 @@
 import type { Candle, CandleTf } from '../../src/types/lab.ts';
 import { getBrokerNseSymbol, normalizeNseCandles } from './nseSession.ts';
-import { maskSecret, type BrokerDataProvider, type BrokerFetchOptions } from './types.ts';
+import { maskSecret, type DataFetchOptions, type ReadOnlyDataProvider } from './types.ts';
 
 function formatYmd(unixSec: number): string {
   const d = new Date((unixSec + 19800) * 1000);
@@ -9,30 +9,39 @@ function formatYmd(unixSec: number): string {
 }
 
 const UPSTOX_INTERVAL_MAP: Partial<Record<CandleTf, string>> = {
-  '1m': '1minute',
-  '5m': '1minute', // Upstox v2 supports 1minute & 30minute natively; 5m/15m/60m resampled cleanly
-  '15m': '1minute',
+  '5m': '1minute',
   '60m': '30minute',
   '1D': 'day',
   '1W': 'week',
+  '1M': 'month',
 };
 
-export class UpstoxProvider implements BrokerDataProvider {
-  readonly id = 'upstox' as const;
-  readonly name = 'Upstox v2 API';
-  readonly isFallback = false;
-  readonly envVars = ['UPSTOX_API_KEY', 'UPSTOX_ACCESS_TOKEN'];
-  readonly note = 'Uses Upstox v2 historical-candle API with NSE_EQ instrument key resolution.';
+function getUpstoxToken(): string | undefined {
+  const provider = (process.env.MARKET_DATA_PROVIDER || '').trim().toLowerCase();
+  if (provider === 'upstox' && process.env.MARKET_DATA_ACCESS_TOKEN?.trim()) {
+    return process.env.MARKET_DATA_ACCESS_TOKEN.trim();
+  }
+  return process.env.UPSTOX_ACCESS_TOKEN?.trim() || undefined;
+}
+
+export class UpstoxReadOnlyProvider implements ReadOnlyDataProvider {
+  readonly id = 'upstox_readonly' as const;
+  readonly name = 'Upstox Read-Only Historical Data';
+  readonly isDefault = false;
+  readonly supportedTfs: CandleTf[] = ['5m', '60m', '1D', '1W'];
+  readonly envVars = ['MARKET_DATA_PROVIDER=upstox', 'MARKET_DATA_ACCESS_TOKEN'];
+  readonly note =
+    'Optional single read-only Upstox historical market data token (no order permissions) for deep 5m NSE history.';
 
   private instrumentKeyMap = new Map<string, string>();
   private loadedAt = 0;
 
   isConfigured(): boolean {
-    return Boolean(process.env.UPSTOX_API_KEY?.trim() && process.env.UPSTOX_ACCESS_TOKEN?.trim());
+    return Boolean(getUpstoxToken());
   }
 
-  getMaskedKeyHint(): string | null {
-    return maskSecret(process.env.UPSTOX_API_KEY);
+  getMaskedTokenHint(): string | null {
+    return maskSecret(getUpstoxToken());
   }
 
   private async ensureInstrumentKeys(): Promise<void> {
@@ -58,7 +67,7 @@ export class UpstoxProvider implements BrokerDataProvider {
       }
       this.loadedAt = Date.now();
     } catch {
-      // ignore if gzipped JSON needs decompression
+      // ignore if gzipped JSON cannot be parsed directly
     } finally {
       clearTimeout(timer);
     }
@@ -67,11 +76,11 @@ export class UpstoxProvider implements BrokerDataProvider {
   async fetchHistoricalCandles(
     symbol: string,
     tf: CandleTf,
-    options?: BrokerFetchOptions
+    options?: DataFetchOptions
   ): Promise<Candle[]> {
-    const accessToken = process.env.UPSTOX_ACCESS_TOKEN?.trim();
+    const accessToken = getUpstoxToken();
     if (!accessToken) {
-      throw new Error('Upstox credentials not configured in server environment');
+      throw new Error('Upstox read-only market data token not configured');
     }
 
     const interval = UPSTOX_INTERVAL_MAP[tf];
@@ -84,7 +93,7 @@ export class UpstoxProvider implements BrokerDataProvider {
 
     const nowSec = Math.floor(Date.now() / 1000);
     const toSec = options?.toSec ?? nowSec;
-    const defaultSpanDays = tf === '1m' ? 5 : tf === '5m' ? 20 : tf === '15m' ? 30 : tf === '60m' ? 90 : 500;
+    const defaultSpanDays = tf === '5m' ? 180 : tf === '60m' ? 365 : 1825;
     const fromSec = options?.fromSec ?? toSec - defaultSpanDays * 86400;
 
     const url = `https://api.upstox.com/v2/historical-candle/${encodeURIComponent(instrumentKey)}/${interval}/${formatYmd(toSec)}/${formatYmd(fromSec)}`;

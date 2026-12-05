@@ -1,6 +1,6 @@
 import type { Candle, CandleTf } from '../../src/types/lab.ts';
 import { getBrokerNseSymbol, normalizeNseCandles } from './nseSession.ts';
-import { maskSecret, type BrokerDataProvider, type BrokerFetchOptions } from './types.ts';
+import { maskSecret, type DataFetchOptions, type ReadOnlyDataProvider } from './types.ts';
 
 function formatDhanDate(unixSec: number, withTime: boolean): string {
   const d = new Date((unixSec + 19800) * 1000);
@@ -10,22 +10,32 @@ function formatDhanDate(unixSec: number, withTime: boolean): string {
   return `${datePart} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
 }
 
-export class DhanHqProvider implements BrokerDataProvider {
-  readonly id = 'dhan' as const;
-  readonly name = 'DhanHQ v2';
-  readonly isFallback = false;
-  readonly envVars = ['DHAN_CLIENT_ID', 'DHAN_ACCESS_TOKEN'];
-  readonly note = 'Uses DhanHQ v2 /charts/intraday and /charts/historical with NSE security ID master mapping.';
+function getDhanToken(): string | undefined {
+  const provider = (process.env.MARKET_DATA_PROVIDER || '').trim().toLowerCase();
+  if (provider === 'dhan' && process.env.MARKET_DATA_ACCESS_TOKEN?.trim()) {
+    return process.env.MARKET_DATA_ACCESS_TOKEN.trim();
+  }
+  return process.env.DHAN_ACCESS_TOKEN?.trim() || undefined;
+}
+
+export class DhanReadOnlyProvider implements ReadOnlyDataProvider {
+  readonly id = 'dhan_readonly' as const;
+  readonly name = 'DhanHQ Read-Only Historical Data';
+  readonly isDefault = false;
+  readonly supportedTfs: CandleTf[] = ['5m', '60m', '1D'];
+  readonly envVars = ['MARKET_DATA_PROVIDER=dhan', 'MARKET_DATA_ACCESS_TOKEN', 'DHAN_CLIENT_ID'];
+  readonly note =
+    'Optional read-only DhanHQ Data API token (no trading/order permissions) for deep 5m NSE history.';
 
   private securityIdMap = new Map<string, string>();
   private masterLoadedAt = 0;
 
   isConfigured(): boolean {
-    return Boolean(process.env.DHAN_CLIENT_ID?.trim() && process.env.DHAN_ACCESS_TOKEN?.trim());
+    return Boolean(getDhanToken() && process.env.DHAN_CLIENT_ID?.trim());
   }
 
-  getMaskedKeyHint(): string | null {
-    return maskSecret(process.env.DHAN_CLIENT_ID);
+  getMaskedTokenHint(): string | null {
+    return maskSecret(getDhanToken());
   }
 
   private async ensureSecurityMaster(): Promise<void> {
@@ -61,12 +71,12 @@ export class DhanHqProvider implements BrokerDataProvider {
   async fetchHistoricalCandles(
     symbol: string,
     tf: CandleTf,
-    options?: BrokerFetchOptions
+    options?: DataFetchOptions
   ): Promise<Candle[]> {
     const clientId = process.env.DHAN_CLIENT_ID?.trim();
-    const accessToken = process.env.DHAN_ACCESS_TOKEN?.trim();
+    const accessToken = getDhanToken();
     if (!clientId || !accessToken) {
-      throw new Error('DhanHQ credentials not configured in server environment');
+      throw new Error('DhanHQ read-only market data token not configured');
     }
 
     await this.ensureSecurityMaster();
@@ -76,8 +86,8 @@ export class DhanHqProvider implements BrokerDataProvider {
 
     const nowSec = Math.floor(Date.now() / 1000);
     const toSec = options?.toSec ?? nowSec;
-    const isIntraday = tf === '1m' || tf === '5m' || tf === '15m' || tf === '60m';
-    const defaultSpanDays = tf === '1m' ? 5 : tf === '5m' ? 30 : tf === '15m' ? 60 : tf === '60m' ? 90 : 500;
+    const isIntraday = tf === '5m' || tf === '60m';
+    const defaultSpanDays = tf === '5m' ? 180 : tf === '60m' ? 365 : 1825;
     const fromSec = options?.fromSec ?? toSec - defaultSpanDays * 86400;
 
     const url = isIntraday
@@ -85,9 +95,7 @@ export class DhanHqProvider implements BrokerDataProvider {
       : 'https://api.dhan.co/v2/charts/historical';
 
     const intervalMap: Record<string, string> = {
-      '1m': '1',
       '5m': '5',
-      '15m': '15',
       '60m': '60',
     };
 
