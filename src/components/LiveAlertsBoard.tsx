@@ -412,48 +412,21 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
     <div className="space-y-6">
       {/* Prominent Source Toggle Banner: Backtest Explorer | HTF Backtest */}
       <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-4 pb-3 border-b border-slate-800/80">
-          <div className="flex items-center gap-3">
-            <Layers className="w-4 h-4 text-sky-400 shrink-0" />
-            <div>
-              <div className="text-xs font-medium text-slate-400">Alert Blueprint Source</div>
-              <div className="text-xs text-slate-300 mt-0.5">
-                {isHtfMode
-                  ? 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven HTF Backtest rules (N ≥ 20 & OOS ≥ 6).'
-                  : 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven Backtest Explorer rules (N ≥ 20 & OOS ≥ 6).'}
-              </div>
+        <div className="flex items-center gap-3 pb-3 border-b border-slate-800/80">
+          <Layers className="w-4 h-4 text-sky-400 shrink-0" />
+          <div>
+            <div className="text-xs font-medium text-slate-400">Alert Blueprint Source</div>
+            <div className="text-xs text-slate-300 mt-0.5">
+              {isHtfMode
+                ? 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven HTF Backtest rules (N ≥ 20 & OOS ≥ 6).'
+                : 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven Backtest Explorer rules (N ≥ 20 & OOS ≥ 6).'}
             </div>
-          </div>
-
-          <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-1">
-            <button
-              type="button"
-              onClick={() => handleSourceChange('explorer')}
-              className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors ${
-                source === 'explorer'
-                  ? 'bg-sky-500/20 text-sky-300'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Backtest Explorer
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSourceChange('htf')}
-              className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors ${
-                source === 'htf'
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              HTF Backtest
-            </button>
           </div>
         </div>
 
-        {/* Watchlist, Timeframe & Scan Controls */}
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="flex flex-wrap items-end gap-4">
+        {/* Watchlist, Scan Timeframes, Prominent Center Source Toggle & Scan Controls */}
+        <div className="flex flex-wrap lg:flex-nowrap items-end gap-4">
+          <div className="flex flex-wrap items-end gap-4 shrink-0">
             <div>
               <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1.5">
                 Watchlist
@@ -497,8 +470,44 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+          {/* Large, Prominent Mode Toggle Occupying Full Center Space */}
+          <div className="flex-1 min-w-[280px] w-full lg:w-auto">
+            <div
+              role="tablist"
+              aria-label="Alert Engine Mode"
+              className="grid grid-cols-2 gap-1.5 w-full rounded-xl border border-slate-700/90 bg-[#090d14] p-1.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={source === 'explorer'}
+                onClick={() => handleSourceChange('explorer')}
+                className={`w-full px-4 py-2.5 rounded-lg text-sm sm:text-base font-display font-bold tracking-tight whitespace-nowrap transition-colors border ${
+                  source === 'explorer'
+                    ? 'bg-sky-500/20 border-sky-400/70 text-sky-200 shadow-sm'
+                    : 'border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
+                }`}
+              >
+                Backtest Explorer
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={source === 'htf'}
+                onClick={() => handleSourceChange('htf')}
+                className={`w-full px-4 py-2.5 rounded-lg text-sm sm:text-base font-display font-bold tracking-tight whitespace-nowrap transition-colors border ${
+                  source === 'htf'
+                    ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-200 shadow-sm'
+                    : 'border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
+                }`}
+              >
+                HTF Backtest
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none whitespace-nowrap">
               <input
                 type="checkbox"
                 checked={autoRefresh}
@@ -512,7 +521,7 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
               type="button"
               disabled={loading}
               onClick={() => scanNow(true)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors"
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               <span>{loading ? 'Scanning Latest Bars...' : 'Scan Latest Market Bars Now'}</span>
