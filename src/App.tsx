@@ -1,11 +1,10 @@
-import { Activity, BarChart3, Database, KeyRound, Layers, Play } from 'lucide-react';
+import { Activity, BarChart3, Layers, Play, Settings } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { BacktestExplorer } from './components/BacktestExplorer';
-import { BrokerStatusPanel } from './components/BrokerStatusPanel';
-import { CandleWarehousePanel } from './components/CandleWarehousePanel';
 import { ChartModal } from './components/ChartModal';
 import { HtfBacktestExplorer } from './components/HtfBacktestExplorer';
 import { LiveAlertsBoard } from './components/LiveAlertsBoard';
+import { SettingsPanel } from './components/SettingsPanel';
 import type {
   BacktestConfig,
   BacktestProgress,
@@ -19,7 +18,7 @@ import type {
   WarehouseSummary,
 } from './types/lab';
 
-type ActiveTab = 'backtest' | 'htf' | 'alerts' | 'warehouse' | 'datafeed';
+type ActiveTab = 'alerts' | 'htf' | 'backtest' | 'settings';
 
 interface ChartModalState {
   symbol: string;
@@ -36,7 +35,7 @@ interface ChartModalState {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('backtest');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('alerts');
   const [dataFeedStatus, setDataFeedStatus] = useState<DataFeedStatusPayload | null>(null);
   const [warehouseSummary, setWarehouseSummary] = useState<WarehouseSummary | null>(null);
 
@@ -263,14 +262,14 @@ export default function App() {
     }
   }
 
-  const navItems: { id: ActiveTab; label: string; icon: typeof BarChart3 }[] = [
-    { id: 'backtest', label: 'Backtest Explorer', icon: BarChart3 },
-    { id: 'htf', label: 'HTF Backtest', icon: Layers },
+  const navItems: { id: ActiveTab; label: string; icon: typeof Activity }[] = [
     { id: 'alerts', label: 'Live Alerts', icon: Activity },
-    { id: 'warehouse', label: 'Candle Warehouse', icon: Database },
-    { id: 'datafeed', label: 'Broker Feed', icon: KeyRound },
+    { id: 'htf', label: 'HTF Backtest', icon: Layers },
+    { id: 'backtest', label: 'Backtest Explorer', icon: BarChart3 },
+    { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
+  const showHeaderBacktestCta = activeTab === 'htf' || activeTab === 'backtest';
   const isHtfTab = activeTab === 'htf';
   const ctaRunning = isHtfTab
     ? Boolean(
@@ -289,18 +288,22 @@ export default function App() {
     <div className="min-h-screen bg-[#0b0f17] text-slate-200 flex flex-col">
       {/* Strict 3-Zone Top Navigation Bar */}
       <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#090d14]/95 backdrop-blur">
-        <div className="max-w-[1480px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-6">
+        <div className="max-w-[1480px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
           {/* Zone 1: Brand */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab('alerts')}
+            className="flex items-center gap-2.5 shrink-0 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 rounded-md"
+          >
             <div className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center font-mono-num text-xs font-bold text-emerald-400">
               2×
             </div>
             <span className="font-display text-sm sm:text-base font-semibold tracking-tight text-slate-100 whitespace-nowrap">
               2x TSI WaveTrend Reversal Lab
             </span>
-          </div>
+          </button>
 
-          {/* Zone 2: Primary Navigation */}
+          {/* Zone 2: Primary Navigation (Strict Order) */}
           <nav className="flex items-center gap-6 overflow-x-auto">
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -310,7 +313,7 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium whitespace-nowrap py-4 border-b-2 transition-colors ${
+                  className={`inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 py-4 border-b-2 transition-colors ${
                     active
                       ? 'border-sky-400 text-slate-100'
                       : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -323,23 +326,25 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Single Primary Action CTA */}
-          <div className="shrink-0 hidden sm:block">
-            <button
-              type="button"
-              disabled={ctaRunning}
-              onClick={isHtfTab ? handleRunHtfBacktest : handleRunBacktest}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors"
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>
-                {ctaRunning
-                  ? 'Backtesting...'
-                  : isHtfTab
-                    ? 'Run HTF Backtest'
-                    : 'Run Backtest'}
-              </span>
-            </button>
+          {/* Zone 3: Contextual Primary Action (Only on HTF Backtest / Backtest Explorer) */}
+          <div className="shrink-0 hidden sm:flex items-center justify-end min-w-[136px]">
+            {showHeaderBacktestCta && (
+              <button
+                type="button"
+                disabled={ctaRunning}
+                onClick={isHtfTab ? handleRunHtfBacktest : handleRunBacktest}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>
+                  {ctaRunning
+                    ? 'Backtesting...'
+                    : isHtfTab
+                      ? 'Run HTF Backtest'
+                      : 'Run Backtest'}
+                </span>
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -352,23 +357,16 @@ export default function App() {
             <button
               type="button"
               onClick={() => setBannerError(null)}
-              className="text-xs text-rose-300 hover:text-white ml-4"
+              className="text-xs text-rose-300 hover:text-white ml-4 whitespace-nowrap shrink-0"
             >
               Dismiss
             </button>
           </div>
         )}
 
-        {activeTab === 'backtest' && (
-          <BacktestExplorer
-            config={backtestConfig}
-            onConfigChange={setBacktestConfig}
-            result={backtestResult}
-            progress={backtestProgress}
-            onRunBacktest={handleRunBacktest}
-            onOpenChart={(symbol, tf, tradeOverlay) =>
-              setChartModal({ symbol, tf, tradeOverlay: tradeOverlay ?? null })
-            }
+        {activeTab === 'alerts' && (
+          <LiveAlertsBoard
+            onOpenChart={(symbol, tf) => setChartModal({ symbol, tf, tradeOverlay: null })}
           />
         )}
 
@@ -385,18 +383,26 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'alerts' && (
-          <LiveAlertsBoard
-            onOpenChart={(symbol, tf) => setChartModal({ symbol, tf, tradeOverlay: null })}
+        {activeTab === 'backtest' && (
+          <BacktestExplorer
+            config={backtestConfig}
+            onConfigChange={setBacktestConfig}
+            result={backtestResult}
+            progress={backtestProgress}
+            onRunBacktest={handleRunBacktest}
+            onOpenChart={(symbol, tf, tradeOverlay) =>
+              setChartModal({ symbol, tf, tradeOverlay: tradeOverlay ?? null })
+            }
           />
         )}
 
-        {activeTab === 'warehouse' && (
-          <CandleWarehousePanel summary={warehouseSummary} onRefresh={fetchWarehouse} />
-        )}
-
-        {activeTab === 'datafeed' && (
-          <BrokerStatusPanel status={dataFeedStatus} onRefresh={fetchDataFeed} />
+        {activeTab === 'settings' && (
+          <SettingsPanel
+            dataFeedStatus={dataFeedStatus}
+            warehouseSummary={warehouseSummary}
+            onRefreshDataFeed={fetchDataFeed}
+            onRefreshWarehouse={fetchWarehouse}
+          />
         )}
       </main>
 

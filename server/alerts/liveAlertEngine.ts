@@ -145,9 +145,7 @@ export async function scanLiveReversalAlerts(params: {
     const workers = Array.from({ length: Math.min(6, Math.max(1, symbols.length)) }, async () => {
       while (cursor < symbols.length) {
         const idx = cursor++;
-        if (idx > 0 && idx % 10 === 0) {
-          await new Promise<void>((resolve) => setImmediate(resolve));
-        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
         const sym = symbols[idx];
         try {
           const neededSet = new Set<CandleTf>();
@@ -274,9 +272,7 @@ export async function scanLiveReversalAlerts(params: {
   const workers = Array.from({ length: Math.min(6, Math.max(1, symbols.length)) }, async () => {
     while (cursor < symbols.length) {
       const idx = cursor++;
-      if (idx > 0 && idx % 10 === 0) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
       const sym = symbols[idx];
       try {
         const neededSet = new Set<CandleTf>(['1D', '1W']);
