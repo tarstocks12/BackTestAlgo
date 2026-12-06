@@ -33,6 +33,7 @@ import {
   EXPLORER_MIN_SAMPLES,
   runReversalBacktest,
 } from '../backtest/reversalBacktestEngine.ts';
+import { evaluateLiveLayaForSymbol } from '../indicators/layaReversalEngine.ts';
 import {
   getPersistedBlueprints,
   getPersistedHtfBlueprints,
@@ -114,17 +115,21 @@ export async function scanLiveReversalAlerts(params: {
   forceRefresh?: boolean;
   maxSymbols?: number;
 }): Promise<LiveAlertsPayload> {
-  const source: LiveAlertSource = params.source === 'htf' ? 'htf' : 'explorer';
+  const source: LiveAlertSource =
+    params.source === 'htf' ? 'htf' : params.source === 'laya' ? 'laya' : 'explorer';
   const tfs: ScanTf[] = params.timeframes.length ? params.timeframes : ['5m', '60m', '1D', '1W'];
   const setupFilter: HtfSetupFilter = params.setupFilter ?? 'ALL';
   const capKey = params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default';
 
   // Ensure real proven historical rules (N >= 20 && OOS >= 6) exist in SQLite on cold starts
-  await ensureProvenBlueprintsReady(source);
+  // (Laya Intel works out of the box from its own macro-weighted System-1 engine)
+  if (source !== 'laya') {
+    await ensureProvenBlueprintsReady(source);
+  }
 
   const latestRunSig = tfs
     .map((tf) =>
-      source === 'htf'
+      source === 'htf' || source === 'laya'
         ? getPersistedHtfBlueprints(tf, params.watchlist).runId ?? getPersistedHtfBlueprints(tf).runId ?? 'none'
         : getPersistedBlueprints(tf).runId ?? getPersistedBlueprints().runId ?? 'none'
     )
@@ -142,9 +147,13 @@ export async function scanLiveReversalAlerts(params: {
 
   const allSymbols = getWatchlistSymbols(params.watchlist);
   const defaultCap =
-    params.watchlist === 'nifty50' || params.watchlist === 'personal'
-      ? allSymbols.length
-      : Math.min(allSymbols.length, 150);
+    source === 'laya'
+      ? params.watchlist === 'nifty50' || params.watchlist === 'personal' || params.watchlist === 'fno'
+        ? allSymbols.length
+        : Math.min(allSymbols.length, 250)
+      : params.watchlist === 'nifty50' || params.watchlist === 'personal'
+        ? allSymbols.length
+        : Math.min(allSymbols.length, 150);
   const scanLimit =
     params.maxSymbols && params.maxSymbols > 0
       ? Math.min(allSymbols.length, params.maxSymbols)
@@ -156,9 +165,137 @@ export async function scanLiveReversalAlerts(params: {
   const bearAlerts: LiveReversalAlert[] = [];
   let scannedSymbols = 0;
   let exhaustionBlockedCount = 0;
+  let abstainedCount = 0;
   let blueprintSourceRunId: string | null = null;
 
   const activeTfSet = new Set<CandleTf>(tfs);
+
+  if (source === 'laya') {
+    // Optional proven HTF rules (N >= 20 && OOS >= 6) for secondary empirical boost when present
+    const htfBpsByTf = new Map<ScanTf, HtfSetupBlueprint[]>();
+    let totalProvenRules = 0;
+    for (const tf of tfs) {
+      const exact = getPersistedHtfBlueprints(tf, params.watchlist);
+      let proven = filterProvenHtf(exact.blueprints, 'ALL');
+      if (exact.runId && proven.length > 0 && !blueprintSourceRunId) {
+        blueprintSourceRunId = exact.runId;
+      }
+      if (proven.length === 0) {
+        const anyWl = getPersistedHtfBlueprints(tf);
+        proven = filterProvenHtf(anyWl.blueprints, 'ALL');
+        if (anyWl.runId && proven.length > 0 && !blueprintSourceRunId) {
+          blueprintSourceRunId = anyWl.runId;
+        }
+      }
+      htfBpsByTf.set(tf, proven);
+      totalProvenRules += proven.length;
+    }
+    const fallbackAll = getPersistedHtfBlueprints();
+    const fallbackProven = filterProvenHtf(fallbackAll.blueprints, 'ALL');
+    if (!blueprintSourceRunId && fallbackProven.length > 0) {
+      blueprintSourceRunId = fallbackAll.runId;
+    }
+    const effectiveRuleCount = totalProvenRules > 0 ? totalProvenRules : fallbackProven.length;
+
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(8, Math.max(1, symbols.length)) }, async () => {
+      while (cursor < symbols.length) {
+        const idx = cursor++;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const sym = symbols[idx];
+        try {
+          const neededSet = new Set<CandleTf>();
+          for (const tf of tfs) {
+            for (const rtf of getHtfRequiredTfs(tf)) neededSet.add(rtf);
+          }
+
+          for (const rtf of neededSet) {
+            const minNeeded = rtf === '1M' ? 36 : rtf === '1W' ? 60 : rtf === '1D' ? 160 : 75;
+            const existing = getStoredCandles(sym, rtf);
+            const isPrimary = activeTfSet.has(rtf);
+            const shouldRefresh =
+              existing.length < minNeeded ||
+              (Boolean(params.forceRefresh) &&
+                (isPrimary || isCandleCacheStale(existing, rtf === '1D' ? 43200 : 86400)));
+            if (shouldRefresh) {
+              await fetchAndPersistCandles(sym, rtf, Boolean(params.forceRefresh && isPrimary)).catch(
+                () => null
+              );
+            }
+          }
+
+          const candlesByTf: Partial<Record<CandleTf, Candle[]>> = {
+            '5m': getStoredCandles(sym, '5m'),
+            '60m': getStoredCandles(sym, '60m'),
+            '1D': getStoredCandles(sym, '1D'),
+            '1W': getStoredCandles(sym, '1W'),
+            '1M': getStoredCandles(sym, '1M'),
+          };
+
+          for (const tf of tfs) {
+            const tfPool = htfBpsByTf.get(tf) ?? [];
+            const provenPool = tfPool.length > 0 ? tfPool : fallbackProven;
+            const evalRes = evaluateLiveLayaForSymbol({
+              symbol: sym,
+              ctf: tf,
+              candlesByTf,
+              provenHtfBlueprints: provenPool,
+            });
+            if (evalRes.blockedByExhaustion) {
+              exhaustionBlockedCount++;
+            }
+            if (evalRes.abstained || !evalRes.pick) {
+              abstainedCount++;
+              continue;
+            }
+            if (evalRes.pick.direction === 'BULL') bullAlerts.push(evalRes.pick);
+            else bearAlerts.push(evalRes.pick);
+          }
+        } catch {
+          // continue on symbol error
+        } finally {
+          scannedSymbols++;
+        }
+      }
+    });
+
+    await Promise.all(workers);
+
+    const rankLayaAlerts = (list: LiveReversalAlert[]) =>
+      list
+        .sort((a, b) => {
+          if (b.setupScore !== a.setupScore) return b.setupScore - a.setupScore;
+          if ((b.layaConfidence ?? 0) !== (a.layaConfidence ?? 0)) {
+            return (b.layaConfidence ?? 0) - (a.layaConfidence ?? 0);
+          }
+          const edgeA = (a.layaFollowThrough ?? 0) - (a.layaTrapRisk ?? 0);
+          const edgeB = (b.layaFollowThrough ?? 0) - (b.layaTrapRisk ?? 0);
+          if (edgeB !== edgeA) return edgeB - edgeA;
+          return a.ctfWtBars - b.ctfWtBars;
+        })
+        .slice(0, 20)
+        .map((item, idx) => ({ ...item, setupRank: idx + 1 }));
+
+    const payload: LiveAlertsPayload = {
+      source: 'laya',
+      watchlist: params.watchlist,
+      timeframes: tfs,
+      providerUsed: provider.id,
+      updatedAt: new Date().toISOString(),
+      scannedSymbols,
+      totalSymbols: symbols.length,
+      blueprintSourceRunId,
+      hasProvenBlueprints: true,
+      provenRuleCount: effectiveRuleCount,
+      exhaustionBlockedCount,
+      abstainedCount,
+      bullAlerts: rankLayaAlerts(bullAlerts),
+      bearAlerts: rankLayaAlerts(bearAlerts),
+    };
+
+    liveCache.set(cacheKey, { payload, scannedAt: Date.now() });
+    return payload;
+  }
 
   if (source === 'htf') {
     // Load strictly proven (N >= 20 && OOS >= 6) HTF blueprints per timeframe

@@ -56,11 +56,20 @@ import {
   getStoredCandles,
   getWarehouseCoverage,
 } from './server/storage/candleStore.ts';
+import { getWaveTrendDashboardData } from './server/niftyPulse/wavetrendService.ts';
+import {
+  ensureAllNseSymbols as ensureNiftyPulseAllNseSymbols,
+  getScannerWatchlistCounts,
+  getXtsiDashboardData,
+  isAllNseLoaded as isNiftyPulseAllNseLoaded,
+} from './server/niftyPulse/xtsiService.ts';
+import type { UniverseFilter as NiftyPulseUniverseFilter } from './src/niftyPulse/types/market.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const VALID_WATCHLISTS = new Set<WatchlistKey>(['personal', 'fno', 'nifty50', 'nifty500', 'all']);
+const NIFTY_PULSE_WATCHLISTS = new Set<NiftyPulseUniverseFilter>(['all', 'personal', 'fno', 'nifty50', 'nifty500']);
 const VALID_SCAN_TFS = new Set<ScanTf>(['5m', '60m', '1D', '1W']);
 const VALID_PROVIDERS = new Set<DataProviderId>(['yahoo', 'upstox_readonly', 'dhan_readonly']);
 
@@ -82,6 +91,13 @@ function parseSetupFilter(val: unknown, fallback: HtfSetupFilter = 'PULLBACK'): 
   if (raw === '1H_EARLY_TURN' || raw === 'EARLY_TURN_1H') return 'EARLY_TURN_1H';
   if (raw === 'ALL' || raw === 'PULLBACK' || raw === 'INFLECTION') return raw;
   return fallback;
+}
+
+function parseAlertSource(val: unknown): LiveAlertSource {
+  const raw = String(val ?? 'explorer').trim().toLowerCase();
+  if (raw === 'htf') return 'htf';
+  if (raw === 'laya') return 'laya';
+  return 'explorer';
 }
 
 function defaultLookbackDays(tf: ScanTf): number {
@@ -367,8 +383,7 @@ async function createServer() {
 
   app.get('/api/alerts/live', async (req, res) => {
     try {
-      const rawSource = String(req.query.source ?? 'explorer').trim().toLowerCase();
-      const source: LiveAlertSource = rawSource === 'htf' ? 'htf' : 'explorer';
+      const source = parseAlertSource(req.query.source);
       const watchlist = parseWatchlist(req.query.watchlist, 'fno');
       const setupFilter = req.query.setupFilter ? parseSetupFilter(req.query.setupFilter, 'ALL') : 'ALL';
       const rawTfStr = String(req.query.timeframes ?? '5m,60m,1D,1W');
@@ -397,8 +412,7 @@ async function createServer() {
 
   app.get('/api/alerts/audit', async (req, res) => {
     try {
-      const rawSource = String(req.query.source ?? 'explorer').trim().toLowerCase();
-      const source: LiveAlertSource = rawSource === 'htf' ? 'htf' : 'explorer';
+      const source = parseAlertSource(req.query.source);
       const watchlist = parseWatchlist(req.query.watchlist, 'fno');
       const setupFilter = req.query.setupFilter ? parseSetupFilter(req.query.setupFilter, 'ALL') : 'ALL';
       const forceRefresh = req.query.force === '1' || req.query.force === 'true';
@@ -469,6 +483,50 @@ async function createServer() {
       res.json(payload);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to build chart data' });
+    }
+  });
+
+  // =========================================================================
+  // NIFTY_PULSE VERBATIM SCANNERS: X TSI SCANNER & WAVETREND SCANNER
+  // =========================================================================
+
+  app.get('/api/watchlists/counts', async (req, res) => {
+    const includeAllNse = req.query.includeAllNse === '1' || req.query.includeAllNse === 'true';
+    if (includeAllNse) {
+      await ensureNiftyPulseAllNseSymbols().catch(() => null);
+    }
+    res.json({ counts: getScannerWatchlistCounts(), allNseLoaded: isNiftyPulseAllNseLoaded() });
+  });
+
+  app.get('/api/xtsi', async (req, res) => {
+    const rawWl = String(req.query.watchlist || 'personal').toLowerCase() as NiftyPulseUniverseFilter;
+    const watchlist: NiftyPulseUniverseFilter = NIFTY_PULSE_WATCHLISTS.has(rawWl) ? rawWl : 'personal';
+    const force = req.query.refresh === '1' || req.query.refresh === 'true';
+    try {
+      const data = await getXtsiDashboardData(watchlist, force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(data);
+    } catch (err: any) {
+      console.error('[API /xtsi] Error:', err?.message || err);
+      res.status(502).json({
+        error: 'Unable to compute X TSI signals right now. Please retry.',
+      });
+    }
+  });
+
+  app.get('/api/wavetrend', async (req, res) => {
+    const rawWl = String(req.query.watchlist || 'personal').toLowerCase() as NiftyPulseUniverseFilter;
+    const watchlist: NiftyPulseUniverseFilter = NIFTY_PULSE_WATCHLISTS.has(rawWl) ? rawWl : 'personal';
+    const force = req.query.refresh === '1' || req.query.refresh === 'true';
+    try {
+      const data = await getWaveTrendDashboardData(watchlist, force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(data);
+    } catch (err: any) {
+      console.error('[API /wavetrend] Error:', err?.message || err);
+      res.status(502).json({
+        error: 'Unable to compute WaveTrend signals right now. Please retry.',
+      });
     }
   });
 

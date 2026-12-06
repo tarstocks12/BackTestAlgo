@@ -8,10 +8,11 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   HtfSetupFilter,
   HtfSetupType,
+  LiveAlertsAuditPayload,
   LiveAlertsPayload,
   LiveAlertSource,
   LiveReversalAlert,
@@ -38,6 +39,9 @@ type AlertSortKey =
   | 'setupScore'
   | 'mtfScore'
   | 'setupType'
+  | 'layaConfidence'
+  | 'layaFollowThrough'
+  | 'layaTrapRisk'
   | 'oosWinRate'
   | 'oosAvgMovePct'
   | 'totalSamples'
@@ -85,6 +89,12 @@ function getSortValue(a: LiveReversalAlert, key: AlertSortKey): number {
       return a.mtfScore ?? 0;
     case 'setupType':
       return a.setupType ? TIER_ORDER[a.setupType] : 99;
+    case 'layaConfidence':
+      return a.layaConfidence ?? 0;
+    case 'layaFollowThrough':
+      return a.layaFollowThrough ?? 0;
+    case 'layaTrapRisk':
+      return a.layaTrapRisk ?? 100;
     case 'oosWinRate':
       return a.proof.oosWinRate;
     case 'oosAvgMovePct':
@@ -111,9 +121,17 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [autoRefresh, setAutoRefresh] = useState(false);
 
-  const [payload, setPayload] = useState<LiveAlertsPayload | null>(null);
+  const [payloadCache, setPayloadCache] = useState<Record<string, LiveAlertsPayload>>({});
+  const [auditCache, setAuditCache] = useState<Record<string, LiveAlertsAuditPayload>>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const sequenceTokenRef = useRef(0);
+  const inFlightLiveRef = useRef<Map<string, Promise<LiveAlertsPayload | null>>>(new Map());
+  const inFlightAuditRef = useRef<Map<string, Promise<LiveAlertsAuditPayload | null>>>(new Map());
+
+  const activeLiveKey = `${source}|${watchlist}|${timeframes.join(',')}`;
+  const payload = payloadCache[activeLiveKey] ?? null;
 
   function toggleTf(tf: ScanTf) {
     setTimeframes((prev) =>
@@ -130,27 +148,134 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
     }
   }
 
-  async function scanNow(force = false, overrideSource?: LiveAlertSource) {
-    const activeSource = overrideSource ?? source;
-    setLoading(true);
-    setError(null);
-    try {
+  function fetchLiveEngine(
+    engine: LiveAlertSource,
+    wl: WatchlistKey,
+    tfs: ScanTf[],
+    force: boolean
+  ): Promise<LiveAlertsPayload | null> {
+    const cacheKey = `${engine}|${wl}|${tfs.join(',')}`;
+    const flightKey = `${cacheKey}|${force ? '1' : '0'}`;
+    const existing = inFlightLiveRef.current.get(flightKey);
+    if (existing) return existing;
+
+    const job = (async () => {
       const qs = new URLSearchParams({
-        source: activeSource,
-        watchlist,
-        timeframes: timeframes.join(','),
+        source: engine,
+        watchlist: wl,
+        timeframes: tfs.join(','),
         force: force ? '1' : '0',
       });
       const res = await fetch(`/api/alerts/live?${qs.toString()}`);
       const data = await res.json();
       if (!res.ok) {
-        setError(data.error || 'Failed to scan live alerts');
-      } else {
-        setPayload(data as LiveAlertsPayload);
+        throw new Error(data.error || `Failed to scan live alerts for ${engine}`);
+      }
+      const parsed = data as LiveAlertsPayload;
+      setPayloadCache((prev) => ({ ...prev, [cacheKey]: parsed }));
+      return parsed;
+    })().finally(() => {
+      inFlightLiveRef.current.delete(flightKey);
+    });
+
+    inFlightLiveRef.current.set(flightKey, job);
+    return job;
+  }
+
+  function fetchAuditEngine(
+    engine: LiveAlertSource,
+    wl: WatchlistKey,
+    setupFilterVal: HtfSetupFilter,
+    force: boolean
+  ): Promise<LiveAlertsAuditPayload | null> {
+    const effective = engine === 'htf' ? setupFilterVal : 'ALL';
+    const cacheKey = `${engine}|${wl}|${effective}`;
+    const flightKey = `${cacheKey}|${force ? '1' : '0'}`;
+    const existing = inFlightAuditRef.current.get(flightKey);
+    if (existing) return existing;
+
+    const job = (async () => {
+      const qs = new URLSearchParams({
+        source: engine,
+        watchlist: wl,
+        setupFilter: effective,
+        force: force ? '1' : '0',
+      });
+      const res = await fetch(`/api/alerts/audit?${qs.toString()}`);
+      const data = await res.json();
+      if (!res.ok) return null;
+      const parsed = data as LiveAlertsAuditPayload;
+      setAuditCache((prev) => ({ ...prev, [cacheKey]: parsed }));
+      return parsed;
+    })()
+      .catch(() => null)
+      .finally(() => {
+        inFlightAuditRef.current.delete(flightKey);
+      });
+
+    inFlightAuditRef.current.set(flightKey, job);
+    return job;
+  }
+
+  /**
+   * Runs the active engine scan first; once all symbols finish loading, automatically
+   * triggers backend latest-market-bar scans + audit warm-ups strictly in sequence:
+   * Backtest Explorer -> HTF Backtest -> Laya Intel.
+   */
+  async function scanWithSequentialWarmup(
+    force = false,
+    overrideSource?: LiveAlertSource,
+    runFollowUps = false
+  ) {
+    const activeSource = overrideSource ?? source;
+    const wl = watchlist;
+    const tfs = [...timeframes];
+    const token = runFollowUps ? ++sequenceTokenRef.current : sequenceTokenRef.current;
+
+    const liveKey = `${activeSource}|${wl}|${tfs.join(',')}`;
+    const alreadyCached = !force && Boolean(payloadCache[liveKey]);
+
+    if (!alreadyCached) {
+      setLoading(true);
+    }
+    setError(null);
+
+    try {
+      const livePromise = alreadyCached
+        ? Promise.resolve(payloadCache[liveKey])
+        : fetchLiveEngine(activeSource, wl, tfs, force);
+
+      const auditEff: HtfSetupFilter = activeSource === 'htf' ? setupTypeFilter : 'ALL';
+      const auditKey = `${activeSource}|${wl}|${auditEff}`;
+      const auditPromise =
+        !force && auditCache[auditKey]
+          ? Promise.resolve(auditCache[auditKey])
+          : fetchAuditEngine(activeSource, wl, auditEff, false);
+
+      await livePromise;
+      setLoading(false);
+
+      // Wait for active engine's full load (live symbols + audit) before launching sequential follow-ups
+      await auditPromise;
+
+      if (!runFollowUps || sequenceTokenRef.current !== token) return;
+
+      // Strict sequential backend scan order: HTF Backtest first, then Laya Intel
+      const followUpOrder: LiveAlertSource[] =
+        activeSource === 'explorer'
+          ? ['htf', 'laya']
+          : activeSource === 'htf'
+            ? ['laya', 'explorer']
+            : ['htf', 'explorer'];
+
+      for (const nextEngine of followUpOrder) {
+        if (sequenceTokenRef.current !== token) return;
+        await fetchLiveEngine(nextEngine, wl, tfs, force).catch(() => null);
+        if (sequenceTokenRef.current !== token) return;
+        await fetchAuditEngine(nextEngine, wl, 'ALL', false).catch(() => null);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Network error');
-    } finally {
       setLoading(false);
     }
   }
@@ -159,25 +284,61 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
     if (next === source) return;
     setSource(next);
     setSetupTypeFilter('ALL');
-    scanNow(false, next);
+    setSortKey('setupScore');
+    setSortDir('desc');
+    scanWithSequentialWarmup(false, next, false);
   }
 
   useEffect(() => {
-    scanNow(false);
+    // Initial default load: wait for Backtest Explorer to finish completely,
+    // then sequentially trigger HTF Backtest followed by Laya Intel in the background.
+    scanWithSequentialWarmup(false, 'explorer', true);
+    return () => {
+      sequenceTokenRef.current++;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     if (!autoRefresh) return;
     const id = window.setInterval(() => {
-      scanNow(true);
+      scanWithSequentialWarmup(true, source, false);
     }, 60000);
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoRefresh, source, watchlist, timeframes]);
 
+  function getEngineHitMiss(engine: LiveAlertSource): {
+    hits: number;
+    misses: number;
+    total: number;
+    date: string;
+  } | null {
+    const exactKey =
+      engine === 'htf'
+        ? `htf|${watchlist}|${setupTypeFilter}`
+        : `${engine}|${watchlist}|ALL`;
+    const audit = auditCache[exactKey] ?? auditCache[`${engine}|${watchlist}|ALL`];
+    const latest = audit?.entries?.[0];
+    if (!latest) return null;
+    const picks = [...latest.bullishPicks, ...latest.bearishPicks];
+    const total = picks.length;
+    const hits = picks.filter((p) => p.actualOutcome).length;
+    return {
+      hits,
+      misses: total - hits,
+      total,
+      date: latest.date,
+    };
+  }
+
+  const explorerStats = getEngineHitMiss('explorer');
+  const htfStats = getEngineHitMiss('htf');
+  const layaStats = getEngineHitMiss('laya');
+
   const query = symbolQuery.trim().toUpperCase();
   const isHtfMode = source === 'htf';
+  const isLayaMode = source === 'laya';
 
   function filterAndSort(list: LiveReversalAlert[]): LiveReversalAlert[] {
     let out = list;
@@ -238,7 +399,9 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
                     onClick={() => handleSort('setupScore')}
                     className="inline-flex items-center gap-1 hover:text-slate-100"
                   >
-                    <span>{isHtfMode ? 'Total / MTF' : 'Score'}</span>
+                    <span>
+                      {isLayaMode ? 'Laya Score' : isHtfMode ? 'Total / MTF' : 'Score'}
+                    </span>
                     {renderSortIcon('setupScore')}
                   </button>
                 </th>
@@ -249,7 +412,7 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
                     onClick={() => handleSort('ctfWtBars')}
                     className="inline-flex items-center gap-1 hover:text-slate-100"
                   >
-                    <span>{isHtfMode ? 'MTF Stack & CTF' : 'CTF WT & TSI'}</span>
+                    <span>{isHtfMode || isLayaMode ? 'MTF Stack & CTF' : 'CTF WT & TSI'}</span>
                     {renderSortIcon('ctfWtBars')}
                   </button>
                 </th>
@@ -266,11 +429,11 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
                 <th className="px-3 py-2.5 font-medium text-right">
                   <button
                     type="button"
-                    onClick={() => handleSort('oosWinRate')}
+                    onClick={() => handleSort(isLayaMode ? 'layaConfidence' : 'oosWinRate')}
                     className="inline-flex items-center gap-1 hover:text-slate-100 ml-auto"
                   >
-                    <span>OOS Proof</span>
-                    {renderSortIcon('oosWinRate')}
+                    <span>{isLayaMode ? 'Conf / FT / Trap' : 'OOS Proof'}</span>
+                    {renderSortIcon(isLayaMode ? 'layaConfidence' : 'oosWinRate')}
                   </button>
                 </th>
                 <th className="px-3 py-2.5 font-medium text-right">
@@ -291,9 +454,11 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
                   <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
                     {loading
                       ? 'Scanning latest market candles...'
-                      : payload?.hasProvenBlueprints === false
-                        ? `No proven historical rules (N ≥ 20 & OOS ≥ 6) persisted yet for ${isHtfMode ? 'HTF Backtest' : 'Backtest Explorer'}. Run a backtest once to establish proven rules.`
-                        : `0 ${isBull ? 'bullish' : 'bearish'} stocks currently pass strict latest-bar reversal (1–3b fresh WT turn from ${isBull ? '≤ -15' : '≥ +15'}) + ±35 exhaustion rules. Never padded with stale stocks.`}
+                      : isLayaMode
+                        ? `0 ${isBull ? 'bullish' : 'bearish'} setups cleared Laya Intel 90% conformal settling (AUTO route, Conf ≥ 58%, FT ≥ 54%, Trap < 45%, 1–3b fresh turn). Ambiguous or exhausted symbols are honestly abstained.`
+                        : payload?.hasProvenBlueprints === false
+                          ? `No proven historical rules (N ≥ 20 & OOS ≥ 6) persisted yet for ${isHtfMode ? 'HTF Backtest' : 'Backtest Explorer'}. Run a backtest once to establish proven rules.`
+                          : `0 ${isBull ? 'bullish' : 'bearish'} stocks currently pass strict latest-bar reversal (1–3b fresh WT turn from ${isBull ? '≤ -15' : '≥ +15'}) + ±35 exhaustion rules. Never padded with stale stocks.`}
                   </td>
                 </tr>
               ) : (
@@ -319,6 +484,19 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
                               {fmtTierLabel(a.setupType)}
                             </span>
                           )}
+                          {a.mtfScore !== undefined && (
+                            <>
+                              <span className="text-slate-600">·</span>
+                              <span className="text-slate-400">MTF {a.mtfScore}</span>
+                            </>
+                          )}
+                        </div>
+                      )}
+                      {isLayaMode && (
+                        <div className="font-mono-num text-[10px] mt-0.5 flex items-center gap-1">
+                          <span className="text-violet-300 font-medium">
+                            {a.layaRegimeLabel ?? 'Macro Setup'}
+                          </span>
                           {a.mtfScore !== undefined && (
                             <>
                               <span className="text-slate-600">·</span>
@@ -372,7 +550,22 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
                     </td>
 
                     <td className="px-3 py-2.5 whitespace-nowrap text-right font-mono-num">
-                      {a.proof.totalSamples > 0 ? (
+                      {isLayaMode ? (
+                        <>
+                          <div className="font-semibold text-slate-100">
+                            {((a.layaConfidence ?? 0) * 100).toFixed(0)}% Conf{' '}
+                            <span className="text-slate-600">·</span>{' '}
+                            <span className="text-emerald-400 uppercase">
+                              {a.layaRoute ?? 'auto'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] mt-0.5 text-slate-400">
+                            FT <span className="text-sky-300">{a.layaFollowThrough ?? 0}%</span>{' '}
+                            <span className="text-slate-600">·</span> Trap{' '}
+                            <span className="text-amber-300">{a.layaTrapRisk ?? 0}%</span>
+                          </div>
+                        </>
+                      ) : a.proof.totalSamples > 0 ? (
                         <>
                           <div
                             className={`font-semibold ${
@@ -411,16 +604,18 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
 
   return (
     <div className="space-y-6">
-      {/* Prominent Source Toggle Banner: Backtest Explorer | HTF Backtest */}
+      {/* Prominent Source Toggle Banner: Backtest Explorer | HTF Backtest | Laya Intel */}
       <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-4">
         <div className="flex items-center gap-3 pb-3 border-b border-slate-800/80">
-          <Layers className="w-4 h-4 text-sky-400 shrink-0" />
+          <Layers className={`w-4 h-4 shrink-0 ${isLayaMode ? 'text-violet-400' : 'text-sky-400'}`} />
           <div>
-            <div className="text-xs font-medium text-slate-400">Alert Blueprint Source</div>
+            <div className="text-xs font-medium text-slate-400">Alert Engine Mode</div>
             <div className="text-xs text-slate-300 mt-0.5">
-              {isHtfMode
-                ? 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven HTF Backtest rules (N ≥ 20 & OOS ≥ 6).'
-                : 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven Backtest Explorer rules (N ≥ 20 & OOS ≥ 6).'}
+              {isLayaMode
+                ? 'Macro-weighted Laya valley settling (1W/1D heavy) with temperature-scaled softmax, 90% conformal prediction sets, and honest abstention (AUTO-routed fresh 1–3b turns only).'
+                : isHtfMode
+                  ? 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven HTF Backtest rules (N ≥ 20 & OOS ≥ 6).'
+                  : 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven Backtest Explorer rules (N ≥ 20 & OOS ≥ 6).'}
             </div>
           </div>
         </div>
@@ -471,39 +666,76 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
             </div>
           </div>
 
-          {/* Large, Prominent Mode Toggle Occupying Full Center Space */}
-          <div className="flex-1 min-w-[280px] w-full lg:w-auto">
+          {/* Large, Prominent 3-Engine Mode Toggle Occupying Full Center Space */}
+          <div className="flex-1 min-w-[360px] w-full lg:w-auto">
             <div
               role="tablist"
               aria-label="Alert Engine Mode"
-              className="grid grid-cols-2 gap-1.5 w-full rounded-xl border border-slate-700/90 bg-[#090d14] p-1.5"
+              className="grid grid-cols-3 gap-1.5 w-full rounded-xl border border-slate-700/90 bg-[#090d14] p-1.5"
             >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={source === 'explorer'}
-                onClick={() => handleSourceChange('explorer')}
-                className={`w-full px-4 py-2.5 rounded-lg text-sm sm:text-base font-display font-bold tracking-tight whitespace-nowrap transition-colors border ${
-                  source === 'explorer'
-                    ? 'bg-sky-500/20 border-sky-400/70 text-sky-200 shadow-sm'
-                    : 'border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
-                }`}
-              >
-                Backtest Explorer
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={source === 'htf'}
-                onClick={() => handleSourceChange('htf')}
-                className={`w-full px-4 py-2.5 rounded-lg text-sm sm:text-base font-display font-bold tracking-tight whitespace-nowrap transition-colors border ${
-                  source === 'htf'
-                    ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-200 shadow-sm'
-                    : 'border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
-                }`}
-              >
-                HTF Backtest
-              </button>
+              {(
+                [
+                  {
+                    id: 'explorer' as const,
+                    label: 'Backtest Explorer',
+                    stats: explorerStats,
+                    activeClass: 'bg-sky-500/20 border-sky-400/70 text-sky-200 shadow-sm',
+                  },
+                  {
+                    id: 'htf' as const,
+                    label: 'HTF Backtest',
+                    stats: htfStats,
+                    activeClass: 'bg-emerald-500/20 border-emerald-400/70 text-emerald-200 shadow-sm',
+                  },
+                  {
+                    id: 'laya' as const,
+                    label: 'Laya Intel',
+                    stats: layaStats,
+                    activeClass: 'bg-violet-500/20 border-violet-400/70 text-violet-200 shadow-sm',
+                  },
+                ]
+              ).map((tab) => {
+                const isActive = source === tab.id;
+                const s = tab.stats;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => handleSourceChange(tab.id)}
+                    title={
+                      s
+                        ? `${tab.label} (${s.date}): Hit ${s.hits}/${s.total}, Miss ${s.misses}/${s.total}`
+                        : `${tab.label}`
+                    }
+                    className={`w-full px-3 py-2 rounded-lg text-center transition-colors border ${
+                      isActive
+                        ? tab.activeClass
+                        : 'border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
+                    }`}
+                  >
+                    <span className="block text-xs sm:text-sm font-display font-bold tracking-tight whitespace-nowrap">
+                      {tab.label}
+                    </span>
+                    <span className="block font-mono-num text-[11px] font-medium tracking-normal whitespace-nowrap mt-0.5">
+                      {s ? (
+                        <>
+                          <span className="text-emerald-400">
+                            Hit {s.hits}/{s.total}
+                          </span>
+                          <span className="text-slate-500"> · </span>
+                          <span className="text-rose-400">
+                            Miss {s.misses}/{s.total}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-slate-500">Hit — · Miss —</span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -521,7 +753,7 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
             <button
               type="button"
               disabled={loading}
-              onClick={() => scanNow(true)}
+              onClick={() => scanWithSequentialWarmup(true, source, true)}
               className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -535,9 +767,24 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
           <div className="text-xs text-slate-400 font-mono-num flex flex-wrap items-center gap-x-3 gap-y-1">
             <span>
               {payload
-                ? `${payload.source === 'htf' ? 'HTF Mode' : 'Explorer Mode'} · Scanned ${payload.scannedSymbols} symbols · ${payload.provenRuleCount ?? 0} proven rules · Updated ${new Date(payload.updatedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })} IST`
+                ? `${
+                    payload.source === 'laya'
+                      ? 'Laya Intel Mode'
+                      : payload.source === 'htf'
+                        ? 'HTF Mode'
+                        : 'Explorer Mode'
+                  } · Scanned ${payload.scannedSymbols} symbols${
+                    payload.source !== 'laya'
+                      ? ` · ${payload.provenRuleCount ?? 0} proven rules`
+                      : ''
+                  } · Updated ${new Date(payload.updatedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })} IST`
                 : 'Ready to scan'}
             </span>
+            {payload?.source === 'laya' && payload.abstainedCount !== undefined && (
+              <span className="text-violet-300/90">
+                Abstained by Laya: {payload.abstainedCount}
+              </span>
+            )}
             {payload?.exhaustionBlockedCount !== undefined && (
               <span className="text-amber-300/90">
                 ±35 Exhaustion Guard Blocked: {payload.exhaustionBlockedCount}
@@ -605,12 +852,17 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
               onChange={(e) => setSortKey(e.target.value as AlertSortKey)}
               className="rounded-lg border border-slate-700 bg-[#090d14] px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-sky-500"
             >
-              <option value="setupScore">Sort: {isHtfMode ? 'Total Score' : 'Score'}</option>
-              {isHtfMode && <option value="mtfScore">Sort: MTF Score</option>}
+              <option value="setupScore">
+                Sort: {isLayaMode ? 'Laya Score' : isHtfMode ? 'Total Score' : 'Score'}
+              </option>
+              {isLayaMode && <option value="layaConfidence">Sort: Confidence %</option>}
+              {isLayaMode && <option value="layaFollowThrough">Sort: Follow-Through %</option>}
+              {isLayaMode && <option value="layaTrapRisk">Sort: Trap Risk %</option>}
+              {(isHtfMode || isLayaMode) && <option value="mtfScore">Sort: MTF Score</option>}
               {isHtfMode && <option value="setupType">Sort: Tier</option>}
-              <option value="oosWinRate">Sort: Win %</option>
-              <option value="oosAvgMovePct">Sort: Avg Move %</option>
-              <option value="totalSamples">Sort: Samples (N)</option>
+              {!isLayaMode && <option value="oosWinRate">Sort: Win %</option>}
+              {!isLayaMode && <option value="oosAvgMovePct">Sort: Avg Move %</option>}
+              {!isLayaMode && <option value="totalSamples">Sort: Samples (N)</option>}
               <option value="ctfWtBars">Sort: CTF Bars</option>
               <option value="htfWtBars">Sort: HTF Bars</option>
               <option value="triggerTime">Sort: Timestamp</option>
@@ -648,13 +900,21 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
       >
         {(dirFilter === 'ALL' || dirFilter === 'BULL') &&
           renderBoard(
-            isHtfMode ? 'Top 20 Bullish HTF Live Alerts' : 'Live Bullish Reversal Alerts',
+            isLayaMode
+              ? 'Top 20 Bullish Laya Intel Setups'
+              : isHtfMode
+                ? 'Top 20 Bullish HTF Live Alerts'
+                : 'Live Bullish Reversal Alerts',
             'BULL',
             bullAlerts
           )}
         {(dirFilter === 'ALL' || dirFilter === 'BEAR') &&
           renderBoard(
-            isHtfMode ? 'Top 20 Bearish HTF Live Alerts' : 'Live Bearish Reversal Alerts',
+            isLayaMode
+              ? 'Top 20 Bearish Laya Intel Setups'
+              : isHtfMode
+                ? 'Top 20 Bearish HTF Live Alerts'
+                : 'Live Bearish Reversal Alerts',
             'BEAR',
             bearAlerts
           )}
@@ -666,6 +926,11 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
         watchlist={watchlist}
         setupFilter={isHtfMode ? setupTypeFilter : 'ALL'}
         onOpenChart={onOpenChart}
+        externalAuditCache={auditCache}
+        onAuditLoaded={(key, data) =>
+          setAuditCache((prev) => ({ ...prev, [key]: data }))
+        }
+        onRequestAudit={fetchAuditEngine}
       />
     </div>
   );

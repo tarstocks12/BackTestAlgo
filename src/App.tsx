@@ -1,10 +1,19 @@
-import { Activity, BarChart3, Layers, Play, Settings } from 'lucide-react';
+import { Activity, BarChart3, Flame, Layers, Play, Settings, Waves } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { BacktestExplorer } from './components/BacktestExplorer';
 import { ChartModal } from './components/ChartModal';
 import { HtfBacktestExplorer } from './components/HtfBacktestExplorer';
 import { LiveAlertsBoard } from './components/LiveAlertsBoard';
 import { SettingsPanel } from './components/SettingsPanel';
+import { WaveTrendDashboardView } from './niftyPulse/components/WaveTrendDashboardView';
+import { XtsiDashboardView } from './niftyPulse/components/XtsiDashboardView';
+import {
+  FNO_WATCHLIST as NP_FNO_WATCHLIST,
+  NIFTY50_WATCHLIST as NP_NIFTY50_WATCHLIST,
+  NIFTY500_WATCHLIST as NP_NIFTY500_WATCHLIST,
+  PERSONAL_WATCHLIST_143 as NP_PERSONAL_WATCHLIST_143,
+} from './niftyPulse/watchlists';
+import type { UniverseFilter as NiftyPulseUniverseFilter } from './niftyPulse/types/market';
 import type {
   BacktestConfig,
   BacktestProgress,
@@ -18,7 +27,7 @@ import type {
   WarehouseSummary,
 } from './types/lab';
 
-type ActiveTab = 'alerts' | 'htf' | 'backtest' | 'settings';
+type ActiveTab = 'alerts' | 'xtsi' | 'wavetrend' | 'htf' | 'backtest' | 'settings';
 
 interface ChartModalState {
   symbol: string;
@@ -64,6 +73,19 @@ export default function App() {
 
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [chartModal, setChartModal] = useState<ChartModalState | null>(null);
+
+  // Nifty_Pulse X TSI Scanner & WaveTrend Scanner state (100% isolated from existing lab state)
+  const [scannerWatchlist, setScannerWatchlist] = useState<NiftyPulseUniverseFilter>('personal');
+  const [scannerWatchlistCounts, setScannerWatchlistCounts] = useState<
+    Record<NiftyPulseUniverseFilter, number>
+  >({
+    all: NP_NIFTY500_WATCHLIST.length,
+    personal: NP_PERSONAL_WATCHLIST_143.length,
+    fno: NP_FNO_WATCHLIST.length,
+    nifty50: NP_NIFTY50_WATCHLIST.length,
+    nifty500: NP_NIFTY500_WATCHLIST.length,
+  });
+  const [scannerAllNseLoaded, setScannerAllNseLoaded] = useState<boolean>(false);
 
   const fetchDataFeed = useCallback(async () => {
     try {
@@ -123,6 +145,13 @@ export default function App() {
     fetchWarehouse();
     fetchLatestBacktest();
     fetchLatestHtfBacktest();
+    fetch('/api/watchlists/counts')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.counts) setScannerWatchlistCounts(data.counts);
+        if (typeof data?.allNseLoaded === 'boolean') setScannerAllNseLoaded(data.allNseLoaded);
+      })
+      .catch(() => null);
   }, [fetchDataFeed, fetchWarehouse, fetchLatestBacktest, fetchLatestHtfBacktest]);
 
   // Poll Backtest Explorer progress (keyed on running + runId so changing UI controls never breaks polling)
@@ -264,6 +293,8 @@ export default function App() {
 
   const navItems: { id: ActiveTab; label: string; icon: typeof Activity }[] = [
     { id: 'alerts', label: 'Live Alerts', icon: Activity },
+    { id: 'xtsi', label: 'X TSI Scanner', icon: Flame },
+    { id: 'wavetrend', label: 'WaveTrend Scanner', icon: Waves },
     { id: 'htf', label: 'HTF Backtest', icon: Layers },
     { id: 'backtest', label: 'Backtest Explorer', icon: BarChart3 },
     { id: 'settings', label: 'Settings', icon: Settings },
@@ -367,6 +398,36 @@ export default function App() {
         {activeTab === 'alerts' && (
           <LiveAlertsBoard
             onOpenChart={(symbol, tf) => setChartModal({ symbol, tf, tradeOverlay: null })}
+          />
+        )}
+
+        {activeTab === 'xtsi' && (
+          <XtsiDashboardView
+            watchlist={scannerWatchlist}
+            watchlistCounts={scannerWatchlistCounts}
+            allNseLoaded={scannerAllNseLoaded}
+            cloudUserId={null}
+            onWatchlistCountsChange={setScannerWatchlistCounts}
+            onAllNseLoadedChange={setScannerAllNseLoaded}
+            onWatchlistChange={setScannerWatchlist}
+            onSelectSymbolForStrength={(symbol) =>
+              setChartModal({ symbol, tf: '1D', tradeOverlay: null })
+            }
+          />
+        )}
+
+        {activeTab === 'wavetrend' && (
+          <WaveTrendDashboardView
+            watchlist={scannerWatchlist}
+            watchlistCounts={scannerWatchlistCounts}
+            allNseLoaded={scannerAllNseLoaded}
+            cloudUserId={null}
+            onWatchlistCountsChange={setScannerWatchlistCounts}
+            onAllNseLoadedChange={setScannerAllNseLoaded}
+            onWatchlistChange={setScannerWatchlist}
+            onSelectSymbolForStrength={(symbol) =>
+              setChartModal({ symbol, tf: '1D', tradeOverlay: null })
+            }
           />
         )}
 

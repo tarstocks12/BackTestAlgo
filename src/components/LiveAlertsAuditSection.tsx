@@ -34,6 +34,14 @@ interface LiveAlertsAuditSectionProps {
   watchlist: WatchlistKey;
   setupFilter: HtfSetupFilter;
   onOpenChart: (symbol: string, tf: ScanTf) => void;
+  externalAuditCache?: Record<string, LiveAlertsAuditPayload>;
+  onAuditLoaded?: (cacheKey: string, payload: LiveAlertsAuditPayload) => void;
+  onRequestAudit?: (
+    source: LiveAlertSource,
+    watchlist: WatchlistKey,
+    setupFilter: HtfSetupFilter,
+    force: boolean
+  ) => Promise<LiveAlertsAuditPayload | null>;
 }
 
 type PickSortKey = 'rank' | 'symbol' | 'signalScore' | 'actualOutcome' | 'pnlPercent';
@@ -131,13 +139,26 @@ export function LiveAlertsAuditSection({
   watchlist,
   setupFilter,
   onOpenChart,
+  externalAuditCache,
+  onAuditLoaded,
+  onRequestAudit,
 }: LiveAlertsAuditSectionProps) {
   const isHtfMode = source === 'htf';
+  const isLayaMode = source === 'laya';
   const effectiveFilter: HtfSetupFilter = isHtfMode ? setupFilter : 'ALL';
   const cacheKey = `${source}|${watchlist}|${effectiveFilter}`;
-  const engineLabel = isHtfMode ? 'HTF Backtest' : 'Backtest Explorer';
+  const engineLabel = isLayaMode
+    ? 'Laya Intel'
+    : isHtfMode
+      ? 'HTF Backtest'
+      : 'Backtest Explorer';
+  const engineAccentText = isLayaMode
+    ? 'text-violet-300 font-medium'
+    : isHtfMode
+      ? 'text-emerald-300 font-medium'
+      : 'text-sky-300 font-medium';
 
-  // Strict per-engine cache and UI state so Backtest Explorer and HTF Backtest never bleed into each other
+  // Strict per-engine cache and UI state so Explorer, HTF, and Laya Intel never bleed into each other
   const [auditCache, setAuditCache] = useState<Record<string, LiveAlertsAuditPayload>>({});
   const [loadingKey, setLoadingKey] = useState<string | null>(null);
   const [errorByKey, setErrorByKey] = useState<Record<string, string | null>>({});
@@ -146,14 +167,17 @@ export function LiveAlertsAuditSection({
   const [symbolSearchBySource, setSymbolSearchBySource] = useState<Record<LiveAlertSource, string>>({
     explorer: '',
     htf: '',
+    laya: '',
   });
   const [minStreakBySource, setMinStreakBySource] = useState<Record<LiveAlertSource, number>>({
     explorer: 2,
     htf: 2,
+    laya: 2,
   });
   const [histOffsetBySource, setHistOffsetBySource] = useState<Record<LiveAlertSource, number>>({
     explorer: 1,
     htf: 1,
+    laya: 1,
   });
 
   // Table sort states
@@ -169,7 +193,7 @@ export function LiveAlertsAuditSection({
   const [histStreakSortKey, setHistStreakSortKey] = useState<StreakSortKey>('streak');
   const [histStreakSortDir, setHistStreakSortDir] = useState<'asc' | 'desc'>('desc');
 
-  const payload = auditCache[cacheKey] ?? null;
+  const payload = externalAuditCache?.[cacheKey] ?? auditCache[cacheKey] ?? null;
   const loading = loadingKey === cacheKey;
   const error = errorByKey[cacheKey] ?? null;
   const symbolSearch = symbolSearchBySource[source];
@@ -180,23 +204,37 @@ export function LiveAlertsAuditSection({
     setLoadingKey(cacheKey);
     setErrorByKey((prev) => ({ ...prev, [cacheKey]: null }));
     try {
-      const qs = new URLSearchParams({
-        source,
-        watchlist,
-        setupFilter: effectiveFilter,
-        force: force ? '1' : '0',
-      });
-      const res = await fetch(`/api/alerts/audit?${qs.toString()}`, { signal });
-      const data = await res.json();
-      if (!res.ok) {
-        setErrorByKey((prev) => ({
-          ...prev,
-          [cacheKey]: data?.error || `Failed to run 30-day audit for ${engineLabel}`,
-        }));
-        return;
+      let parsed: LiveAlertsAuditPayload | null = null;
+      if (onRequestAudit) {
+        parsed = await onRequestAudit(source, watchlist, effectiveFilter, force);
+        if (signal?.aborted) return;
+        if (!parsed) {
+          setErrorByKey((prev) => ({
+            ...prev,
+            [cacheKey]: `Failed to run 30-day audit for ${engineLabel}`,
+          }));
+          return;
+        }
+      } else {
+        const qs = new URLSearchParams({
+          source,
+          watchlist,
+          setupFilter: effectiveFilter,
+          force: force ? '1' : '0',
+        });
+        const res = await fetch(`/api/alerts/audit?${qs.toString()}`, { signal });
+        const data = await res.json();
+        if (!res.ok) {
+          setErrorByKey((prev) => ({
+            ...prev,
+            [cacheKey]: data?.error || `Failed to run 30-day audit for ${engineLabel}`,
+          }));
+          return;
+        }
+        parsed = data as LiveAlertsAuditPayload;
       }
-      const parsed = data as LiveAlertsAuditPayload;
       setAuditCache((prev) => ({ ...prev, [cacheKey]: parsed }));
+      onAuditLoaded?.(cacheKey, parsed);
       if (parsed.entries.length > 0) {
         setSelectedDateByKey((prev) => {
           const cur = prev[cacheKey];
@@ -216,12 +254,21 @@ export function LiveAlertsAuditSection({
   }
 
   useEffect(() => {
-    if (auditCache[cacheKey]) return;
+    if (payload) {
+      if (payload.entries.length > 0) {
+        setSelectedDateByKey((prev) => {
+          const cur = prev[cacheKey];
+          if (cur && payload.entries.some((e) => e.date === cur)) return prev;
+          return { ...prev, [cacheKey]: payload.entries[0].date };
+        });
+      }
+      return;
+    }
     const ctrl = new AbortController();
     fetchAudit(false, ctrl.signal);
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cacheKey]);
+  }, [cacheKey, payload]);
 
   const entries: LiveAuditDayEntry[] = useMemo(() => payload?.entries ?? [], [payload]);
 
@@ -574,16 +621,38 @@ export function LiveAlertsAuditSection({
                               · {tierLabel}
                             </span>
                           )}
+                          {isLayaMode && pick.layaRegimeLabel && (
+                            <span className="text-[10px] font-semibold tracking-wide text-violet-300">
+                              · {pick.layaRegimeLabel}
+                            </span>
+                          )}
                         </div>
                         <div className="font-mono-num text-[11px] text-slate-400 mt-0.5">
                           WT {fmtSigned(pick.ctfWt1, 1)} ({pick.ctfWtBars}b) · TSI{' '}
                           {fmtSigned(pick.ctfTsi, 1)} · 1W {fmtSigned(pick.htfWt1, 1)}
+                          {isLayaMode && pick.layaConfidence != null && (
+                            <>
+                              {' · '}
+                              <span className="text-slate-300">
+                                Conf {(pick.layaConfidence * 100).toFixed(0)}%
+                              </span>
+                              {' · '}
+                              <span className="text-sky-300">FT {pick.layaFollowThrough ?? 0}%</span>
+                              {' / '}
+                              <span className="text-amber-300">Trap {pick.layaTrapRisk ?? 0}%</span>
+                            </>
+                          )}
                         </div>
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono-num">
                         <div className="font-semibold text-slate-200">
                           {pick.signalScore.toFixed(1)}
                         </div>
+                        {isLayaMode && pick.layaRoute && (
+                          <div className="text-[10px] text-emerald-400 uppercase">
+                            {pick.layaRoute}
+                          </div>
+                        )}
                         {isHtfMode && pick.mtfScore != null && (
                           <div className="text-[10px] text-slate-500">
                             MTF {pick.mtfScore.toFixed(0)}
@@ -749,20 +818,26 @@ export function LiveAlertsAuditSection({
         <div className="px-4 py-3.5 border-b border-slate-800 bg-[#0a0f18] flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <Activity className={`w-4 h-4 shrink-0 ${isHtfMode ? 'text-violet-400' : 'text-sky-400'}`} />
+              <Activity
+                className={`w-4 h-4 shrink-0 ${
+                  isLayaMode ? 'text-violet-400' : isHtfMode ? 'text-emerald-400' : 'text-sky-400'
+                }`}
+              />
               <h3 className="text-sm font-semibold text-slate-100">
                 Previous 30 Days Performance · Walk-Forward Audit Log & Backtesting
               </h3>
             </div>
             <p className="text-xs text-slate-400 mt-0.5 font-mono-num">
-              <span className={isHtfMode ? 'text-violet-300 font-medium' : 'text-sky-300 font-medium'}>
-                {engineLabel} Engine
-              </span>
+              <span className={engineAccentText}>{engineLabel} Engine</span>
               {payload ? (
                 <>
                   {' · '}
                   {payload.daysAudited} sessions audited · {payload.symbolsAudited} symbols
-                  {payload.provenRuleCount > 0 ? ` · ${payload.provenRuleCount} proven rules` : ''}
+                  {isLayaMode && payload.abstainedCount !== undefined
+                    ? ` · ${payload.abstainedCount} abstained`
+                    : payload.provenRuleCount > 0
+                      ? ` · ${payload.provenRuleCount} proven rules`
+                      : ''}
                   {isHtfMode && effectiveFilter !== 'ALL' ? ` · Tier: ${effectiveFilter}` : ''}
                 </>
               ) : (
@@ -828,9 +903,11 @@ export function LiveAlertsAuditSection({
               onClick={() => fetchAudit(true)}
               disabled={loading}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
-                isHtfMode
+                isLayaMode
                   ? 'bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-50'
-                  : 'bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50'
+                  : isHtfMode
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50'
+                    : 'bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50'
               }`}
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -1124,9 +1201,7 @@ export function LiveAlertsAuditSection({
                 </h3>
               </div>
               <p className="text-[11px] text-slate-400 mt-0.5 font-mono-num">
-                <span className={isHtfMode ? 'text-violet-300 font-medium' : 'text-sky-300 font-medium'}>
-                  {engineLabel}
-                </span>
+                <span className={engineAccentText}>{engineLabel}</span>
                 {' · '}
                 {activeDisconnectResult.anchorDate
                   ? `Latest Closed: ${activeDisconnectResult.anchorDate} · ${sortedActiveStreaks.length} active`
@@ -1175,9 +1250,7 @@ export function LiveAlertsAuditSection({
                 </h3>
               </div>
               <p className="text-[11px] text-slate-400 mt-0.5 font-mono-num">
-                <span className={isHtfMode ? 'text-violet-300 font-medium' : 'text-sky-300 font-medium'}>
-                  {engineLabel}
-                </span>
+                <span className={engineAccentText}>{engineLabel}</span>
                 {' · '}
                 {historicalDisconnectResult.anchorDate
                   ? `Anchored: ${historicalDisconnectResult.anchorDate} · ${sortedHistoricalStreaks.length} streaks`

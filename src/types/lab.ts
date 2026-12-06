@@ -316,7 +316,7 @@ export type HtfSetupType = 'PULLBACK' | 'EARLY_TURN_1H' | 'INFLECTION';
 
 export type HtfSetupFilter = 'ALL' | HtfSetupType;
 
-export type LiveAlertSource = 'explorer' | 'htf';
+export type LiveAlertSource = 'explorer' | 'htf' | 'laya';
 
 export interface MtfTfSlot {
   tf: CandleTf;
@@ -494,6 +494,13 @@ export interface LiveReversalAlert {
   htfTsiBars: number;
   htfTsiSlope: OscSlope;
   htfTsiZone: OscZone;
+  // Laya Intel System-1 Calibrated Decision Telemetry (present when source === 'laya')
+  layaConfidence?: number; // calibrated answer_confidence = max(p) in [0, 1]
+  layaFollowThrough?: number; // 0-100 calibrated directional follow-through probability
+  layaTrapRisk?: number; // 0-100 calibrated trap / exhaustion risk
+  layaRoute?: 'auto' | 'review';
+  layaPredictionSetSize?: number;
+  layaRegimeLabel?: string;
   // Matched Rule Summary & Out-of-Sample Proof
   matchedRuleSummary?: string;
   proof: {
@@ -521,6 +528,7 @@ export interface LiveAlertsPayload {
   hasProvenBlueprints?: boolean;
   provenRuleCount?: number;
   exhaustionBlockedCount?: number;
+  abstainedCount?: number;
   bullAlerts: LiveReversalAlert[];
   bearAlerts: LiveReversalAlert[];
 }
@@ -533,6 +541,12 @@ export interface LiveAuditPickRecord {
   mtfScore?: number;
   setupTier?: HtfSetupType | 'ALIGNED';
   strictTrigger: boolean;
+  layaConfidence?: number;
+  layaFollowThrough?: number;
+  layaTrapRisk?: number;
+  layaRoute?: 'auto' | 'review';
+  layaPredictionSetSize?: number;
+  layaRegimeLabel?: string;
   ctfWt1: number;
   ctfWtBars: number;
   ctfTsi: number;
@@ -561,6 +575,7 @@ export interface LiveAlertsAuditPayload {
   symbolsAudited: number;
   daysAudited: number;
   provenRuleCount: number;
+  abstainedCount?: number;
   entries: LiveAuditDayEntry[];
 }
 

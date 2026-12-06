@@ -36,6 +36,7 @@ import {
   IncrementalTsiWtState,
   type OscSnapshot,
 } from '../indicators/tsiWaveTrendEngine.ts';
+import { evaluateLayaReversal } from '../indicators/layaReversalEngine.ts';
 import {
   getPersistedBlueprints,
   getPersistedHtfBlueprints,
@@ -137,6 +138,12 @@ interface ScoredCandidate {
   mtfScore?: number;
   setupTier?: HtfSetupType | 'ALIGNED';
   strictTrigger: boolean;
+  layaConfidence?: number;
+  layaFollowThrough?: number;
+  layaTrapRisk?: number;
+  layaRoute?: 'auto' | 'review';
+  layaPredictionSetSize?: number;
+  layaRegimeLabel?: string;
   ctfWt1: number;
   ctfWtBars: number;
   ctfTsi: number;
@@ -419,6 +426,75 @@ function scoreHtfCandidate(
   };
 }
 
+/**
+ * Independent Laya Intel EOD scoring on signal frame D[t-1].
+ * Causally evaluates evaluateLayaReversal() using 1D, 1W, and silent 1M (zero lookahead to D[t]).
+ * Strictly keeps only non-abstained (!abstain && route === 'auto') macro-weighted setups.
+ */
+function scoreLayaCandidate(
+  sym: string,
+  prevSig: DailyEvalFrame | null,
+  sig: DailyEvalFrame,
+  out: DailyEvalFrame,
+  provenHtfBlueprints: HtfSetupBlueprint[]
+): { candidate: ScoredCandidate | null; abstained: boolean } {
+  const rawMovePct = sig.close > 0 ? ((out.close - sig.close) / sig.close) * 100 : 0;
+  if (!Number.isFinite(rawMovePct) || Math.abs(rawMovePct) > 22) {
+    return { candidate: null, abstained: true };
+  }
+
+  const priorDailyMovePct =
+    prevSig && prevSig.close > 0 ? ((sig.close - prevSig.close) / prevSig.close) * 100 : 0;
+
+  const decision = evaluateLayaReversal({
+    ctf: '1D',
+    snaps: {
+      '1D': sig.snap1D,
+      '1W': sig.snap1W,
+      '1M': sig.snap1M,
+    },
+    has1M: sig.has1M,
+    dailyMovePct: priorDailyMovePct,
+    strictLatestFresh: true,
+    provenHtfBlueprints,
+  });
+
+  if (decision.abstain || decision.unbound || decision.route !== 'auto' || !decision.direction) {
+    return { candidate: null, abstained: true };
+  }
+
+  const isBull = decision.direction === 'BULL';
+  const directionalPnl = isBull ? rawMovePct : -rawMovePct;
+  const actualOutcome = isBull ? rawMovePct > 0 : rawMovePct < 0;
+
+  return {
+    abstained: false,
+    candidate: {
+      symbol: sym,
+      direction: decision.direction,
+      signalScore: decision.layaScore,
+      mtfScore: decision.mtfScore,
+      strictTrigger: true,
+      layaConfidence: decision.answerConfidence,
+      layaFollowThrough: decision.followThroughProb,
+      layaTrapRisk: decision.trapRisk,
+      layaRoute: decision.route,
+      layaPredictionSetSize: decision.predictionSet.length,
+      layaRegimeLabel: decision.regimeLabel,
+      ctfWt1: r2(sig.snap1D.wt1),
+      ctfWtBars: sig.snap1D.wtBars,
+      ctfTsi: r2(sig.snap1D.scaledTsi),
+      htfWt1: r2(sig.snap1W.wt1),
+      htfTsi: r2(sig.snap1W.scaledTsi),
+      entryClose: r2(sig.close),
+      outcomeClose: r2(out.close),
+      pnlPercent: r2(rawMovePct),
+      directionalPnl: r2(directionalPnl),
+      actualOutcome,
+    },
+  };
+}
+
 export async function getLiveAlertsAudit(params: {
   source: LiveAlertSource;
   watchlist: WatchlistKey;
@@ -426,11 +502,12 @@ export async function getLiveAlertsAudit(params: {
   forceRefresh?: boolean;
   maxSymbols?: number;
 }): Promise<LiveAlertsAuditPayload> {
-  const source: LiveAlertSource = params.source === 'htf' ? 'htf' : 'explorer';
-  const setupFilter: HtfSetupFilter = params.setupFilter ?? 'ALL';
+  const source: LiveAlertSource =
+    params.source === 'htf' ? 'htf' : params.source === 'laya' ? 'laya' : 'explorer';
+  const setupFilter: HtfSetupFilter = source === 'htf' ? (params.setupFilter ?? 'ALL') : 'ALL';
 
   const latestRunId =
-    source === 'htf'
+    source === 'htf' || source === 'laya'
       ? getPersistedHtfBlueprints('1D', params.watchlist).runId ??
         getPersistedHtfBlueprints('1D').runId ??
         'none'
@@ -480,9 +557,11 @@ async function computeLiveAlertsAudit(params: {
 
   const allSymbols = getWatchlistSymbols(params.watchlist);
   const defaultCap =
-    params.watchlist === 'nifty50' || params.watchlist === 'personal'
+    params.source === 'laya' && params.watchlist === 'fno'
       ? allSymbols.length
-      : Math.min(allSymbols.length, 110);
+      : params.watchlist === 'nifty50' || params.watchlist === 'personal'
+        ? allSymbols.length
+        : Math.min(allSymbols.length, 110);
   const scanLimit =
     params.maxSymbols && params.maxSymbols > 0
       ? Math.min(allSymbols.length, params.maxSymbols)
@@ -491,7 +570,7 @@ async function computeLiveAlertsAudit(params: {
 
   // Load strictly proven blueprints for the selected engine ONLY (completely independent!)
   const provenHtf: HtfSetupBlueprint[] =
-    params.source === 'htf'
+    params.source === 'htf' || params.source === 'laya'
       ? (
           getPersistedHtfBlueprints('1D', params.watchlist).blueprints.length > 0
             ? getPersistedHtfBlueprints('1D', params.watchlist).blueprints
@@ -500,7 +579,7 @@ async function computeLiveAlertsAudit(params: {
           (bp) =>
             bp.totalSamples >= PROVEN_MIN_SAMPLES &&
             bp.oosSamples >= PROVEN_MIN_OOS_SAMPLES &&
-            (params.setupFilter === 'ALL' || bp.setupType === params.setupFilter)
+            (params.source === 'laya' || params.setupFilter === 'ALL' || bp.setupType === params.setupFilter)
         )
       : [];
 
@@ -517,12 +596,13 @@ async function computeLiveAlertsAudit(params: {
         )
       : [];
 
-  const provenRuleCount = params.source === 'htf' ? provenHtf.length : provenExplorer.length;
+  const provenRuleCount =
+    params.source === 'htf' || params.source === 'laya' ? provenHtf.length : provenExplorer.length;
 
-  // Hydrate daily + weekly (+ monthly for HTF) series cleanly from SQLite / Yahoo
+  // Hydrate daily + weekly (+ monthly for HTF & Laya) series cleanly from SQLite / Yahoo
   const seriesList: SymbolAuditSeries[] = [];
   let cursor = 0;
-  const workers = Array.from({ length: Math.min(6, Math.max(1, symbols.length)) }, async () => {
+  const workers = Array.from({ length: Math.min(8, Math.max(1, symbols.length)) }, async () => {
     while (cursor < symbols.length) {
       const idx = cursor++;
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -539,7 +619,7 @@ async function computeLiveAlertsAudit(params: {
           weekly = getStoredCandles(sym, '1W');
         }
         let monthly: Candle[] = [];
-        if (params.source === 'htf') {
+        if (params.source === 'htf' || params.source === 'laya') {
           monthly = getStoredCandles(sym, '1M');
           if (monthly.length < 52) {
             await fetchAndPersistCandles(sym, '1M', false).catch(() => null);
@@ -573,6 +653,7 @@ async function computeLiveAlertsAudit(params: {
   const entries: LiveAuditDayEntry[] = [];
   const totalDates = sortedDates.length;
   const startIdx = Math.max(1, totalDates - TARGET_AUDIT_DAYS);
+  let totalAbstained = 0;
 
   for (let di = totalDates - 1; di >= startIdx; di--) {
     const outcomeDate = sortedDates[di];
@@ -587,13 +668,20 @@ async function computeLiveAlertsAudit(params: {
       if (sigIdx === undefined || outIdx === undefined || outIdx <= sigIdx) continue;
       if (sigIdx < 45) continue;
 
+      const prevSigFrame = sigIdx > 0 ? s.frames[sigIdx - 1] : null;
       const sigFrame = s.frames[sigIdx];
       const outFrame = s.frames[outIdx];
 
-      const scored =
-        params.source === 'htf'
-          ? scoreHtfCandidate(s.symbol, sigFrame, outFrame, params.setupFilter, provenHtf)
-          : scoreExplorerCandidate(s.symbol, sigFrame, outFrame, provenExplorer);
+      let scored: ScoredCandidate | null = null;
+      if (params.source === 'laya') {
+        const res = scoreLayaCandidate(s.symbol, prevSigFrame, sigFrame, outFrame, provenHtf);
+        if (res.abstained) totalAbstained++;
+        scored = res.candidate;
+      } else if (params.source === 'htf') {
+        scored = scoreHtfCandidate(s.symbol, sigFrame, outFrame, params.setupFilter, provenHtf);
+      } else {
+        scored = scoreExplorerCandidate(s.symbol, sigFrame, outFrame, provenExplorer);
+      }
 
       if (!scored) continue;
       if (scored.direction === 'BULL') bullCands.push(scored);
@@ -605,6 +693,9 @@ async function computeLiveAlertsAudit(params: {
         .sort((a, b) => {
           if (a.strictTrigger !== b.strictTrigger) return a.strictTrigger ? -1 : 1;
           if (b.signalScore !== a.signalScore) return b.signalScore - a.signalScore;
+          if ((b.layaConfidence ?? 0) !== (a.layaConfidence ?? 0)) {
+            return (b.layaConfidence ?? 0) - (a.layaConfidence ?? 0);
+          }
           return a.ctfWtBars - b.ctfWtBars;
         })
         .slice(0, PICKS_PER_SIDE)
@@ -616,6 +707,12 @@ async function computeLiveAlertsAudit(params: {
           mtfScore: c.mtfScore,
           setupTier: c.setupTier,
           strictTrigger: c.strictTrigger,
+          layaConfidence: c.layaConfidence,
+          layaFollowThrough: c.layaFollowThrough,
+          layaTrapRisk: c.layaTrapRisk,
+          layaRoute: c.layaRoute,
+          layaPredictionSetSize: c.layaPredictionSetSize,
+          layaRegimeLabel: c.layaRegimeLabel,
           ctfWt1: c.ctfWt1,
           ctfWtBars: c.ctfWtBars,
           ctfTsi: c.ctfTsi,
@@ -631,7 +728,7 @@ async function computeLiveAlertsAudit(params: {
     const bullishPicks = rankSide(bullCands);
     const bearishPicks = rankSide(bearCands);
 
-    if (bullishPicks.length > 0 || bearishPicks.length > 0) {
+    if (bullishPicks.length > 0 || bearishPicks.length > 0 || params.source === 'laya') {
       entries.push({
         date: outcomeDate,
         signalDate,
@@ -650,6 +747,7 @@ async function computeLiveAlertsAudit(params: {
     symbolsAudited: seriesList.length,
     daysAudited: entries.length,
     provenRuleCount,
+    abstainedCount: params.source === 'laya' ? totalAbstained : undefined,
     entries,
   };
 }
