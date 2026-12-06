@@ -15,6 +15,7 @@ import type {
   WatchlistKey,
 } from './src/types/lab.ts';
 import { scanLiveReversalAlerts } from './server/alerts/liveAlertEngine.ts';
+import { getLiveAlertsAudit } from './server/alerts/liveAuditEngine.ts';
 import {
   getCachedOrPersistedHtfBacktest,
   getHtfBacktestProgress,
@@ -391,6 +392,30 @@ async function createServer() {
       res.json(payload);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Live alert scan failed' });
+    }
+  });
+
+  app.get('/api/alerts/audit', async (req, res) => {
+    try {
+      const rawSource = String(req.query.source ?? 'explorer').trim().toLowerCase();
+      const source: LiveAlertSource = rawSource === 'htf' ? 'htf' : 'explorer';
+      const watchlist = parseWatchlist(req.query.watchlist, 'fno');
+      const setupFilter = req.query.setupFilter ? parseSetupFilter(req.query.setupFilter, 'ALL') : 'ALL';
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+      const maxSymbols = req.query.maxSymbols
+        ? Math.max(5, Math.min(250, Number(req.query.maxSymbols)))
+        : undefined;
+
+      const payload = await getLiveAlertsAudit({
+        source,
+        watchlist,
+        setupFilter,
+        forceRefresh,
+        maxSymbols,
+      });
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '30-day audit failed' });
     }
   });
 

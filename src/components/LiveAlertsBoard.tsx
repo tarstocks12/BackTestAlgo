@@ -19,6 +19,7 @@ import type {
   SignalDirection,
   WatchlistKey,
 } from '../types/lab';
+import { LiveAlertsAuditSection } from './LiveAlertsAuditSection';
 import { MtfStackStrip } from './MtfStackStrip';
 import { TvLink } from './TvLink';
 
@@ -658,6 +659,14 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
             bearAlerts
           )}
       </div>
+
+      {/* Independent Per-Mode Previous 30 Days Performance & Prediction Disconnect Streaks */}
+      <LiveAlertsAuditSection
+        source={source}
+        watchlist={watchlist}
+        setupFilter={isHtfMode ? setupTypeFilter : 'ALL'}
+        onOpenChart={onOpenChart}
+      />
     </div>
   );
 }

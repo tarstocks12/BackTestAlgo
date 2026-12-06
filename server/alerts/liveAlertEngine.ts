@@ -25,11 +25,13 @@ import {
   getHtfRequiredTfs,
   PROVEN_MIN_OOS_SAMPLES,
   PROVEN_MIN_SAMPLES,
+  runHtfBacktest,
 } from '../backtest/htfBacktestEngine.ts';
 import {
   evaluateLiveExplorerForSymbol,
   EXPLORER_MIN_OOS_SAMPLES,
   EXPLORER_MIN_SAMPLES,
+  runReversalBacktest,
 } from '../backtest/reversalBacktestEngine.ts';
 import {
   getPersistedBlueprints,
@@ -38,6 +40,48 @@ import {
 } from '../storage/candleStore.ts';
 
 const liveCache = new Map<string, { payload: LiveAlertsPayload; scannedAt: number }>();
+const bootstrapInFlight = new Map<LiveAlertSource, Promise<void>>();
+
+async function ensureProvenBlueprintsReady(source: LiveAlertSource): Promise<void> {
+  const existing = bootstrapInFlight.get(source);
+  if (existing) return existing;
+
+  const job = (async () => {
+    if (source === 'explorer') {
+      const persisted = filterProvenExplorer(getPersistedBlueprints().blueprints);
+      if (persisted.length > 0) return;
+      await runReversalBacktest({
+        watchlist: 'fno',
+        timeframe: '1D',
+        lookbackDays: 1825,
+        entryMode: 'next_open',
+        costBps: 15,
+        maxSymbols: 45,
+      });
+    } else {
+      const persisted = filterProvenHtf(getPersistedHtfBlueprints().blueprints, 'ALL');
+      if (persisted.length > 0) return;
+      await runHtfBacktest({
+        watchlist: 'fno',
+        timeframe: '1D',
+        setupFilter: 'ALL',
+        lookbackDays: 1825,
+        entryMode: 'next_open',
+        costBps: 15,
+        maxSymbols: 45,
+      });
+    }
+  })()
+    .catch((err) => {
+      console.error(`[LiveAlerts] Auto-bootstrap ${source} backtest failed:`, err);
+    })
+    .finally(() => {
+      bootstrapInFlight.delete(source);
+    });
+
+  bootstrapInFlight.set(source, job);
+  return job;
+}
 
 function filterProvenHtf(bps: HtfSetupBlueprint[], setupFilter: HtfSetupFilter): HtfSetupBlueprint[] {
   return bps.filter(
@@ -74,6 +118,10 @@ export async function scanLiveReversalAlerts(params: {
   const tfs: ScanTf[] = params.timeframes.length ? params.timeframes : ['5m', '60m', '1D', '1W'];
   const setupFilter: HtfSetupFilter = params.setupFilter ?? 'ALL';
   const capKey = params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default';
+
+  // Ensure real proven historical rules (N >= 20 && OOS >= 6) exist in SQLite on cold starts
+  await ensureProvenBlueprintsReady(source);
+
   const latestRunSig = tfs
     .map((tf) =>
       source === 'htf'
@@ -240,7 +288,9 @@ export async function scanLiveReversalAlerts(params: {
       bearAlerts: rankHtfAlerts(bearAlerts),
     };
 
-    liveCache.set(cacheKey, { payload, scannedAt: Date.now() });
+    if (effectiveRuleCount > 0) {
+      liveCache.set(cacheKey, { payload, scannedAt: Date.now() });
+    }
     return payload;
   }
 
@@ -358,6 +408,8 @@ export async function scanLiveReversalAlerts(params: {
     bearAlerts: rankExplorerAlerts(bearAlerts),
   };
 
-  liveCache.set(cacheKey, { payload, scannedAt: Date.now() });
+  if (effectiveRuleCount > 0) {
+    liveCache.set(cacheKey, { payload, scannedAt: Date.now() });
+  }
   return payload;
 }

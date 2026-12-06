@@ -4,7 +4,7 @@ import {
   NIFTY500_WATCHLIST,
   PERSONAL_WATCHLIST_143,
   normalizeCanonicalSymbol,
-} from '../../src/data/watchlists.ts';
+} from './watchlists.ts';
 import type { Candle, CandleTf, WatchlistKey } from '../../src/types/lab.ts';
 
 export const IST_OFFSET_SEC = 19800; // UTC+5:30

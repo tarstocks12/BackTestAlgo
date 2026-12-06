@@ -1,0 +1,655 @@
+import type {
+  Candle,
+  CandleTf,
+  HtfSetupBlueprint,
+  HtfSetupFilter,
+  HtfSetupType,
+  LiveAlertsAuditPayload,
+  LiveAlertSource,
+  LiveAuditDayEntry,
+  LiveAuditPickRecord,
+  SetupBlueprint,
+  SignalDirection,
+  TsiWtBar,
+  WatchlistKey,
+} from '../../src/types/lab.ts';
+import { fetchAndPersistCandles } from '../brokers/brokerManager.ts';
+import { ensureAllNseSymbols, getWatchlistSymbols } from '../brokers/nseSession.ts';
+import {
+  computeCascadingMtfScore,
+  evaluateHtfTriggerDetailed,
+  isBlockedByMacroExhaustion,
+  PROVEN_MIN_OOS_SAMPLES,
+  PROVEN_MIN_SAMPLES,
+  scoreHtfBlueprintMatch,
+} from '../backtest/htfBacktestEngine.ts';
+import {
+  evaluatePureReversalTrigger,
+  EXPLORER_MIN_OOS_SAMPLES,
+  EXPLORER_MIN_SAMPLES,
+  scoreExplorerBlueprintMatch,
+} from '../backtest/reversalBacktestEngine.ts';
+import {
+  CausalHtfTracker,
+  classifyOscZone,
+  computePureOscillatorSeries,
+  IncrementalTsiWtState,
+  type OscSnapshot,
+} from '../indicators/tsiWaveTrendEngine.ts';
+import {
+  getPersistedBlueprints,
+  getPersistedHtfBlueprints,
+  getStoredCandles,
+} from '../storage/candleStore.ts';
+
+const AUDIT_TTL_MS = 15 * 60 * 1000; // 15 minutes per (source, watchlist, setupFilter)
+const TARGET_AUDIT_DAYS = 30;
+const PICKS_PER_SIDE = 20;
+
+interface CachedAudit {
+  payload: LiveAlertsAuditPayload;
+  computedAt: number;
+}
+
+const auditCache = new Map<string, CachedAudit>();
+const auditInFlight = new Map<string, Promise<LiveAlertsAuditPayload>>();
+
+function r2(n: number): number {
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function toIstDateKey(unixSec: number): string {
+  return new Date(unixSec * 1000).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+interface DailyEvalFrame {
+  dateKey: string;
+  close: number;
+  bar: TsiWtBar | null;
+  snap1D: OscSnapshot;
+  snap1W: OscSnapshot;
+  snap1M: OscSnapshot | null;
+  has1M: boolean;
+}
+
+interface SymbolAuditSeries {
+  symbol: string;
+  frames: DailyEvalFrame[];
+  indexByDate: Map<string, number>;
+}
+
+function buildSymbolAuditSeries(
+  symbol: string,
+  daily: Candle[],
+  weekly: Candle[],
+  monthly: Candle[]
+): SymbolAuditSeries | null {
+  if (daily.length < 75 || weekly.length < 40) return null;
+
+  const oscBars = computePureOscillatorSeries({
+    ctf: '1D',
+    ctfCandles: daily,
+    htf1Candles: weekly,
+  });
+  const oscByTime = new Map<number, TsiWtBar>();
+  for (const b of oscBars) {
+    oscByTime.set(b.time, b);
+  }
+
+  const state1D = new IncrementalTsiWtState();
+  const tracker1W = new CausalHtfTracker('1W', weekly);
+  const has1M = monthly.length >= 52;
+  const tracker1M = has1M ? new CausalHtfTracker('1M', monthly) : null;
+
+  const frames: DailyEvalFrame[] = [];
+  const indexByDate = new Map<string, number>();
+
+  for (let i = 0; i < daily.length; i++) {
+    const c = daily[i];
+    const snap1D = state1D.commitBar(c);
+    const snap1W = tracker1W.step(c);
+    const snap1M = tracker1M ? tracker1M.step(c) : null;
+    const dateKey = toIstDateKey(c.time);
+
+    frames.push({
+      dateKey,
+      close: c.close,
+      bar: oscByTime.get(c.time) ?? null,
+      snap1D,
+      snap1W,
+      snap1M,
+      has1M,
+    });
+    indexByDate.set(dateKey, i);
+  }
+
+  return { symbol, frames, indexByDate };
+}
+
+interface ScoredCandidate {
+  symbol: string;
+  direction: SignalDirection;
+  signalScore: number;
+  mtfScore?: number;
+  setupTier?: HtfSetupType | 'ALIGNED';
+  strictTrigger: boolean;
+  ctfWt1: number;
+  ctfWtBars: number;
+  ctfTsi: number;
+  htfWt1: number;
+  htfTsi: number;
+  entryClose: number;
+  outcomeClose: number;
+  pnlPercent: number;
+  directionalPnl: number;
+  actualOutcome: boolean;
+}
+
+/**
+ * Independent Backtest Explorer EOD scoring on signal frame D[t-1].
+ * Strictly uses Explorer's pure CTF (1D) + HTF1 (1W) EMA WaveTrend & Normalized TSI math,
+ * hard +/-35 macro exhaustion guard, and Explorer's proven rules (N >= 20, OOS >= 6).
+ */
+function scoreExplorerCandidate(
+  sym: string,
+  sig: DailyEvalFrame,
+  out: DailyEvalFrame,
+  provenBlueprints: SetupBlueprint[]
+): ScoredCandidate | null {
+  const bar = sig.bar;
+  if (!bar) return null;
+  const rawMovePct = sig.close > 0 ? ((out.close - sig.close) / sig.close) * 100 : 0;
+  // Corporate action / unadjusted split guard
+  if (!Number.isFinite(rawMovePct) || Math.abs(rawMovePct) > 22) return null;
+
+  // Unambiguous single direction from pure CTF WaveTrend regime
+  if (bar.wtRegime === 'NEUTRAL') return null;
+  const direction: SignalDirection = bar.wtRegime;
+  const isBull = direction === 'BULL';
+
+  // Hard +/-35 macro exhaustion guard on 1D & 1W WT/TSI
+  if (
+    isBull &&
+    (bar.wt1 > 35 || bar.scaledTsi > 35 || bar.htfWt1 > 35 || bar.htfTsi > 35)
+  ) {
+    return null;
+  }
+  if (
+    !isBull &&
+    (bar.wt1 < -35 || bar.scaledTsi < -35 || bar.htfWt1 < -35 || bar.htfTsi < -35)
+  ) {
+    return null;
+  }
+
+  const strictDir = evaluatePureReversalTrigger(bar);
+  const strictTrigger = strictDir === direction;
+
+  // Score pure Explorer oscillator reversal conviction (0-100)
+  let score = 35;
+
+  // 1. Freshness of CTF WT cross (1-3b strongest, decays smoothly)
+  if (bar.ctfWtBars >= 1 && bar.ctfWtBars <= 3) score += 22;
+  else if (bar.ctfWtBars <= 6) score += 14;
+  else if (bar.ctfWtBars <= 10) score += 7;
+
+  // 2. Reversal zone depth (oversold rebound for Bull, overbought roll for Bear)
+  if (isBull) {
+    if (bar.wt1 <= -35) score += 18;
+    else if (bar.wt1 <= -15) score += 14;
+    else if (bar.wt1 <= 5) score += 8;
+    else score += 2;
+  } else {
+    if (bar.wt1 >= 35) score += 18;
+    else if (bar.wt1 >= 15) score += 14;
+    else if (bar.wt1 >= -5) score += 8;
+    else score += 2;
+  }
+
+  // 3. CTF TSI confirmation / narrowing
+  if (bar.tsiRegime === direction) {
+    score += bar.ctfTsiBars <= 5 ? 11 : 6;
+  }
+
+  // 4. HTF1 (1W) oscillator support without exhaustion
+  if (bar.htfWtRegime === direction) score += 7;
+  if (bar.htfTsiRegime === direction) score += 5;
+
+  // 5. Proven Explorer blueprint empirical boost (strictly N >= 20 && OOS >= 6)
+  if (provenBlueprints.length > 0) {
+    let bestSim = 0;
+    let bestBp: SetupBlueprint | null = null;
+    for (const bp of provenBlueprints) {
+      if (bp.direction !== direction) continue;
+      const sim = scoreExplorerBlueprintMatch(bp, bar);
+      if (sim > bestSim) {
+        bestSim = sim;
+        bestBp = bp;
+      }
+    }
+    if (bestBp && bestSim >= 0.45) {
+      score += Math.round((bestBp.score / 100) * 14 * bestSim);
+    }
+  }
+
+  if (strictTrigger) score += 12;
+
+  const finalScore = Math.round(clamp(score, 10, 99));
+  const directionalPnl = isBull ? rawMovePct : -rawMovePct;
+  const actualOutcome = isBull ? rawMovePct > 0 : rawMovePct < 0;
+
+  return {
+    symbol: sym,
+    direction,
+    signalScore: finalScore,
+    strictTrigger,
+    ctfWt1: r2(bar.wt1),
+    ctfWtBars: bar.ctfWtBars,
+    ctfTsi: r2(bar.scaledTsi),
+    htfWt1: r2(bar.htfWt1),
+    htfTsi: r2(bar.htfTsi),
+    entryClose: r2(sig.close),
+    outcomeClose: r2(out.close),
+    pnlPercent: r2(rawMovePct),
+    directionalPnl: r2(directionalPnl),
+    actualOutcome,
+  };
+}
+
+/**
+ * Independent HTF Backtest EOD scoring on signal frame D[t-1].
+ * Strictly uses HTF Backtest's cascading 1M -> 1W -> 1D MTF alignment,
+ * 3-tier classification (PULLBACK / INFLECTION), hard +/-35 macro exhaustion guard,
+ * and HTF Backtest's proven rules (N >= 20, OOS >= 6).
+ */
+function scoreHtfCandidate(
+  sym: string,
+  sig: DailyEvalFrame,
+  out: DailyEvalFrame,
+  setupFilter: HtfSetupFilter,
+  provenBlueprints: HtfSetupBlueprint[]
+): ScoredCandidate | null {
+  const rawMovePct = sig.close > 0 ? ((out.close - sig.close) / sig.close) * 100 : 0;
+  if (!Number.isFinite(rawMovePct) || Math.abs(rawMovePct) > 22) return null;
+
+  const snaps: Partial<Record<CandleTf, OscSnapshot | null>> = {
+    '1D': sig.snap1D,
+    '1W': sig.snap1W,
+    '1M': sig.snap1M,
+  };
+
+  // 1. Check strict HTF causal trigger first
+  const trigDetail = evaluateHtfTriggerDetailed({
+    ctf: '1D',
+    snaps,
+    has1M: sig.has1M,
+    strictLive: true,
+  });
+
+  if (trigDetail.blockedByExhaustion) return null;
+
+  let direction: SignalDirection;
+  let setupTier: HtfSetupType;
+  let strictTrigger = false;
+
+  if (
+    trigDetail.trigger &&
+    (setupFilter === 'ALL' || trigDetail.trigger.setupType === setupFilter)
+  ) {
+    direction = trigDetail.trigger.direction;
+    setupTier = trigDetail.trigger.setupType;
+    strictTrigger = true;
+  } else {
+    // Macro-aligned HTF candidate (strictly obeying +/-35 macro exhaustion guard)
+    if (sig.snap1D.wtRegime === 'NEUTRAL') return null;
+    const dir1D: SignalDirection = sig.snap1D.wtRegime;
+    const dir1W = sig.snap1W.tsiRegime;
+
+    // Require macro-to-daily coherence or deep inflection zone
+    const isBullDeepInflection =
+      dir1D === 'BULL' &&
+      (sig.snap1W.wt1 < -30 || sig.snap1W.scaledTsi < -20) &&
+      sig.snap1D.wt1 <= -10;
+    const isBearDeepInflection =
+      dir1D === 'BEAR' &&
+      (sig.snap1W.wt1 > 30 || sig.snap1W.scaledTsi > 20) &&
+      sig.snap1D.wt1 >= 10;
+
+    if (dir1W !== 'NEUTRAL' && dir1W === dir1D) {
+      direction = dir1W;
+      setupTier = 'PULLBACK';
+    } else if (isBullDeepInflection) {
+      direction = 'BULL';
+      setupTier = 'INFLECTION';
+    } else if (isBearDeepInflection) {
+      direction = 'BEAR';
+      setupTier = 'INFLECTION';
+    } else {
+      return null;
+    }
+
+    if (setupFilter !== 'ALL' && setupFilter !== 'EARLY_TURN_1H' && setupTier !== setupFilter) {
+      return null;
+    }
+
+    // Hard +/-35 macro exhaustion guard
+    if (
+      isBlockedByMacroExhaustion({
+        ctf: '1D',
+        direction,
+        setupType: setupTier,
+        s1W: sig.snap1W,
+        s1D: sig.snap1D,
+        s1H: null,
+        s1M: sig.has1M ? sig.snap1M : null,
+        strictLive: true,
+      })
+    ) {
+      return null;
+    }
+  }
+
+  const mtfScore = computeCascadingMtfScore({
+    ctf: '1D',
+    direction,
+    setupType: setupTier,
+    snaps,
+    has1M: sig.has1M,
+  });
+
+  // Match against strictly proven HTF blueprints (N >= 20 && OOS >= 6)
+  const ctfWtZone = classifyOscZone(sig.snap1D.wt1);
+  const htf1WtZone = classifyOscZone(sig.snap1W.wt1);
+  const htf1TsiZone = classifyOscZone(sig.snap1W.scaledTsi);
+
+  let empiricalBoost = 55;
+  if (provenBlueprints.length > 0) {
+    let bestMatchScore = 0;
+    let bestBp: HtfSetupBlueprint | null = null;
+    for (const bp of provenBlueprints) {
+      if (bp.direction !== direction) continue;
+      if (bp.setupType !== setupTier) continue;
+      const matchScore = scoreHtfBlueprintMatch(bp, {
+        ctfWtZone,
+        ctfWtBars: sig.snap1D.wtBars,
+        ctfTsiRegime: sig.snap1D.tsiRegime,
+        htfWtZone: htf1WtZone,
+        htfWtRegime: sig.snap1W.wtRegime,
+        htfTsiZone: htf1TsiZone,
+        htfTsiRegime: sig.snap1W.tsiRegime,
+      });
+      if (matchScore > bestMatchScore) {
+        bestMatchScore = matchScore;
+        bestBp = bp;
+      }
+    }
+    if (bestBp && bestMatchScore >= 40) {
+      empiricalBoost = bestBp.empiricalScore;
+    }
+  }
+
+  const totalScore = Math.round(
+    clamp(0.55 * mtfScore + 0.35 * empiricalBoost + (strictTrigger ? 14 : 0), 10, 99)
+  );
+
+  const isBull = direction === 'BULL';
+  const directionalPnl = isBull ? rawMovePct : -rawMovePct;
+  const actualOutcome = isBull ? rawMovePct > 0 : rawMovePct < 0;
+
+  return {
+    symbol: sym,
+    direction,
+    signalScore: totalScore,
+    mtfScore: Math.round(mtfScore),
+    setupTier,
+    strictTrigger,
+    ctfWt1: r2(sig.snap1D.wt1),
+    ctfWtBars: sig.snap1D.wtBars,
+    ctfTsi: r2(sig.snap1D.scaledTsi),
+    htfWt1: r2(sig.snap1W.wt1),
+    htfTsi: r2(sig.snap1W.scaledTsi),
+    entryClose: r2(sig.close),
+    outcomeClose: r2(out.close),
+    pnlPercent: r2(rawMovePct),
+    directionalPnl: r2(directionalPnl),
+    actualOutcome,
+  };
+}
+
+export async function getLiveAlertsAudit(params: {
+  source: LiveAlertSource;
+  watchlist: WatchlistKey;
+  setupFilter?: HtfSetupFilter;
+  forceRefresh?: boolean;
+  maxSymbols?: number;
+}): Promise<LiveAlertsAuditPayload> {
+  const source: LiveAlertSource = params.source === 'htf' ? 'htf' : 'explorer';
+  const setupFilter: HtfSetupFilter = params.setupFilter ?? 'ALL';
+
+  const latestRunId =
+    source === 'htf'
+      ? getPersistedHtfBlueprints('1D', params.watchlist).runId ??
+        getPersistedHtfBlueprints('1D').runId ??
+        'none'
+      : getPersistedBlueprints('1D').runId ?? getPersistedBlueprints().runId ?? 'none';
+
+  const capKey = params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default';
+  const cacheKey = `${source}|${params.watchlist}|${setupFilter}|${capKey}|${latestRunId}`;
+
+  if (!params.forceRefresh) {
+    const cached = auditCache.get(cacheKey);
+    if (cached && Date.now() - cached.computedAt < AUDIT_TTL_MS) {
+      return cached.payload;
+    }
+    const existing = auditInFlight.get(cacheKey);
+    if (existing) return existing;
+  }
+
+  const job = computeLiveAlertsAudit({
+    source,
+    watchlist: params.watchlist,
+    setupFilter,
+    forceRefresh: Boolean(params.forceRefresh),
+    maxSymbols: params.maxSymbols,
+  })
+    .then((payload) => {
+      auditCache.set(cacheKey, { payload, computedAt: Date.now() });
+      return payload;
+    })
+    .finally(() => {
+      auditInFlight.delete(cacheKey);
+    });
+
+  auditInFlight.set(cacheKey, job);
+  return job;
+}
+
+async function computeLiveAlertsAudit(params: {
+  source: LiveAlertSource;
+  watchlist: WatchlistKey;
+  setupFilter: HtfSetupFilter;
+  forceRefresh: boolean;
+  maxSymbols?: number;
+}): Promise<LiveAlertsAuditPayload> {
+  if (params.watchlist === 'all') {
+    await ensureAllNseSymbols();
+  }
+
+  const allSymbols = getWatchlistSymbols(params.watchlist);
+  const defaultCap =
+    params.watchlist === 'nifty50' || params.watchlist === 'personal'
+      ? allSymbols.length
+      : Math.min(allSymbols.length, 110);
+  const scanLimit =
+    params.maxSymbols && params.maxSymbols > 0
+      ? Math.min(allSymbols.length, params.maxSymbols)
+      : defaultCap;
+  const symbols = allSymbols.slice(0, scanLimit);
+
+  // Load strictly proven blueprints for the selected engine ONLY (completely independent!)
+  const provenHtf: HtfSetupBlueprint[] =
+    params.source === 'htf'
+      ? (
+          getPersistedHtfBlueprints('1D', params.watchlist).blueprints.length > 0
+            ? getPersistedHtfBlueprints('1D', params.watchlist).blueprints
+            : getPersistedHtfBlueprints('1D').blueprints
+        ).filter(
+          (bp) =>
+            bp.totalSamples >= PROVEN_MIN_SAMPLES &&
+            bp.oosSamples >= PROVEN_MIN_OOS_SAMPLES &&
+            (params.setupFilter === 'ALL' || bp.setupType === params.setupFilter)
+        )
+      : [];
+
+  const provenExplorer: SetupBlueprint[] =
+    params.source === 'explorer'
+      ? (
+          getPersistedBlueprints('1D').blueprints.length > 0
+            ? getPersistedBlueprints('1D').blueprints
+            : getPersistedBlueprints().blueprints
+        ).filter(
+          (bp) =>
+            bp.totalSamples >= EXPLORER_MIN_SAMPLES &&
+            bp.oosSamples >= EXPLORER_MIN_OOS_SAMPLES
+        )
+      : [];
+
+  const provenRuleCount = params.source === 'htf' ? provenHtf.length : provenExplorer.length;
+
+  // Hydrate daily + weekly (+ monthly for HTF) series cleanly from SQLite / Yahoo
+  const seriesList: SymbolAuditSeries[] = [];
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(6, Math.max(1, symbols.length)) }, async () => {
+    while (cursor < symbols.length) {
+      const idx = cursor++;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const sym = symbols[idx];
+      try {
+        let daily = getStoredCandles(sym, '1D');
+        if (daily.length < 100 || params.forceRefresh) {
+          await fetchAndPersistCandles(sym, '1D', params.forceRefresh).catch(() => null);
+          daily = getStoredCandles(sym, '1D');
+        }
+        let weekly = getStoredCandles(sym, '1W');
+        if (weekly.length < 45) {
+          await fetchAndPersistCandles(sym, '1W', false).catch(() => null);
+          weekly = getStoredCandles(sym, '1W');
+        }
+        let monthly: Candle[] = [];
+        if (params.source === 'htf') {
+          monthly = getStoredCandles(sym, '1M');
+          if (monthly.length < 52) {
+            await fetchAndPersistCandles(sym, '1M', false).catch(() => null);
+            monthly = getStoredCandles(sym, '1M');
+          }
+        }
+        const built = buildSymbolAuditSeries(sym, daily, weekly, monthly);
+        if (built) seriesList.push(built);
+      } catch {
+        // skip symbol errors
+      }
+    }
+  });
+
+  await Promise.all(workers);
+
+  // Discover canonical closed NSE trading calendar (dates present across >= 40% of audited symbols)
+  const dateCounts = new Map<string, number>();
+  for (const s of seriesList) {
+    for (const d of s.indexByDate.keys()) {
+      dateCounts.set(d, (dateCounts.get(d) ?? 0) + 1);
+    }
+  }
+  const minCoverage = Math.max(3, Math.floor(seriesList.length * 0.4));
+  const sortedDates = Array.from(dateCounts.entries())
+    .filter(([, count]) => count >= minCoverage)
+    .map(([d]) => d)
+    .sort((a, b) => a.localeCompare(b));
+
+  // Walk-forward over the previous 30 closed outcome trading sessions
+  const entries: LiveAuditDayEntry[] = [];
+  const totalDates = sortedDates.length;
+  const startIdx = Math.max(1, totalDates - TARGET_AUDIT_DAYS);
+
+  for (let di = totalDates - 1; di >= startIdx; di--) {
+    const outcomeDate = sortedDates[di];
+    const signalDate = sortedDates[di - 1];
+
+    const bullCands: ScoredCandidate[] = [];
+    const bearCands: ScoredCandidate[] = [];
+
+    for (const s of seriesList) {
+      const sigIdx = s.indexByDate.get(signalDate);
+      const outIdx = s.indexByDate.get(outcomeDate);
+      if (sigIdx === undefined || outIdx === undefined || outIdx <= sigIdx) continue;
+      if (sigIdx < 45) continue;
+
+      const sigFrame = s.frames[sigIdx];
+      const outFrame = s.frames[outIdx];
+
+      const scored =
+        params.source === 'htf'
+          ? scoreHtfCandidate(s.symbol, sigFrame, outFrame, params.setupFilter, provenHtf)
+          : scoreExplorerCandidate(s.symbol, sigFrame, outFrame, provenExplorer);
+
+      if (!scored) continue;
+      if (scored.direction === 'BULL') bullCands.push(scored);
+      else bearCands.push(scored);
+    }
+
+    const rankSide = (list: ScoredCandidate[]): LiveAuditPickRecord[] =>
+      list
+        .sort((a, b) => {
+          if (a.strictTrigger !== b.strictTrigger) return a.strictTrigger ? -1 : 1;
+          if (b.signalScore !== a.signalScore) return b.signalScore - a.signalScore;
+          return a.ctfWtBars - b.ctfWtBars;
+        })
+        .slice(0, PICKS_PER_SIDE)
+        .map((c, idx) => ({
+          rank: idx + 1,
+          symbol: c.symbol,
+          prediction: c.direction,
+          signalScore: c.signalScore,
+          mtfScore: c.mtfScore,
+          setupTier: c.setupTier,
+          strictTrigger: c.strictTrigger,
+          ctfWt1: c.ctfWt1,
+          ctfWtBars: c.ctfWtBars,
+          ctfTsi: c.ctfTsi,
+          htfWt1: c.htfWt1,
+          htfTsi: c.htfTsi,
+          entryClose: c.entryClose,
+          outcomeClose: c.outcomeClose,
+          pnlPercent: c.pnlPercent,
+          directionalPnl: c.directionalPnl,
+          actualOutcome: c.actualOutcome,
+        }));
+
+    const bullishPicks = rankSide(bullCands);
+    const bearishPicks = rankSide(bearCands);
+
+    if (bullishPicks.length > 0 || bearishPicks.length > 0) {
+      entries.push({
+        date: outcomeDate,
+        signalDate,
+        source: params.source,
+        bullishPicks,
+        bearishPicks,
+      });
+    }
+  }
+
+  return {
+    source: params.source,
+    watchlist: params.watchlist,
+    setupFilter: params.source === 'htf' ? params.setupFilter : undefined,
+    updatedAt: new Date().toISOString(),
+    symbolsAudited: seriesList.length,
+    daysAudited: entries.length,
+    provenRuleCount,
+    entries,
+  };
+}

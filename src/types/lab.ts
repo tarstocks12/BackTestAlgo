@@ -525,6 +525,45 @@ export interface LiveAlertsPayload {
   bearAlerts: LiveReversalAlert[];
 }
 
+export interface LiveAuditPickRecord {
+  rank: number;
+  symbol: string;
+  prediction: SignalDirection;
+  signalScore: number;
+  mtfScore?: number;
+  setupTier?: HtfSetupType | 'ALIGNED';
+  strictTrigger: boolean;
+  ctfWt1: number;
+  ctfWtBars: number;
+  ctfTsi: number;
+  htfWt1: number;
+  htfTsi: number;
+  entryClose: number;
+  outcomeClose: number;
+  pnlPercent: number; // Actual raw stock % move on outcome session
+  directionalPnl: number; // +pnlPercent for BULL, -pnlPercent for BEAR
+  actualOutcome: boolean; // True when actual move matched predicted direction
+}
+
+export interface LiveAuditDayEntry {
+  date: string; // Outcome session YYYY-MM-DD (IST)
+  signalDate: string; // Prior EOD signal session YYYY-MM-DD (IST)
+  source: LiveAlertSource;
+  bullishPicks: LiveAuditPickRecord[];
+  bearishPicks: LiveAuditPickRecord[];
+}
+
+export interface LiveAlertsAuditPayload {
+  source: LiveAlertSource;
+  watchlist: WatchlistKey;
+  setupFilter?: HtfSetupFilter;
+  updatedAt: string;
+  symbolsAudited: number;
+  daysAudited: number;
+  provenRuleCount: number;
+  entries: LiveAuditDayEntry[];
+}
+
 export interface ChartModalPayload {
   symbol: string;
   timeframe: ScanTf;
