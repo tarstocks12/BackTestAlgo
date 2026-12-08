@@ -10,12 +10,33 @@ function formatDhanDate(unixSec: number, withTime: boolean): string {
   return `${datePart} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
 }
 
-function getDhanToken(): string | undefined {
+// Server-side in-memory session credentials (never persisted to disk or returned to browser)
+let runtimeDhanToken: string | null = null;
+let runtimeDhanClientId: string | null = null;
+
+function getEnvDhanToken(): string | undefined {
   const provider = (process.env.MARKET_DATA_PROVIDER || '').trim().toLowerCase();
   if (provider === 'dhan' && process.env.MARKET_DATA_ACCESS_TOKEN?.trim()) {
     return process.env.MARKET_DATA_ACCESS_TOKEN.trim();
   }
   return process.env.DHAN_ACCESS_TOKEN?.trim() || undefined;
+}
+
+function getDhanToken(): string | undefined {
+  if (runtimeDhanToken) return runtimeDhanToken;
+  return getEnvDhanToken();
+}
+
+function getDhanClientId(): string | undefined {
+  if (runtimeDhanClientId) return runtimeDhanClientId;
+  return process.env.DHAN_CLIENT_ID?.trim() || undefined;
+}
+
+export function setRuntimeDhanConfig(token: string | null, clientId?: string | null): void {
+  const cleanedToken = token?.trim() ?? '';
+  const cleanedClient = clientId?.trim() ?? '';
+  runtimeDhanToken = cleanedToken.length > 0 ? cleanedToken : null;
+  runtimeDhanClientId = cleanedClient.length > 0 ? cleanedClient : null;
 }
 
 export class DhanReadOnlyProvider implements ReadOnlyDataProvider {
@@ -31,11 +52,17 @@ export class DhanReadOnlyProvider implements ReadOnlyDataProvider {
   private masterLoadedAt = 0;
 
   isConfigured(): boolean {
-    return Boolean(getDhanToken() && process.env.DHAN_CLIENT_ID?.trim());
+    return Boolean(getDhanToken() && getDhanClientId());
   }
 
   getMaskedTokenHint(): string | null {
     return maskSecret(getDhanToken());
+  }
+
+  getTokenSource(): 'env' | 'session' | null {
+    if (runtimeDhanToken && runtimeDhanClientId) return 'session';
+    if (getEnvDhanToken() && process.env.DHAN_CLIENT_ID?.trim()) return 'env';
+    return null;
   }
 
   private async ensureSecurityMaster(): Promise<void> {
@@ -73,7 +100,7 @@ export class DhanReadOnlyProvider implements ReadOnlyDataProvider {
     tf: CandleTf,
     options?: DataFetchOptions
   ): Promise<Candle[]> {
-    const clientId = process.env.DHAN_CLIENT_ID?.trim();
+    const clientId = getDhanClientId();
     const accessToken = getDhanToken();
     if (!clientId || !accessToken) {
       throw new Error('DhanHQ read-only market data token not configured');

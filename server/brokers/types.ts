@@ -14,6 +14,7 @@ export interface ReadOnlyDataProvider {
   readonly note: string;
   isConfigured(): boolean;
   getMaskedTokenHint(): string | null;
+  getTokenSource?(): 'env' | 'session' | null;
   fetchHistoricalCandles(
     symbol: string,
     tf: CandleTf,

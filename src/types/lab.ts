@@ -42,6 +42,7 @@ export interface DataFeedProviderStatus {
   supportedTfs: CandleTf[];
   envVars: string[];
   maskedTokenHint: string | null;
+  tokenSource?: 'env' | 'session' | null;
   note: string;
 }
 

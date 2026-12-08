@@ -12,16 +12,23 @@ import {
   getStoredCandles,
   upsertCandles,
 } from '../storage/candleStore.ts';
-import { DhanReadOnlyProvider } from './dhanAdapter.ts';
+import { DhanReadOnlyProvider, setRuntimeDhanConfig } from './dhanAdapter.ts';
 import { buildMonthlyFromDailyOrWeekly, buildWeeklyFromDaily } from './nseSession.ts';
 import type { ReadOnlyDataProvider } from './types.ts';
-import { UpstoxReadOnlyProvider } from './upstoxAdapter.ts';
+import {
+  setRuntimeUpstoxToken,
+  UpstoxReadOnlyProvider,
+  type UpstoxFullMarketQuote,
+} from './upstoxAdapter.ts';
 import { YahooDefaultProvider } from './yahooFallbackAdapter.ts';
+
+const upstoxProvider = new UpstoxReadOnlyProvider();
+const dhanProvider = new DhanReadOnlyProvider();
 
 const providers: Record<DataProviderId, ReadOnlyDataProvider> = {
   yahoo: new YahooDefaultProvider(),
-  upstox_readonly: new UpstoxReadOnlyProvider(),
-  dhan_readonly: new DhanReadOnlyProvider(),
+  upstox_readonly: upstoxProvider,
+  dhan_readonly: dhanProvider,
 };
 
 function resolveInitialProvider(): DataProviderId {
@@ -77,6 +84,92 @@ export function setActiveDataProvider(
   return { ok: true, activeProvider: activeProviderId };
 }
 
+export async function configureProviderToken(params: {
+  providerId: 'upstox_readonly' | 'dhan_readonly';
+  accessToken: string;
+  clientId?: string;
+  activate?: boolean;
+  verify?: boolean;
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  verifiedQuote?: UpstoxFullMarketQuote;
+  status: DataFeedStatusPayload;
+}> {
+  const token = params.accessToken.trim();
+  if (!token || token.length > 4096 || /[\r\n\x00-\x1f\x7f]/.test(token)) {
+    return {
+      ok: false,
+      error: 'Invalid access token format. Paste a clean read-only token without line breaks.',
+      status: getDataFeedStatusPayload(),
+    };
+  }
+
+  if (params.providerId === 'upstox_readonly') {
+    let verifiedQuote: UpstoxFullMarketQuote | undefined;
+    if (params.verify !== false) {
+      const check = await upstoxProvider.verifyTokenWithFullMarketQuote(token);
+      if (!check.ok) {
+        return {
+          ok: false,
+          error: check.error || 'Upstox Full Market Quote verification failed.',
+          status: getDataFeedStatusPayload(),
+        };
+      }
+      verifiedQuote = check.quote;
+    }
+
+    setRuntimeUpstoxToken(token);
+    if (params.activate !== false) {
+      activeProviderId = 'upstox_readonly';
+    }
+    return {
+      ok: true,
+      verifiedQuote,
+      status: getDataFeedStatusPayload(),
+    };
+  }
+
+  const clientId = (params.clientId ?? '').trim();
+  if (!clientId || clientId.length > 128 || !/^[A-Za-z0-9_-]+$/.test(clientId)) {
+    return {
+      ok: false,
+      error: 'Valid DhanHQ Client ID is required alongside the read-only access token.',
+      status: getDataFeedStatusPayload(),
+    };
+  }
+
+  setRuntimeDhanConfig(token, clientId);
+  if (params.activate !== false) {
+    activeProviderId = 'dhan_readonly';
+  }
+  return {
+    ok: true,
+    status: getDataFeedStatusPayload(),
+  };
+}
+
+export function clearProviderRuntimeToken(
+  providerId: 'upstox_readonly' | 'dhan_readonly'
+): DataFeedStatusPayload {
+  if (providerId === 'upstox_readonly') {
+    setRuntimeUpstoxToken(null);
+  } else {
+    setRuntimeDhanConfig(null, null);
+  }
+  if (!providers[activeProviderId].isConfigured()) {
+    activeProviderId = 'yahoo';
+  }
+  return getDataFeedStatusPayload();
+}
+
+export async function fetchUpstoxFullMarketQuote(
+  symbolOrKey: string
+): Promise<UpstoxFullMarketQuote | null> {
+  const quotes = await upstoxProvider.fetchFullMarketQuotes([symbolOrKey]);
+  return Object.values(quotes)[0] ?? null;
+}
+
 export function getDataFeedStatusPayload(): DataFeedStatusPayload {
   const active = getActiveDataProvider();
   const list: DataFeedProviderStatus[] = (
@@ -92,6 +185,7 @@ export function getDataFeedStatusPayload(): DataFeedStatusPayload {
       supportedTfs: p.supportedTfs,
       envVars: p.envVars,
       maskedTokenHint: p.getMaskedTokenHint(),
+      tokenSource: p.getTokenSource ? p.getTokenSource() : null,
       note: p.note,
     };
   });
@@ -116,10 +210,10 @@ export async function fetchAndPersistCandles(
   forceRefresh = false
 ): Promise<{ candles: Candle[]; fetchedCount: number; source: DataProviderId }> {
   const preferred = getActiveDataProvider();
-  // Always use Yahoo Finance for 1H/1D/1W/1M unless provider explicitly supports it & user picked it,
-  // and fall back cleanly to Yahoo whenever an optional token isn't configured or returns empty.
+  // Use the active configured provider whenever it supports the requested timeframe,
+  // with seamless automatic fallback to Yahoo Finance on empty/error.
   const useProvider: ReadOnlyDataProvider =
-    tf === '5m' && preferred.isConfigured()
+    preferred.isConfigured() && preferred.supportedTfs.includes(tf)
       ? preferred
       : providers.yahoo;
 

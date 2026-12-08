@@ -1,6 +1,57 @@
+import zlib from 'zlib';
 import type { Candle, CandleTf } from '../../src/types/lab.ts';
 import { getBrokerNseSymbol, normalizeNseCandles } from './nseSession.ts';
 import { maskSecret, type DataFetchOptions, type ReadOnlyDataProvider } from './types.ts';
+
+const UPSTOX_API_BASE = 'https://api.upstox.com';
+const UPSTOX_INSTRUMENTS_URL =
+  'https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz';
+
+const INDEX_KEY_MAP: Record<string, string> = {
+  NIFTY: 'NSE_INDEX|Nifty 50',
+  NIFTY50: 'NSE_INDEX|Nifty 50',
+  'NIFTY 50': 'NSE_INDEX|Nifty 50',
+  BANKNIFTY: 'NSE_INDEX|Nifty Bank',
+  'NIFTY BANK': 'NSE_INDEX|Nifty Bank',
+  FINNIFTY: 'NSE_INDEX|Nifty Fin Service',
+  MIDCPNIFTY: 'NSE_INDEX|NIFTY MID SELECT',
+  INDIAVIX: 'NSE_INDEX|India VIX',
+  'INDIA VIX': 'NSE_INDEX|India VIX',
+};
+
+interface UpstoxV3TfSpec {
+  unit: 'minutes' | 'hours' | 'days' | 'weeks' | 'months';
+  interval: string;
+  chunkDays: number;
+  supportsIntraday: boolean;
+}
+
+const UPSTOX_V3_TF_MAP: Record<CandleTf, UpstoxV3TfSpec> = {
+  '5m': { unit: 'minutes', interval: '5', chunkDays: 28, supportsIntraday: true },
+  '60m': { unit: 'hours', interval: '1', chunkDays: 85, supportsIntraday: true },
+  '1D': { unit: 'days', interval: '1', chunkDays: 3650, supportsIntraday: true },
+  '1W': { unit: 'weeks', interval: '1', chunkDays: 3650, supportsIntraday: false },
+  '1M': { unit: 'months', interval: '1', chunkDays: 5500, supportsIntraday: false },
+};
+
+export interface UpstoxFullMarketQuote {
+  instrumentKey: string;
+  symbol: string;
+  lastPrice: number;
+  ohlc: {
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+  };
+  volume: number;
+  averagePrice: number;
+  netChange: number;
+  timestamp: string | null;
+}
+
+// Server-side in-memory session token (never persisted to disk or returned to browser)
+let runtimeUpstoxToken: string | null = null;
 
 function formatYmd(unixSec: number): string {
   const d = new Date((unixSec + 19800) * 1000);
@@ -8,15 +59,7 @@ function formatYmd(unixSec: number): string {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
 
-const UPSTOX_INTERVAL_MAP: Partial<Record<CandleTf, string>> = {
-  '5m': '1minute',
-  '60m': '30minute',
-  '1D': 'day',
-  '1W': 'week',
-  '1M': 'month',
-};
-
-function getUpstoxToken(): string | undefined {
+function getEnvUpstoxToken(): string | undefined {
   const provider = (process.env.MARKET_DATA_PROVIDER || '').trim().toLowerCase();
   if (provider === 'upstox' && process.env.MARKET_DATA_ACCESS_TOKEN?.trim()) {
     return process.env.MARKET_DATA_ACCESS_TOKEN.trim();
@@ -24,17 +67,67 @@ function getUpstoxToken(): string | undefined {
   return process.env.UPSTOX_ACCESS_TOKEN?.trim() || undefined;
 }
 
+export function getUpstoxToken(): string | undefined {
+  if (runtimeUpstoxToken) return runtimeUpstoxToken;
+  return getEnvUpstoxToken();
+}
+
+export function getUpstoxTokenSource(): 'env' | 'session' | null {
+  if (runtimeUpstoxToken) return 'session';
+  if (getEnvUpstoxToken()) return 'env';
+  return null;
+}
+
+export function setRuntimeUpstoxToken(token: string | null): void {
+  const cleaned = token?.trim() ?? '';
+  runtimeUpstoxToken = cleaned.length > 0 ? cleaned : null;
+}
+
+function buildUpstoxHeaders(accessToken: string): Record<string, string> {
+  return {
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${accessToken}`,
+  };
+}
+
+function parseUpstoxCandleRows(rows: unknown): Candle[] {
+  if (!Array.isArray(rows)) return [];
+  const out: Candle[] = [];
+  for (const r of rows) {
+    if (!Array.isArray(r) || r.length < 5) continue;
+    const tsMs = new Date(String(r[0])).getTime();
+    if (!Number.isFinite(tsMs)) continue;
+    const open = Number(r[1]);
+    const high = Number(r[2]);
+    const low = Number(r[3]);
+    const close = Number(r[4]);
+    const volume = Number(r[5] ?? 0);
+    if (!Number.isFinite(open) || !Number.isFinite(close) || close <= 0) continue;
+    out.push({
+      time: Math.floor(tsMs / 1000),
+      open,
+      high: Number.isFinite(high) ? high : Math.max(open, close),
+      low: Number.isFinite(low) ? low : Math.min(open, close),
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+    });
+  }
+  return out;
+}
+
 export class UpstoxReadOnlyProvider implements ReadOnlyDataProvider {
   readonly id = 'upstox_readonly' as const;
-  readonly name = 'Upstox Read-Only Historical Data';
+  readonly name = 'Upstox Read-Only Market Data';
   readonly isDefault = false;
   readonly supportedTfs: CandleTf[] = ['5m', '60m', '1D', '1W'];
   readonly envVars = ['MARKET_DATA_PROVIDER=upstox', 'MARKET_DATA_ACCESS_TOKEN'];
   readonly note =
-    'Optional single read-only Upstox historical market data token (no order permissions) for deep 5m NSE history.';
+    'Read-only Upstox Data API (Full Market Quote v2 + Historical & Intraday Candles v3, zero order permissions) for deep 5m/1H/1D/1W NSE data.';
 
   private instrumentKeyMap = new Map<string, string>();
   private loadedAt = 0;
+  private loadingPromise: Promise<void> | null = null;
 
   isConfigured(): boolean {
     return Boolean(getUpstoxToken());
@@ -44,30 +137,247 @@ export class UpstoxReadOnlyProvider implements ReadOnlyDataProvider {
     return maskSecret(getUpstoxToken());
   }
 
+  getTokenSource(): 'env' | 'session' | null {
+    return getUpstoxTokenSource();
+  }
+
   private async ensureInstrumentKeys(): Promise<void> {
     if (this.instrumentKeyMap.size > 0 && Date.now() - this.loadedAt < 12 * 3600 * 1000) {
       return;
     }
+    if (this.loadingPromise) {
+      return this.loadingPromise;
+    }
+
+    this.loadingPromise = (async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 16000);
+      try {
+        const res = await fetch(UPSTOX_INSTRUMENTS_URL, {
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const rawBuf = Buffer.from(await res.arrayBuffer());
+        const isGzip = rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b;
+        const jsonText = isGzip
+          ? zlib.gunzipSync(rawBuf).toString('utf8')
+          : rawBuf.toString('utf8');
+
+        const items = JSON.parse(jsonText) as {
+          segment?: string;
+          trading_symbol?: string;
+          name?: string;
+          instrument_key?: string;
+        }[];
+
+        for (const item of items) {
+          if (!item.instrument_key) continue;
+          if (item.segment === 'NSE_EQ' && item.trading_symbol) {
+            this.instrumentKeyMap.set(item.trading_symbol.toUpperCase(), item.instrument_key);
+          } else if (item.segment === 'NSE_INDEX') {
+            if (item.trading_symbol) {
+              this.instrumentKeyMap.set(item.trading_symbol.toUpperCase(), item.instrument_key);
+            }
+            if (item.name) {
+              this.instrumentKeyMap.set(item.name.toUpperCase(), item.instrument_key);
+            }
+          }
+        }
+        this.loadedAt = Date.now();
+      } catch {
+        // Fallback silently if Upstox instrument asset download is temporarily unreachable
+      } finally {
+        clearTimeout(timer);
+        this.loadingPromise = null;
+      }
+    })();
+
+    return this.loadingPromise;
+  }
+
+  async resolveInstrumentKey(symbolOrKey: string): Promise<string | null> {
+    const raw = symbolOrKey.trim();
+    if (!raw) return null;
+    if (raw.startsWith('NSE_EQ|') || raw.startsWith('NSE_INDEX|')) {
+      return raw;
+    }
+    const upper = raw.toUpperCase();
+    if (INDEX_KEY_MAP[upper]) return INDEX_KEY_MAP[upper];
+
+    await this.ensureInstrumentKeys();
+    const nseSym = getBrokerNseSymbol(upper);
+    return this.instrumentKeyMap.get(nseSym) ?? this.instrumentKeyMap.get(upper) ?? null;
+  }
+
+  /**
+   * Upstox Full Market Quotes API (read-only)
+   * Docs: https://upstox.com/developer/api-documentation/get-full-market-quote
+   * Endpoint: GET https://api.upstox.com/v2/market-quote/quotes?instrument_key=...
+   */
+  async fetchFullMarketQuotes(
+    symbolsOrKeys: string[],
+    tokenOverride?: string
+  ): Promise<Record<string, UpstoxFullMarketQuote>> {
+    const accessToken = tokenOverride?.trim() || getUpstoxToken();
+    if (!accessToken) {
+      throw new Error('Upstox read-only market data token not configured');
+    }
+
+    const resolvedKeys: string[] = [];
+    for (const item of symbolsOrKeys.slice(0, 500)) {
+      const key = await this.resolveInstrumentKey(item);
+      if (key && !resolvedKeys.includes(key)) {
+        resolvedKeys.push(key);
+      }
+    }
+    if (resolvedKeys.length === 0) {
+      return {};
+    }
+
+    const params = new URLSearchParams({
+      instrument_key: resolvedKeys.join(','),
+    });
+    const url = `${UPSTOX_API_BASE}/v2/market-quote/quotes?${params.toString()}`;
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 14000);
+    const timer = setTimeout(() => controller.abort(), 10000);
     try {
-      const res = await fetch('https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz', {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: buildUpstoxHeaders(accessToken),
         signal: controller.signal,
       });
-      if (!res.ok) return;
-      const items = (await res.json()) as {
-        segment?: string;
-        trading_symbol?: string;
-        instrument_key?: string;
-      }[];
-      for (const item of items) {
-        if (item.segment === 'NSE_EQ' && item.trading_symbol && item.instrument_key) {
-          this.instrumentKeyMap.set(item.trading_symbol.toUpperCase(), item.instrument_key);
+      if (res.status === 429) throw new Error('RATE_LIMIT_429');
+
+      const json = (await res.json().catch(() => null)) as {
+        status?: string;
+        errors?: { errorCode?: string; message?: string }[];
+        data?: Record<
+          string,
+          {
+            ohlc?: { open?: number; high?: number; low?: number; close?: number };
+            last_price?: number;
+            volume?: number;
+            average_price?: number;
+            net_change?: number;
+            symbol?: string;
+            instrument_token?: string;
+            timestamp?: string;
+          }
+        >;
+      } | null;
+
+      if (!res.ok) {
+        const apiMsg = json?.errors?.[0]?.message;
+        if (res.status === 401) {
+          throw new Error(apiMsg || 'Upstox token rejected (401 Unauthorized — token expired or invalid)');
         }
+        throw new Error(apiMsg || `Upstox Full Market Quote HTTP ${res.status}`);
       }
-      this.loadedAt = Date.now();
+
+      const quotes: Record<string, UpstoxFullMarketQuote> = {};
+      const dataMap = json?.data ?? {};
+      for (const [respKey, q] of Object.entries(dataMap)) {
+        if (!q) continue;
+        quotes[respKey] = {
+          instrumentKey: q.instrument_token || respKey.replace(':', '|'),
+          symbol: q.symbol || respKey,
+          lastPrice: Number(q.last_price ?? 0),
+          ohlc: {
+            open: Number(q.ohlc?.open ?? 0),
+            high: Number(q.ohlc?.high ?? 0),
+            low: Number(q.ohlc?.low ?? 0),
+            close: Number(q.ohlc?.close ?? 0),
+          },
+          volume: Number(q.volume ?? 0),
+          averagePrice: Number(q.average_price ?? 0),
+          netChange: Number(q.net_change ?? 0),
+          timestamp: q.timestamp ? String(q.timestamp) : null,
+        };
+      }
+      return quotes;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Verifies a read-only Upstox access token live via Full Market Quote (NSE_INDEX|Nifty 50).
+   */
+  async verifyTokenWithFullMarketQuote(
+    tokenOverride?: string
+  ): Promise<{ ok: boolean; quote?: UpstoxFullMarketQuote; error?: string }> {
+    try {
+      const quotes = await this.fetchFullMarketQuotes(['NSE_INDEX|Nifty 50'], tokenOverride);
+      const first = Object.values(quotes)[0];
+      if (!first) {
+        return { ok: false, error: 'Upstox responded without Nifty 50 quote payload' };
+      }
+      return { ok: true, quote: first };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Upstox Full Market Quote check failed',
+      };
+    }
+  }
+
+  private async fetchV3CandleWindow(
+    instrumentKey: string,
+    spec: UpstoxV3TfSpec,
+    fromSec: number,
+    toSec: number,
+    accessToken: string
+  ): Promise<Candle[]> {
+    const url =
+      `${UPSTOX_API_BASE}/v3/historical-candle/` +
+      `${encodeURIComponent(instrumentKey)}/${spec.unit}/${spec.interval}/` +
+      `${formatYmd(toSec)}/${formatYmd(fromSec)}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: buildUpstoxHeaders(accessToken),
+        signal: controller.signal,
+      });
+      if (res.status === 429) throw new Error('RATE_LIMIT_429');
+      if (!res.ok) throw new Error(`Upstox Historical V3 HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        data?: { candles?: unknown };
+      };
+      return parseUpstoxCandleRows(json?.data?.candles);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async fetchV3IntradayCandles(
+    instrumentKey: string,
+    spec: UpstoxV3TfSpec,
+    accessToken: string
+  ): Promise<Candle[]> {
+    if (!spec.supportsIntraday) return [];
+    const url =
+      `${UPSTOX_API_BASE}/v3/historical-candle/intraday/` +
+      `${encodeURIComponent(instrumentKey)}/${spec.unit}/${spec.interval}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: buildUpstoxHeaders(accessToken),
+        signal: controller.signal,
+      });
+      if (!res.ok) return [];
+      const json = (await res.json()) as {
+        data?: { candles?: unknown };
+      };
+      return parseUpstoxCandleRows(json?.data?.candles);
     } catch {
-      // ignore if gzipped JSON cannot be parsed directly
+      return [];
     } finally {
       clearTimeout(timer);
     }
@@ -83,48 +393,43 @@ export class UpstoxReadOnlyProvider implements ReadOnlyDataProvider {
       throw new Error('Upstox read-only market data token not configured');
     }
 
-    const interval = UPSTOX_INTERVAL_MAP[tf];
-    if (!interval) return [];
+    const spec = UPSTOX_V3_TF_MAP[tf];
+    if (!spec) return [];
 
-    await this.ensureInstrumentKeys();
-    const nseSym = getBrokerNseSymbol(symbol);
-    const instrumentKey = this.instrumentKeyMap.get(nseSym);
+    const instrumentKey = await this.resolveInstrumentKey(symbol);
     if (!instrumentKey) return [];
 
     const nowSec = Math.floor(Date.now() / 1000);
     const toSec = options?.toSec ?? nowSec;
-    const defaultSpanDays = tf === '5m' ? 180 : tf === '60m' ? 365 : 1825;
+    const defaultSpanDays = tf === '5m' ? 120 : tf === '60m' ? 340 : tf === '1D' ? 1825 : 3650;
     const fromSec = options?.fromSec ?? toSec - defaultSpanDays * 86400;
 
-    const url = `https://api.upstox.com/v2/historical-candle/${encodeURIComponent(instrumentKey)}/${interval}/${formatYmd(toSec)}/${formatYmd(fromSec)}`;
+    // Respect Upstox V3 max retrieval windows per request (1 month for 5m, 1 quarter for 1H)
+    const chunkSec = spec.chunkDays * 86400;
+    const allCandles: Candle[] = [];
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
-    try {
-      const res = await fetch(url, {
-        headers: {
-          Accept: 'application/json',
-          Authorization: `Bearer ${accessToken}`,
-        },
-        signal: controller.signal,
-      });
-      if (res.status === 429) throw new Error('RATE_LIMIT_429');
-      if (!res.ok) throw new Error(`Upstox API HTTP ${res.status}`);
-      const json = (await res.json()) as {
-        data?: { candles?: [string, number, number, number, number, number][] };
-      };
-      const rows = json?.data?.candles ?? [];
-      const parsed: Candle[] = rows.map((r) => ({
-        time: Math.floor(new Date(r[0]).getTime() / 1000),
-        open: Number(r[1]),
-        high: Number(r[2]),
-        low: Number(r[3]),
-        close: Number(r[4]),
-        volume: Number(r[5] ?? 0),
-      }));
-      return normalizeNseCandles(parsed, tf);
-    } finally {
-      clearTimeout(timer);
+    let cursorTo = toSec;
+    let maxChunks = tf === '5m' ? 6 : tf === '60m' ? 5 : 2;
+    while (cursorTo > fromSec && maxChunks > 0) {
+      const cursorFrom = Math.max(fromSec, cursorTo - chunkSec);
+      const chunk = await this.fetchV3CandleWindow(
+        instrumentKey,
+        spec,
+        cursorFrom,
+        cursorTo,
+        accessToken
+      );
+      allCandles.push(...chunk);
+      cursorTo = cursorFrom - 86400;
+      maxChunks--;
     }
+
+    // Merge current session intraday V3 candles when querying up to now
+    if (!options?.toSec || Math.abs(nowSec - options.toSec) < 86400) {
+      const intraday = await this.fetchV3IntradayCandles(instrumentKey, spec, accessToken);
+      allCandles.push(...intraday);
+    }
+
+    return normalizeNseCandles(allCandles, tf);
   }
 }

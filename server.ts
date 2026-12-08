@@ -34,7 +34,10 @@ import {
   startBackfillJob,
 } from './server/brokers/backfillQueue.ts';
 import {
+  clearProviderRuntimeToken,
+  configureProviderToken,
   fetchAndPersistCandles,
+  fetchUpstoxFullMarketQuote,
   getActiveDataProvider,
   getDataFeedStatusPayload,
   getRequiredTfsForCtf,
@@ -198,6 +201,84 @@ async function createServer() {
   app.get('/api/datafeed/status', handleDataFeedStatus);
   app.post('/api/brokers/select', handleDataFeedSelect);
   app.post('/api/datafeed/select', handleDataFeedSelect);
+
+  app.post('/api/datafeed/configure', async (req, res) => {
+    try {
+      const rawId = String(req.body?.providerId ?? '')
+        .trim()
+        .toLowerCase();
+      if (rawId !== 'upstox_readonly' && rawId !== 'dhan_readonly') {
+        res.status(400).json({
+          error: 'Invalid providerId. Allowed: upstox_readonly, dhan_readonly',
+        });
+        return;
+      }
+      const accessToken = typeof req.body?.accessToken === 'string' ? req.body.accessToken : '';
+      const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId : undefined;
+      const activate = req.body?.activate !== false;
+      const verify = req.body?.verify !== false;
+
+      const result = await configureProviderToken({
+        providerId: rawId,
+        accessToken,
+        clientId,
+        activate,
+        verify,
+      });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error, status: result.status });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        verifiedQuote: result.verifiedQuote ?? null,
+        status: result.status,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to configure data provider token',
+      });
+    }
+  });
+
+  app.delete('/api/datafeed/configure', (req, res) => {
+    const rawId = String(req.body?.providerId ?? req.query?.providerId ?? '')
+      .trim()
+      .toLowerCase();
+    if (rawId !== 'upstox_readonly' && rawId !== 'dhan_readonly') {
+      res.status(400).json({
+        error: 'Invalid providerId. Allowed: upstox_readonly, dhan_readonly',
+      });
+      return;
+    }
+    const status = clearProviderRuntimeToken(rawId);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, status });
+  });
+
+  app.get('/api/datafeed/upstox/quote', async (req, res) => {
+    try {
+      const rawSym = String(req.query.symbol ?? 'NIFTY').trim();
+      const target =
+        rawSym.toUpperCase() === 'NIFTY' || rawSym.toUpperCase() === 'NIFTY 50'
+          ? 'NSE_INDEX|Nifty 50'
+          : isValidSymbol(rawSym.toUpperCase())
+            ? rawSym.toUpperCase()
+            : 'NSE_INDEX|Nifty 50';
+      const quote = await fetchUpstoxFullMarketQuote(target);
+      if (!quote) {
+        res.status(404).json({ error: `No Upstox Full Market Quote returned for ${target}` });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, quote });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to fetch Upstox Full Market Quote',
+      });
+    }
+  });
 
   app.get('/api/warehouse/summary', (_req, res) => {
     const cov = getWarehouseCoverage();
