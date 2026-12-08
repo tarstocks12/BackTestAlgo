@@ -2,12 +2,15 @@ import type {
   Candle,
   CandleTf,
   HtfSetupBlueprint,
+  LayaCalibrationSummary,
   LiveReversalAlert,
   MtfTfSlot,
   ScanTf,
   SignalDirection,
+  WatchlistKey,
 } from '../../src/types/lab.ts';
-import { formatIstTimestamp } from '../brokers/nseSession.ts';
+import { getProviderStoredCandles } from '../brokers/brokerManager.ts';
+import { formatIstTimestamp, getWatchlistSymbols } from '../brokers/nseSession.ts';
 import {
   formatHtfRuleSummary,
   isDailyCoolingBear,
@@ -18,6 +21,7 @@ import {
   PROVEN_MIN_SAMPLES,
   scoreHtfBlueprintMatch,
 } from '../backtest/htfBacktestEngine.ts';
+import { getMetaJson, setMetaJson } from '../storage/candleStore.ts';
 import {
   CausalHtfTracker,
   classifyOscZone,
@@ -25,6 +29,7 @@ import {
   IncrementalTsiWtState,
   type OscSnapshot,
 } from './tsiWaveTrendEngine.ts';
+import { computeAtr14 } from './upstoxEnrichment.ts';
 
 export type LayaValley =
   | 'BULL_REVERSAL'
@@ -57,6 +62,9 @@ export interface LayaEvalInput {
   dailyMovePct?: number;
   strictLatestFresh?: boolean; // true on live latest bar & audit strict mode (requires 1-3b fresh turn)
   provenHtfBlueprints?: HtfSetupBlueprint[];
+  // Upstox-only calibrated overrides (strictly undefined in Yahoo mode)
+  calibratedTemperature?: number;
+  calibratedConformalQuantile?: number;
 }
 
 const CONFORMAL_COVERAGE = 0.90; // alpha = 0.10
@@ -527,6 +535,13 @@ export function evaluateLayaReversal(input: LayaEvalInput): LayaDecisionResult {
     if (h1Over) zExhaust += 0.75;
   }
 
+  const effectiveTemp =
+    input.calibratedTemperature != null &&
+    Number.isFinite(input.calibratedTemperature) &&
+    input.calibratedTemperature > 0.05
+      ? input.calibratedTemperature
+      : SOFTMAX_TEMPERATURE;
+
   const probabilities = softmax4(
     {
       BULL_REVERSAL: zBull,
@@ -534,7 +549,7 @@ export function evaluateLayaReversal(input: LayaEvalInput): LayaDecisionResult {
       CHOP_CONFLICT: zChop,
       EXHAUSTED_TRAP: zExhaust,
     },
-    SOFTMAX_TEMPERATURE
+    effectiveTemp
   );
 
   // Rank valleys descending by probability
@@ -545,13 +560,27 @@ export function evaluateLayaReversal(input: LayaEvalInput): LayaDecisionResult {
   const choice = rankedValleys[0][0];
   const answerConfidence = r3(rankedValleys[0][1]); // strictly max(p), never entropy
 
-  // Conformal prediction set covering >= 90% (alpha = 0.10) cumulative probability mass
+  // Conformal prediction set:
+  // - Yahoo mode: fixed cumulative >= 90% coverage mass (unchanged)
+  // - Upstox mode (when calibratedConformalQuantile is provided): split-conformal threshold 1 - p <= q_hat
   const predictionSet: LayaValley[] = [];
-  let cumProb = 0;
-  for (const [valley, prob] of rankedValleys) {
-    predictionSet.push(valley);
-    cumProb += prob;
-    if (cumProb >= CONFORMAL_COVERAGE) break;
+  if (
+    input.calibratedConformalQuantile != null &&
+    Number.isFinite(input.calibratedConformalQuantile)
+  ) {
+    const qHat = clamp(input.calibratedConformalQuantile, 0.05, 0.95);
+    for (const [valley, prob] of rankedValleys) {
+      if (1 - prob <= qHat || predictionSet.length === 0) {
+        predictionSet.push(valley);
+      }
+    }
+  } else {
+    let cumProb = 0;
+    for (const [valley, prob] of rankedValleys) {
+      predictionSet.push(valley);
+      cumProb += prob;
+      if (cumProb >= CONFORMAL_COVERAGE) break;
+    }
   }
 
   const direction: SignalDirection | null =
@@ -703,12 +732,13 @@ export function evaluateLiveLayaForSymbol(params: {
   ctf: ScanTf;
   candlesByTf: Partial<Record<CandleTf, Candle[]>>;
   provenHtfBlueprints?: HtfSetupBlueprint[];
+  calibration?: LayaCalibrationSummary | null;
 }): {
   pick: LiveReversalAlert | null;
   abstained: boolean;
   blockedByExhaustion: boolean;
 } {
-  const { symbol, ctf, candlesByTf, provenHtfBlueprints } = params;
+  const { symbol, ctf, candlesByTf, provenHtfBlueprints, calibration } = params;
   const ctfCandles = candlesByTf[ctf] ?? [];
   if (ctfCandles.length < 55) {
     return { pick: null, abstained: true, blockedByExhaustion: false };
@@ -764,6 +794,8 @@ export function evaluateLiveLayaForSymbol(params: {
     dailyMovePct,
     strictLatestFresh: true,
     provenHtfBlueprints,
+    calibratedTemperature: calibration?.temperature,
+    calibratedConformalQuantile: calibration?.conformalQuantile,
   });
 
   if (decision.abstain || decision.unbound || decision.route !== 'auto' || !decision.direction) {
@@ -880,3 +912,304 @@ export function evaluateLiveLayaForSymbol(params: {
     blockedByExhaustion: false,
   };
 }
+
+// =========================================================================
+// PHASE 2 (UPSTOX-ONLY): EMPIRICAL LAYA CALIBRATION (70% FIT / 30% VAL)
+// =========================================================================
+
+const layaCalibrationMemCache = new Map<
+  string,
+  { summary: LayaCalibrationSummary; cachedAt: number }
+>();
+const CALIBRATION_TTL_MS = 30 * 60 * 1000;
+
+interface CalSample {
+  time: number;
+  snaps: Partial<Record<CandleTf, OscSnapshot | null>>;
+  has1M: boolean;
+  trueValley: LayaValley;
+  directionalHit: boolean;
+}
+
+function computeEceAndBrier(
+  pairs: Array<{ conf: number; correct: boolean; pTrue: number }>
+): { ece: number; brier: number } {
+  if (pairs.length === 0) return { ece: 1, brier: 1 };
+  const BINS = 10;
+  const binCount = new Array<number>(BINS).fill(0);
+  const binConf = new Array<number>(BINS).fill(0);
+  const binAcc = new Array<number>(BINS).fill(0);
+  let brierSum = 0;
+
+  for (const item of pairs) {
+    const bIdx = Math.min(BINS - 1, Math.max(0, Math.floor(item.conf * BINS)));
+    binCount[bIdx]++;
+    binConf[bIdx] += item.conf;
+    binAcc[bIdx] += item.correct ? 1 : 0;
+    const err = 1 - item.pTrue;
+    brierSum += err * err;
+  }
+
+  let ece = 0;
+  for (let b = 0; b < BINS; b++) {
+    if (binCount[b] === 0) continue;
+    const avgConf = binConf[b] / binCount[b];
+    const avgAcc = binAcc[b] / binCount[b];
+    ece += (binCount[b] / pairs.length) * Math.abs(avgAcc - avgConf);
+  }
+  return { ece, brier: brierSum / pairs.length };
+}
+
+/**
+ * Empirically calibrates Laya's SOFTMAX_TEMPERATURE and 90% split-conformal quantile
+ * strictly on stored Upstox ('upstox_readonly') candles using a chronological 70% Fit / 30% Val split.
+ * NEVER called in Yahoo Finance mode.
+ */
+export function calibrateLayaFromWarehouse(
+  watchlist: WatchlistKey,
+  tf: ScanTf,
+  forceRefresh = false
+): LayaCalibrationSummary | null {
+  const key = `${watchlist}|${tf}`;
+  const metaKey = `laya_cal_upstox_${watchlist}_${tf}`;
+
+  if (!forceRefresh) {
+    const mem = layaCalibrationMemCache.get(key);
+    if (mem && Date.now() - mem.cachedAt < CALIBRATION_TTL_MS) {
+      return mem.summary;
+    }
+    const persisted = getMetaJson<LayaCalibrationSummary>(metaKey);
+    if (
+      persisted &&
+      Date.now() - new Date(persisted.calibratedAt).getTime() < CALIBRATION_TTL_MS
+    ) {
+      layaCalibrationMemCache.set(key, { summary: persisted, cachedAt: Date.now() });
+      return persisted;
+    }
+  }
+
+  const allSymbols = getWatchlistSymbols(watchlist);
+  const sampleSymbols = allSymbols.slice(0, Math.min(allSymbols.length, 60));
+  const horizonBars = tf === '5m' ? 12 : tf === '60m' ? 6 : tf === '1D' ? 3 : 2;
+  const tfRank: Record<CandleTf, number> = { '5m': 1, '60m': 2, '1D': 3, '1W': 4, '1M': 5 };
+
+  const samples: CalSample[] = [];
+
+  for (const sym of sampleSymbols) {
+    const ctfCandles = getProviderStoredCandles(sym, tf, undefined, 450, 'upstox_readonly');
+    if (ctfCandles.length < 75 + horizonBars) continue;
+
+    const candlesByTf: Partial<Record<CandleTf, Candle[]>> = {
+      [tf]: ctfCandles,
+      '60m':
+        tfRank['60m'] > tfRank[tf]
+          ? getProviderStoredCandles(sym, '60m', undefined, undefined, 'upstox_readonly')
+          : undefined,
+      '1D':
+        tfRank['1D'] > tfRank[tf]
+          ? getProviderStoredCandles(sym, '1D', undefined, undefined, 'upstox_readonly')
+          : undefined,
+      '1W':
+        tfRank['1W'] > tfRank[tf]
+          ? getProviderStoredCandles(sym, '1W', undefined, undefined, 'upstox_readonly')
+          : undefined,
+      '1M': getProviderStoredCandles(sym, '1M', undefined, undefined, 'upstox_readonly'),
+    };
+
+    const higherTfs: CandleTf[] = (['60m', '1D', '1W', '1M'] as CandleTf[]).filter(
+      (htf) => tfRank[htf] > tfRank[tf] && (candlesByTf[htf]?.length ?? 0) >= 20
+    );
+    const trackers = new Map<CandleTf, CausalHtfTracker>();
+    for (const htf of higherTfs) {
+      trackers.set(htf, new CausalHtfTracker(htf, candlesByTf[htf] ?? []));
+    }
+
+    const ctfState = new IncrementalTsiWtState();
+    const has1M = (candlesByTf['1M']?.length ?? 0) >= 36;
+    const maxEvalIdx = ctfCandles.length - horizonBars - 1;
+
+    for (let i = 0; i <= maxEvalIdx; i++) {
+      const bar = ctfCandles[i];
+      const sCtf = ctfState.commitBar(bar);
+      const stepSnaps: Partial<Record<CandleTf, OscSnapshot | null>> = { [tf]: sCtf };
+      for (const [htf, tr] of trackers.entries()) {
+        stepSnaps[htf] = tr.step(bar);
+      }
+
+      if (i < 55) continue;
+      if (sCtf.wtRegime === 'NEUTRAL' || sCtf.wtBars < 1 || sCtf.wtBars > 3) continue;
+
+      // Grade outcome over forward horizon (ATR target vs stop, fallback to horizon close)
+      const entry = bar.close;
+      if (!Number.isFinite(entry) || entry <= 0) continue;
+      const atr = computeAtr14(ctfCandles.slice(Math.max(0, i - 25), i + 1), 14);
+      const isBull = sCtf.wtRegime === 'BULL';
+      const slDist = atr ? 1.2 * atr : entry * 0.015;
+      const tgtDist = atr ? 2.2 * atr : entry * 0.025;
+
+      let hitTarget = false;
+      let hitStop = false;
+      for (let h = 1; h <= horizonBars; h++) {
+        const fb = ctfCandles[i + h];
+        if (isBull) {
+          if (fb.low <= entry - slDist) {
+            hitStop = true;
+            break;
+          }
+          if (fb.high >= entry + tgtDist) {
+            hitTarget = true;
+            break;
+          }
+        } else {
+          if (fb.high >= entry + slDist) {
+            hitStop = true;
+            break;
+          }
+          if (fb.low <= entry - tgtDist) {
+            hitTarget = true;
+            break;
+          }
+        }
+      }
+
+      const endClose = ctfCandles[i + horizonBars].close;
+      const rawPct = ((endClose - entry) / entry) * 100;
+      if (!Number.isFinite(rawPct) || Math.abs(rawPct) > 20) continue;
+
+      const directionalHit = hitTarget
+        ? true
+        : hitStop
+          ? false
+          : isBull
+            ? rawPct > 0
+            : rawPct < 0;
+
+      const trueValley: LayaValley = directionalHit
+        ? isBull
+          ? 'BULL_REVERSAL'
+          : 'BEAR_REVERSAL'
+        : hitStop || (isBull ? rawPct < -1.0 : rawPct > 1.0)
+          ? 'EXHAUSTED_TRAP'
+          : 'CHOP_CONFLICT';
+
+      // Snapshot shallow copies of OscSnapshot for calibration grid search
+      const frozenSnaps: Partial<Record<CandleTf, OscSnapshot | null>> = {};
+      for (const [k, v] of Object.entries(stepSnaps) as Array<[CandleTf, OscSnapshot | null]>) {
+        frozenSnaps[k] = v ? { ...v } : null;
+      }
+
+      samples.push({
+        time: bar.time,
+        snaps: frozenSnaps,
+        has1M,
+        trueValley,
+        directionalHit,
+      });
+    }
+  }
+
+  if (samples.length < 24) return null;
+
+  // Strict chronological 70% Fit / 30% Held-Out Validation split
+  samples.sort((a, b) => a.time - b.time);
+  const splitIdx = Math.floor(samples.length * 0.7);
+  const fitSet = samples.slice(0, splitIdx);
+  const valSet = samples.slice(splitIdx);
+  if (fitSet.length < 16 || valSet.length < 8) return null;
+
+  const tempGrid = [0.22, 0.26, 0.30, 0.34, 0.40, 0.48, 0.58, 0.70, 0.85];
+  let bestTemp = SOFTMAX_TEMPERATURE;
+  let bestObjective = Number.POSITIVE_INFINITY;
+
+  for (const temp of tempGrid) {
+    const pairs: Array<{ conf: number; correct: boolean; pTrue: number }> = [];
+    for (const s of fitSet) {
+      const dec = evaluateLayaReversal({
+        ctf: tf,
+        snaps: s.snaps,
+        has1M: s.has1M,
+        strictLatestFresh: true,
+        calibratedTemperature: temp,
+      });
+      const pTrue = dec.probabilities[s.trueValley] ?? 0.05;
+      pairs.push({
+        conf: dec.answerConfidence,
+        correct: dec.choice === s.trueValley,
+        pTrue,
+      });
+    }
+    const { ece, brier } = computeEceAndBrier(pairs);
+    const obj = ece + 0.5 * brier;
+    if (obj < bestObjective) {
+      bestObjective = obj;
+      bestTemp = temp;
+    }
+  }
+
+  // Fit 90% split-conformal nonconformity quantile on fitSet at bestTemp
+  const nonconformities: number[] = [];
+  for (const s of fitSet) {
+    const dec = evaluateLayaReversal({
+      ctf: tf,
+      snaps: s.snaps,
+      has1M: s.has1M,
+      strictLatestFresh: true,
+      calibratedTemperature: bestTemp,
+    });
+    const pTrue = dec.probabilities[s.trueValley] ?? 0.05;
+    nonconformities.push(clamp(1 - pTrue, 0, 1));
+  }
+  nonconformities.sort((a, b) => a - b);
+  const qIndex = Math.min(
+    nonconformities.length - 1,
+    Math.max(0, Math.ceil((nonconformities.length + 1) * CONFORMAL_COVERAGE) - 1)
+  );
+  const conformalQuantile = r3(clamp(nonconformities[qIndex] ?? 0.42, 0.15, 0.85));
+
+  // Evaluate strictly on 30% held-out validation split
+  const valPairs: Array<{ conf: number; correct: boolean; pTrue: number }> = [];
+  let autoTotal = 0;
+  let autoHits = 0;
+  for (const s of valSet) {
+    const dec = evaluateLayaReversal({
+      ctf: tf,
+      snaps: s.snaps,
+      has1M: s.has1M,
+      strictLatestFresh: true,
+      calibratedTemperature: bestTemp,
+      calibratedConformalQuantile: conformalQuantile,
+    });
+    const pTrue = dec.probabilities[s.trueValley] ?? 0.05;
+    valPairs.push({
+      conf: dec.answerConfidence,
+      correct: dec.choice === s.trueValley,
+      pTrue,
+    });
+    if (!dec.abstain && dec.route === 'auto' && dec.direction) {
+      autoTotal++;
+      if (s.directionalHit) autoHits++;
+    }
+  }
+
+  const valMetrics = computeEceAndBrier(valPairs);
+  const autoPrecisionPct =
+    autoTotal > 0 ? r2((autoHits / autoTotal) * 100) : r2((1 - valMetrics.ece) * 100);
+
+  const summary: LayaCalibrationSummary = {
+    watchlist,
+    timeframe: tf,
+    temperature: bestTemp,
+    conformalQuantile,
+    ece: r3(valMetrics.ece),
+    brierScore: r3(valMetrics.brier),
+    autoPrecisionPct,
+    fitSamples: fitSet.length,
+    valSamples: valSet.length,
+    calibratedAt: new Date().toISOString(),
+  };
+
+  layaCalibrationMemCache.set(key, { summary, cachedAt: Date.now() });
+  setMetaJson(metaKey, summary);
+  return summary;
+}
+

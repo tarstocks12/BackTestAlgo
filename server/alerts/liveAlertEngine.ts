@@ -3,6 +3,7 @@ import type {
   CandleTf,
   HtfSetupBlueprint,
   HtfSetupFilter,
+  LayaCalibrationSummary,
   LiveAlertsPayload,
   LiveAlertSource,
   LiveReversalAlert,
@@ -12,13 +13,17 @@ import type {
 } from '../../src/types/lab.ts';
 import {
   fetchAndPersistCandles,
+  fetchUpstoxBatchFullMarketQuotes,
+  fetchUpstoxIntradayToday,
   getActiveDataProvider,
+  getProviderStoredCandles,
   getRequiredTfsForCtf,
 } from '../brokers/brokerManager.ts';
 import {
   ensureAllNseSymbols,
   getWatchlistSymbols,
 } from '../brokers/nseSession.ts';
+import type { UpstoxFullMarketQuote } from '../brokers/upstoxAdapter.ts';
 import {
   buildLiveHtfPickFromEval,
   evaluateLiveHtfForSymbol,
@@ -33,7 +38,16 @@ import {
   EXPLORER_MIN_SAMPLES,
   runReversalBacktest,
 } from '../backtest/reversalBacktestEngine.ts';
-import { evaluateLiveLayaForSymbol } from '../indicators/layaReversalEngine.ts';
+import {
+  calibrateLayaFromWarehouse,
+  evaluateLiveLayaForSymbol,
+} from '../indicators/layaReversalEngine.ts';
+import {
+  applyUpstoxVolVwapAndAtr,
+  createRateLimiter,
+  isMissingTodayIntradayBars,
+  patchCandlesWithLiveQuote,
+} from '../indicators/upstoxEnrichment.ts';
 import {
   getPersistedBlueprints,
   getPersistedHtfBlueprints,
@@ -107,6 +121,10 @@ function isCandleCacheStale(candles: Candle[], maxAgeSec: number): boolean {
   return Math.floor(Date.now() / 1000) - latest > maxAgeSec;
 }
 
+export function clearLiveAlertsCache(): void {
+  liveCache.clear();
+}
+
 export async function scanLiveReversalAlerts(params: {
   source?: LiveAlertSource;
   watchlist: WatchlistKey;
@@ -121,6 +139,10 @@ export async function scanLiveReversalAlerts(params: {
   const setupFilter: HtfSetupFilter = params.setupFilter ?? 'ALL';
   const capKey = params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default';
 
+  const activeProvider = getActiveDataProvider();
+  let effectiveProviderId = activeProvider.id;
+  let isUpstoxMode = effectiveProviderId === 'upstox_readonly';
+
   // Ensure real proven historical rules (N >= 20 && OOS >= 6) exist in SQLite on cold starts
   // (Laya Intel works out of the box from its own macro-weighted System-1 engine)
   if (source !== 'laya') {
@@ -134,7 +156,7 @@ export async function scanLiveReversalAlerts(params: {
         : getPersistedBlueprints(tf).runId ?? getPersistedBlueprints().runId ?? 'none'
     )
     .join(',');
-  const cacheKey = `${source}|${params.watchlist}|${tfs.join(',')}|${setupFilter}|${capKey}|${latestRunSig}`;
+  const cacheKey = `${effectiveProviderId}|${source}|${params.watchlist}|${tfs.join(',')}|${setupFilter}|${capKey}|${latestRunSig}`;
 
   const cached = liveCache.get(cacheKey);
   if (!params.forceRefresh && cached && Date.now() - cached.scannedAt < 90 * 1000) {
@@ -146,21 +168,86 @@ export async function scanLiveReversalAlerts(params: {
   }
 
   const allSymbols = getWatchlistSymbols(params.watchlist);
-  const defaultCap =
-    source === 'laya'
-      ? params.watchlist === 'nifty50' || params.watchlist === 'personal' || params.watchlist === 'fno'
+
+  // Upstox mode scans all 225 F&O symbols across all 3 engines; Yahoo mode keeps exact existing caps untouched!
+  let defaultCap: number;
+  if (isUpstoxMode) {
+    defaultCap =
+      params.watchlist === 'nifty50' || params.watchlist === 'personal' || params.watchlist === 'fno'
         ? allSymbols.length
-        : Math.min(allSymbols.length, 250)
-      : params.watchlist === 'nifty50' || params.watchlist === 'personal'
-        ? allSymbols.length
-        : Math.min(allSymbols.length, 150);
+        : Math.min(allSymbols.length, 250);
+  } else {
+    defaultCap =
+      source === 'laya'
+        ? params.watchlist === 'nifty50' || params.watchlist === 'personal' || params.watchlist === 'fno'
+          ? allSymbols.length
+          : Math.min(allSymbols.length, 250)
+        : params.watchlist === 'nifty50' || params.watchlist === 'personal'
+          ? allSymbols.length
+          : Math.min(allSymbols.length, 150);
+  }
+
   const scanLimit =
     params.maxSymbols && params.maxSymbols > 0
       ? Math.min(allSymbols.length, params.maxSymbols)
       : defaultCap;
-  const symbols = allSymbols.slice(0, scanLimit);
+  let symbols = allSymbols.slice(0, scanLimit);
 
-  const provider = getActiveDataProvider();
+  // =========================================================================
+  // PHASE 1 (UPSTOX-ONLY): BATCH FULL MARKET QUOTES + 401 SAFE FALLBACK
+  // =========================================================================
+  let quoteMap: Map<string, UpstoxFullMarketQuote> | null = null;
+  let batchQuoteMs: number | undefined;
+  let batchQuoteCount: number | undefined;
+  let fallbackNotice: string | undefined;
+
+  if (isUpstoxMode) {
+    try {
+      const batch = await fetchUpstoxBatchFullMarketQuotes(symbols);
+      quoteMap = batch.bySymbol;
+      batchQuoteMs = batch.elapsedMs;
+      batchQuoteCount = batch.count;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/401|unauthorized|invalid token/i.test(msg)) {
+        // Clean non-fatal fallback to Yahoo Finance exact code path!
+        isUpstoxMode = false;
+        effectiveProviderId = 'yahoo';
+        quoteMap = null;
+        fallbackNotice =
+          'Upstox token expired or rejected (401). Fell back cleanly to Yahoo Finance.';
+        // Restore Yahoo default cap if user did not pass explicit maxSymbols
+        if (!params.maxSymbols) {
+          const yahooCap =
+            source === 'laya'
+              ? params.watchlist === 'nifty50' || params.watchlist === 'personal' || params.watchlist === 'fno'
+                ? allSymbols.length
+                : Math.min(allSymbols.length, 250)
+              : params.watchlist === 'nifty50' || params.watchlist === 'personal'
+                ? allSymbols.length
+                : Math.min(allSymbols.length, 150);
+          symbols = allSymbols.slice(0, yahooCap);
+        }
+      }
+    }
+  }
+
+  // Strictly paced <= 2.5 req/s rate limiter ONLY for Upstox intraday/historical gaps
+  const upstoxRateLimit = isUpstoxMode ? createRateLimiter(2.5) : null;
+
+  // Phase 2.3 (Upstox-only): Empirical Laya Calibration per (watchlist, tf)
+  const layaCalibrationByTf = new Map<ScanTf, LayaCalibrationSummary>();
+  let primaryLayaCalibration: LayaCalibrationSummary | null = null;
+  if (isUpstoxMode && source === 'laya') {
+    for (const tf of tfs) {
+      const cal = calibrateLayaFromWarehouse(params.watchlist, tf, false);
+      if (cal) {
+        layaCalibrationByTf.set(tf, cal);
+        if (!primaryLayaCalibration) primaryLayaCalibration = cal;
+      }
+    }
+  }
+
   const bullAlerts: LiveReversalAlert[] = [];
   const bearAlerts: LiveReversalAlert[] = [];
   let scannedSymbols = 0;
@@ -170,8 +257,86 @@ export async function scanLiveReversalAlerts(params: {
 
   const activeTfSet = new Set<CandleTf>(tfs);
 
+  /**
+   * Loads symbol candles strictly isolated per provider:
+   * - Yahoo mode: exact original logic unchanged.
+   * - Upstox mode: reads ONLY 'upstox_readonly' candles, selectively hydrates missing
+   *   today intraday bars (<= 2.5 req/s), and patches forming bars from batch Full Market Quote.
+   */
+  async function loadCandlesForSymbol(
+    sym: string,
+    neededSet: Set<CandleTf>
+  ): Promise<Partial<Record<CandleTf, Candle[]>>> {
+    if (!isUpstoxMode) {
+      for (const rtf of neededSet) {
+        const minNeeded = rtf === '1M' ? 36 : rtf === '1W' ? 60 : rtf === '1D' ? 160 : 75;
+        const existing = getStoredCandles(sym, rtf);
+        const isPrimary = activeTfSet.has(rtf);
+        const shouldRefresh =
+          existing.length < minNeeded ||
+          (Boolean(params.forceRefresh) &&
+            (isPrimary || isCandleCacheStale(existing, rtf === '1D' ? 43200 : 86400)));
+        if (shouldRefresh) {
+          await fetchAndPersistCandles(sym, rtf, Boolean(params.forceRefresh && isPrimary)).catch(
+            () => null
+          );
+        }
+      }
+      return {
+        '5m': getStoredCandles(sym, '5m'),
+        '60m': getStoredCandles(sym, '60m'),
+        '1D': getStoredCandles(sym, '1D'),
+        '1W': getStoredCandles(sym, '1W'),
+        '1M': getStoredCandles(sym, '1M'),
+      };
+    }
+
+    // UPSTOX-ONLY ISOLATED PATH
+    const quote = quoteMap?.get(sym);
+    for (const rtf of neededSet) {
+      const minNeeded = rtf === '1M' ? 36 : rtf === '1W' ? 40 : rtf === '1D' ? 120 : 60;
+      const existing = getProviderStoredCandles(sym, rtf, undefined, undefined, 'upstox_readonly');
+
+      if (existing.length < minNeeded) {
+        if (upstoxRateLimit) await upstoxRateLimit();
+        await fetchAndPersistCandles(sym, rtf, false).catch(() => null);
+      } else if (
+        (rtf === '5m' || rtf === '60m') &&
+        activeTfSet.has(rtf) &&
+        isMissingTodayIntradayBars(existing, rtf, quote)
+      ) {
+        // Only call /v3/historical-candle/intraday when today's completed intraday bars are missing
+        if (upstoxRateLimit) await upstoxRateLimit();
+        await fetchUpstoxIntradayToday(sym, rtf).catch(() => null);
+      }
+    }
+
+    return {
+      '5m': patchCandlesWithLiveQuote(
+        getProviderStoredCandles(sym, '5m', undefined, undefined, 'upstox_readonly'),
+        '5m',
+        quote
+      ),
+      '60m': patchCandlesWithLiveQuote(
+        getProviderStoredCandles(sym, '60m', undefined, undefined, 'upstox_readonly'),
+        '60m',
+        quote
+      ),
+      '1D': patchCandlesWithLiveQuote(
+        getProviderStoredCandles(sym, '1D', undefined, undefined, 'upstox_readonly'),
+        '1D',
+        quote
+      ),
+      '1W': patchCandlesWithLiveQuote(
+        getProviderStoredCandles(sym, '1W', undefined, undefined, 'upstox_readonly'),
+        '1W',
+        quote
+      ),
+      '1M': getProviderStoredCandles(sym, '1M', undefined, undefined, 'upstox_readonly'),
+    };
+  }
+
   if (source === 'laya') {
-    // Optional proven HTF rules (N >= 20 && OOS >= 6) for secondary empirical boost when present
     const htfBpsByTf = new Map<ScanTf, HtfSetupBlueprint[]>();
     let totalProvenRules = 0;
     for (const tf of tfs) {
@@ -209,28 +374,8 @@ export async function scanLiveReversalAlerts(params: {
             for (const rtf of getHtfRequiredTfs(tf)) neededSet.add(rtf);
           }
 
-          for (const rtf of neededSet) {
-            const minNeeded = rtf === '1M' ? 36 : rtf === '1W' ? 60 : rtf === '1D' ? 160 : 75;
-            const existing = getStoredCandles(sym, rtf);
-            const isPrimary = activeTfSet.has(rtf);
-            const shouldRefresh =
-              existing.length < minNeeded ||
-              (Boolean(params.forceRefresh) &&
-                (isPrimary || isCandleCacheStale(existing, rtf === '1D' ? 43200 : 86400)));
-            if (shouldRefresh) {
-              await fetchAndPersistCandles(sym, rtf, Boolean(params.forceRefresh && isPrimary)).catch(
-                () => null
-              );
-            }
-          }
-
-          const candlesByTf: Partial<Record<CandleTf, Candle[]>> = {
-            '5m': getStoredCandles(sym, '5m'),
-            '60m': getStoredCandles(sym, '60m'),
-            '1D': getStoredCandles(sym, '1D'),
-            '1W': getStoredCandles(sym, '1W'),
-            '1M': getStoredCandles(sym, '1M'),
-          };
+          const candlesByTf = await loadCandlesForSymbol(sym, neededSet);
+          const quote = isUpstoxMode ? quoteMap?.get(sym) : undefined;
 
           for (const tf of tfs) {
             const tfPool = htfBpsByTf.get(tf) ?? [];
@@ -240,6 +385,7 @@ export async function scanLiveReversalAlerts(params: {
               ctf: tf,
               candlesByTf,
               provenHtfBlueprints: provenPool,
+              calibration: isUpstoxMode ? (layaCalibrationByTf.get(tf) ?? null) : null,
             });
             if (evalRes.blockedByExhaustion) {
               exhaustionBlockedCount++;
@@ -248,8 +394,12 @@ export async function scanLiveReversalAlerts(params: {
               abstainedCount++;
               continue;
             }
-            if (evalRes.pick.direction === 'BULL') bullAlerts.push(evalRes.pick);
-            else bearAlerts.push(evalRes.pick);
+            const finalPick = isUpstoxMode
+              ? applyUpstoxVolVwapAndAtr(evalRes.pick, candlesByTf, quote)
+              : evalRes.pick;
+
+            if (finalPick.direction === 'BULL') bullAlerts.push(finalPick);
+            else bearAlerts.push(finalPick);
           }
         } catch {
           // continue on symbol error
@@ -280,7 +430,7 @@ export async function scanLiveReversalAlerts(params: {
       source: 'laya',
       watchlist: params.watchlist,
       timeframes: tfs,
-      providerUsed: provider.id,
+      providerUsed: effectiveProviderId,
       updatedAt: new Date().toISOString(),
       scannedSymbols,
       totalSymbols: symbols.length,
@@ -289,6 +439,14 @@ export async function scanLiveReversalAlerts(params: {
       provenRuleCount: effectiveRuleCount,
       exhaustionBlockedCount,
       abstainedCount,
+      ...(fallbackNotice ? { fallbackNotice } : {}),
+      ...(isUpstoxMode
+        ? {
+            batchQuoteMs,
+            batchQuoteCount,
+            layaCalibration: primaryLayaCalibration,
+          }
+        : {}),
       bullAlerts: rankLayaAlerts(bullAlerts),
       bearAlerts: rankLayaAlerts(bearAlerts),
     };
@@ -298,7 +456,6 @@ export async function scanLiveReversalAlerts(params: {
   }
 
   if (source === 'htf') {
-    // Load strictly proven (N >= 20 && OOS >= 6) HTF blueprints per timeframe
     const htfBpsByTf = new Map<ScanTf, HtfSetupBlueprint[]>();
     let totalProvenRules = 0;
 
@@ -338,30 +495,8 @@ export async function scanLiveReversalAlerts(params: {
             for (const rtf of getHtfRequiredTfs(tf)) neededSet.add(rtf);
           }
 
-          for (const rtf of neededSet) {
-            const minNeeded = rtf === '1M' ? 36 : rtf === '1W' ? 60 : rtf === '1D' ? 160 : 75;
-            const existing = getStoredCandles(sym, rtf);
-            const isPrimary = activeTfSet.has(rtf);
-            // CausalHtfTracker builds forming 1D/1W bars from fresh primary intraday bars,
-            // so force-refreshing primary TFs (plus stale/missing higher TFs) stays fast and exact.
-            const shouldRefresh =
-              existing.length < minNeeded ||
-              (Boolean(params.forceRefresh) &&
-                (isPrimary || isCandleCacheStale(existing, rtf === '1D' ? 43200 : 86400)));
-            if (shouldRefresh) {
-              await fetchAndPersistCandles(sym, rtf, Boolean(params.forceRefresh && isPrimary)).catch(
-                () => null
-              );
-            }
-          }
-
-          const candlesByTf: Partial<Record<CandleTf, Candle[]>> = {
-            '5m': getStoredCandles(sym, '5m'),
-            '60m': getStoredCandles(sym, '60m'),
-            '1D': getStoredCandles(sym, '1D'),
-            '1W': getStoredCandles(sym, '1W'),
-            '1M': getStoredCandles(sym, '1M'),
-          };
+          const candlesByTf = await loadCandlesForSymbol(sym, neededSet);
+          const quote = isUpstoxMode ? quoteMap?.get(sym) : undefined;
 
           for (const tf of tfs) {
             const evalRes = evaluateLiveHtfForSymbol({ ctf: tf, candlesByTf });
@@ -385,8 +520,12 @@ export async function scanLiveReversalAlerts(params: {
             });
             if (!pick) continue;
 
-            if (pick.direction === 'BULL') bullAlerts.push(pick);
-            else bearAlerts.push(pick);
+            const finalPick = isUpstoxMode
+              ? applyUpstoxVolVwapAndAtr(pick, candlesByTf, quote)
+              : pick;
+
+            if (finalPick.direction === 'BULL') bullAlerts.push(finalPick);
+            else bearAlerts.push(finalPick);
           }
         } catch {
           // continue on symbol error
@@ -413,7 +552,7 @@ export async function scanLiveReversalAlerts(params: {
       watchlist: params.watchlist,
       timeframes: tfs,
       setupFilter,
-      providerUsed: provider.id,
+      providerUsed: effectiveProviderId,
       updatedAt: new Date().toISOString(),
       scannedSymbols,
       totalSymbols: symbols.length,
@@ -421,6 +560,8 @@ export async function scanLiveReversalAlerts(params: {
       hasProvenBlueprints: effectiveRuleCount > 0,
       provenRuleCount: effectiveRuleCount,
       exhaustionBlockedCount,
+      ...(fallbackNotice ? { fallbackNotice } : {}),
+      ...(isUpstoxMode ? { batchQuoteMs, batchQuoteCount } : {}),
       bullAlerts: rankHtfAlerts(bullAlerts),
       bearAlerts: rankHtfAlerts(bearAlerts),
     };
@@ -467,28 +608,8 @@ export async function scanLiveReversalAlerts(params: {
           for (const rtf of getRequiredTfsForCtf(tf)) neededSet.add(rtf);
         }
 
-        for (const rtf of neededSet) {
-          const minNeeded = rtf === '1M' ? 36 : rtf === '1W' ? 60 : rtf === '1D' ? 160 : 75;
-          const existing = getStoredCandles(sym, rtf);
-          const isPrimary = activeTfSet.has(rtf);
-          const shouldRefresh =
-            existing.length < minNeeded ||
-            (Boolean(params.forceRefresh) &&
-              (isPrimary || isCandleCacheStale(existing, rtf === '1D' ? 43200 : 86400)));
-          if (shouldRefresh) {
-            await fetchAndPersistCandles(sym, rtf, Boolean(params.forceRefresh && isPrimary)).catch(
-              () => null
-            );
-          }
-        }
-
-        const candlesByTf: Partial<Record<CandleTf, Candle[]>> = {
-          '5m': getStoredCandles(sym, '5m'),
-          '60m': getStoredCandles(sym, '60m'),
-          '1D': getStoredCandles(sym, '1D'),
-          '1W': getStoredCandles(sym, '1W'),
-          '1M': getStoredCandles(sym, '1M'),
-        };
+        const candlesByTf = await loadCandlesForSymbol(sym, neededSet);
+        const quote = isUpstoxMode ? quoteMap?.get(sym) : undefined;
 
         for (const tf of tfs) {
           const tfPool = blueprintsByTf.get(tf) ?? [];
@@ -506,8 +627,12 @@ export async function scanLiveReversalAlerts(params: {
           }
           if (!evalRes.pick) continue;
 
-          if (evalRes.pick.direction === 'BULL') bullAlerts.push(evalRes.pick);
-          else bearAlerts.push(evalRes.pick);
+          const finalPick = isUpstoxMode
+            ? applyUpstoxVolVwapAndAtr(evalRes.pick, candlesByTf, quote)
+            : evalRes.pick;
+
+          if (finalPick.direction === 'BULL') bullAlerts.push(finalPick);
+          else bearAlerts.push(finalPick);
         }
       } catch {
         // continue on symbol error
@@ -533,7 +658,7 @@ export async function scanLiveReversalAlerts(params: {
     source: 'explorer',
     watchlist: params.watchlist,
     timeframes: tfs,
-    providerUsed: provider.id,
+    providerUsed: effectiveProviderId,
     updatedAt: new Date().toISOString(),
     scannedSymbols,
     totalSymbols: symbols.length,
@@ -541,6 +666,8 @@ export async function scanLiveReversalAlerts(params: {
     hasProvenBlueprints: effectiveRuleCount > 0,
     provenRuleCount: effectiveRuleCount,
     exhaustionBlockedCount,
+    ...(fallbackNotice ? { fallbackNotice } : {}),
+    ...(isUpstoxMode ? { batchQuoteMs, batchQuoteCount } : {}),
     bullAlerts: rankExplorerAlerts(bullAlerts),
     bearAlerts: rankExplorerAlerts(bearAlerts),
   };

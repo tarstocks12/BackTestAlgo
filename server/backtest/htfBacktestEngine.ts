@@ -20,6 +20,7 @@ import type {
 import {
   fetchAndPersistCandles,
   getActiveDataProvider,
+  getProviderStoredCandles,
 } from '../brokers/brokerManager.ts';
 import {
   ensureAllNseSymbols,
@@ -37,7 +38,6 @@ import {
 } from '../indicators/tsiWaveTrendEngine.ts';
 import {
   getLatestHtfBacktestRun,
-  getStoredCandles,
   saveHtfBacktestRun,
 } from '../storage/candleStore.ts';
 
@@ -1427,7 +1427,7 @@ async function executeHtfBacktest(
                 : rtf === '60m'
                   ? 1200
                   : 1800;
-        const existing = getStoredCandles(sym, rtf);
+        const existing = getProviderStoredCandles(sym, rtf);
         if (existing.length < minNeeded) {
           await fetchAndPersistCandles(sym, rtf, false).catch(() => null);
           if (activeHtfRunId !== runId) {
@@ -1436,7 +1436,7 @@ async function executeHtfBacktest(
         }
       }
 
-      const ctfCandles = getStoredCandles(sym, config.timeframe);
+      const ctfCandles = getProviderStoredCandles(sym, config.timeframe);
       if (ctfCandles.length < 65) continue;
 
       const candleMap = new Map<number, number>();
@@ -1455,7 +1455,7 @@ async function executeHtfBacktest(
       const ctfState = new IncrementalTsiWtState();
       const trackers = new Map<CandleTf, CausalHtfTracker>();
       for (const htf of higherTfsForCtf) {
-        const hist = getStoredCandles(sym, htf);
+        const hist = getProviderStoredCandles(sym, htf);
         if (hist.length > 0) {
           trackers.set(htf, new CausalHtfTracker(htf, hist));
         }
@@ -1890,11 +1890,11 @@ async function executeHtfBacktest(
       }
       const sym = symbols[sIdx];
       const candlesByTf: Partial<Record<CandleTf, Candle[]>> = {
-        '5m': getStoredCandles(sym, '5m'),
-        '60m': getStoredCandles(sym, '60m'),
-        '1D': getStoredCandles(sym, '1D'),
-        '1W': getStoredCandles(sym, '1W'),
-        '1M': getStoredCandles(sym, '1M'),
+        '5m': getProviderStoredCandles(sym, '5m'),
+        '60m': getProviderStoredCandles(sym, '60m'),
+        '1D': getProviderStoredCandles(sym, '1D'),
+        '1W': getProviderStoredCandles(sym, '1W'),
+        '1M': getProviderStoredCandles(sym, '1M'),
       };
       const evalRes = evaluateLiveHtfForSymbol({ ctf: config.timeframe, candlesByTf });
       if (!evalRes) continue;

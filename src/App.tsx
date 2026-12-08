@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { BacktestExplorer } from './components/BacktestExplorer';
 import { ChartModal } from './components/ChartModal';
 import { HtfBacktestExplorer } from './components/HtfBacktestExplorer';
-import { LiveAlertsBoard } from './components/LiveAlertsBoard';
+import { LiveAlertsBoard, type AlertRiskOverlay } from './components/LiveAlertsBoard';
 import { SettingsPanel } from './components/SettingsPanel';
 import { WaveTrendDashboardView } from './niftyPulse/components/WaveTrendDashboardView';
 import { XtsiDashboardView } from './niftyPulse/components/XtsiDashboardView';
@@ -41,6 +41,7 @@ interface ChartModalState {
     netPct: number;
     score?: number;
   } | null;
+  alertRiskOverlay?: AlertRiskOverlay | null;
 }
 
 export default function App() {
@@ -397,7 +398,15 @@ export default function App() {
 
         {activeTab === 'alerts' && (
           <LiveAlertsBoard
-            onOpenChart={(symbol, tf) => setChartModal({ symbol, tf, tradeOverlay: null })}
+            activeProvider={dataFeedStatus?.activeProvider ?? 'yahoo'}
+            onOpenChart={(symbol, tf, alertRiskOverlay) =>
+              setChartModal({
+                symbol,
+                tf,
+                tradeOverlay: null,
+                alertRiskOverlay: alertRiskOverlay ?? null,
+              })
+            }
           />
         )}
 
@@ -472,6 +481,7 @@ export default function App() {
           symbol={chartModal.symbol}
           initialTf={chartModal.tf}
           tradeOverlay={chartModal.tradeOverlay}
+          alertRiskOverlay={chartModal.alertRiskOverlay}
           onClose={() => setChartModal(null)}
         />
       )}

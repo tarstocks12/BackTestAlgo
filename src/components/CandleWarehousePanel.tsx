@@ -1,9 +1,16 @@
-import { ArrowDown, ArrowUp, ArrowUpDown, Download, RefreshCw, Square } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, Download, RefreshCw, Square, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { CandleTf, WarehouseCoverageRow, WarehouseSummary, WatchlistKey } from '../types/lab';
+import type {
+  CandleTf,
+  DataProviderId,
+  WarehouseCoverageRow,
+  WarehouseSummary,
+  WatchlistKey,
+} from '../types/lab';
 
 interface CandleWarehousePanelProps {
   summary: WarehouseSummary | null;
+  activeProvider?: DataProviderId;
   onRefresh: () => void;
 }
 
@@ -39,11 +46,18 @@ function fmtTfLabel(tf: CandleTf): string {
   return tf === '60m' ? '1H' : tf;
 }
 
-export function CandleWarehousePanel({ summary, onRefresh }: CandleWarehousePanelProps) {
+export function CandleWarehousePanel({
+  summary,
+  activeProvider = 'yahoo',
+  onRefresh,
+}: CandleWarehousePanelProps) {
+  const isUpstoxActive = activeProvider === 'upstox_readonly';
   const [watchlist, setWatchlist] = useState<WatchlistKey>('fno');
   const [selectedTfs, setSelectedTfs] = useState<CandleTf[]>(['5m', '60m', '1D', '1W']);
   const [maxSymbols, setMaxSymbols] = useState<number>(50);
   const [busy, setBusy] = useState(false);
+  const [purging, setPurging] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [sortKey, setSortKey] = useState<CovSortKey>('tf');
@@ -90,6 +104,37 @@ export function CandleWarehousePanel({ summary, onRefresh }: CandleWarehousePane
   async function stopBackfill() {
     await fetch('/api/backfill/cancel', { method: 'POST' }).catch(() => null);
     onRefresh();
+  }
+
+  async function purgeYahooAndBackfill() {
+    setError(null);
+    setNotice(null);
+    setPurging(true);
+    try {
+      const res = await fetch('/api/warehouse/purge-yahoo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          watchlist,
+          timeframes: selectedTfs,
+          maxSymbols: maxSymbols > 0 ? maxSymbols : undefined,
+          startBackfill: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Could not purge Yahoo cache');
+      } else {
+        setNotice(
+          `Purged ${(data.deletedRows ?? 0).toLocaleString()} stale Yahoo Finance candle rows and started Upstox backfill.`
+        );
+        onRefresh();
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Request failed');
+    } finally {
+      setPurging(false);
+    }
   }
 
   const bf = summary?.backfill;
@@ -183,26 +228,41 @@ export function CandleWarehousePanel({ summary, onRefresh }: CandleWarehousePane
               2.5 req/sec with automatic exponential backoff. Select a watchlist and any combination of the 4 timeframes.
             </p>
           </div>
-          {bf?.running ? (
-            <button
-              type="button"
-              onClick={stopBackfill}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-rose-600 hover:bg-rose-500 text-white transition-colors self-start"
-            >
-              <Square className="w-3.5 h-3.5" />
-              <span>Stop Queue</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={startBackfill}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors self-start"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>{busy ? 'Starting...' : 'Start Backfill'}</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2 self-start">
+            {isUpstoxActive && !bf?.running && (
+              <button
+                type="button"
+                disabled={purging || busy}
+                onClick={purgeYahooAndBackfill}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200 disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>
+                  {purging ? 'Purging & Starting...' : 'Purge Stale Yahoo Cache & Backfill Upstox'}
+                </span>
+              </button>
+            )}
+            {bf?.running ? (
+              <button
+                type="button"
+                onClick={stopBackfill}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-rose-600 hover:bg-rose-500 text-white transition-colors"
+              >
+                <Square className="w-3.5 h-3.5" />
+                <span>Stop Queue</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy || purging}
+                onClick={startBackfill}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{busy ? 'Starting...' : 'Start Backfill'}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-800/80">
@@ -256,6 +316,12 @@ export function CandleWarehousePanel({ summary, onRefresh }: CandleWarehousePane
             />
           </div>
         </div>
+
+        {notice && (
+          <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-200">
+            {notice}
+          </div>
+        )}
 
         {error && (
           <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">

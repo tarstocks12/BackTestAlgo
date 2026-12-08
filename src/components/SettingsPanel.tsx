@@ -71,7 +71,11 @@ export function SettingsPanel({
       {subTab === 'broker' ? (
         <BrokerStatusPanel status={dataFeedStatus} onRefresh={onRefreshDataFeed} />
       ) : (
-        <CandleWarehousePanel summary={warehouseSummary} onRefresh={onRefreshWarehouse} />
+        <CandleWarehousePanel
+          summary={warehouseSummary}
+          activeProvider={dataFeedStatus?.activeProvider ?? 'yahoo'}
+          onRefresh={onRefreshWarehouse}
+        />
       )}
     </div>
   );

@@ -14,6 +14,8 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type {
+  AuditTf,
+  DataProviderId,
   HtfSetupFilter,
   LiveAlertsAuditPayload,
   LiveAlertSource,
@@ -33,6 +35,7 @@ interface LiveAlertsAuditSectionProps {
   source: LiveAlertSource;
   watchlist: WatchlistKey;
   setupFilter: HtfSetupFilter;
+  providerUsed?: DataProviderId;
   onOpenChart: (symbol: string, tf: ScanTf) => void;
   externalAuditCache?: Record<string, LiveAlertsAuditPayload>;
   onAuditLoaded?: (cacheKey: string, payload: LiveAlertsAuditPayload) => void;
@@ -40,7 +43,8 @@ interface LiveAlertsAuditSectionProps {
     source: LiveAlertSource,
     watchlist: WatchlistKey,
     setupFilter: HtfSetupFilter,
-    force: boolean
+    force: boolean,
+    auditTf?: AuditTf
   ) => Promise<LiveAlertsAuditPayload | null>;
 }
 
@@ -138,15 +142,27 @@ export function LiveAlertsAuditSection({
   source,
   watchlist,
   setupFilter,
+  providerUsed = 'yahoo',
   onOpenChart,
   externalAuditCache,
   onAuditLoaded,
   onRequestAudit,
 }: LiveAlertsAuditSectionProps) {
+  const isUpstoxMode = providerUsed === 'upstox_readonly';
+  const [auditTfBySource, setAuditTfBySource] = useState<Record<LiveAlertSource, AuditTf>>({
+    explorer: '1D',
+    htf: '1D',
+    laya: '1D',
+  });
+  const effectiveAuditTf: AuditTf = isUpstoxMode ? auditTfBySource[source] : '1D';
+
   const isHtfMode = source === 'htf';
   const isLayaMode = source === 'laya';
   const effectiveFilter: HtfSetupFilter = isHtfMode ? setupFilter : 'ALL';
-  const cacheKey = `${source}|${watchlist}|${effectiveFilter}`;
+  const cacheKey =
+    effectiveAuditTf === '1D'
+      ? `${source}|${watchlist}|${effectiveFilter}`
+      : `${source}|${watchlist}|${effectiveFilter}|${effectiveAuditTf}`;
   const engineLabel = isLayaMode
     ? 'Laya Intel'
     : isHtfMode
@@ -206,7 +222,7 @@ export function LiveAlertsAuditSection({
     try {
       let parsed: LiveAlertsAuditPayload | null = null;
       if (onRequestAudit) {
-        parsed = await onRequestAudit(source, watchlist, effectiveFilter, force);
+        parsed = await onRequestAudit(source, watchlist, effectiveFilter, force, effectiveAuditTf);
         if (signal?.aborted) return;
         if (!parsed) {
           setErrorByKey((prev) => ({
@@ -220,6 +236,7 @@ export function LiveAlertsAuditSection({
           source,
           watchlist,
           setupFilter: effectiveFilter,
+          auditTf: effectiveAuditTf,
           force: force ? '1' : '0',
         });
         const res = await fetch(`/api/alerts/audit?${qs.toString()}`, { signal });
@@ -606,7 +623,7 @@ export function LiveAlertsAuditSection({
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => onOpenChart(pick.symbol, '1D')}
+                            onClick={() => onOpenChart(pick.symbol, effectiveAuditTf)}
                             className="font-semibold text-slate-100 hover:text-sky-400 transition-colors text-left"
                           >
                             {pick.symbol}
@@ -847,6 +864,41 @@ export function LiveAlertsAuditSection({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Upstox-Only Audit Timeframe Selector: 1D | 1H | 5m (hidden in Yahoo default mode) */}
+            {isUpstoxMode && (
+              <div
+                role="group"
+                aria-label="Audit Timeframe"
+                className="inline-flex items-center rounded-lg border border-slate-700 bg-[#090d14] p-0.5"
+              >
+                <span className="px-2 text-[10px] uppercase tracking-wider text-slate-500">
+                  Audit TF
+                </span>
+                {(
+                  [
+                    { id: '1D' as const, label: '1D' },
+                    { id: '60m' as const, label: '1H' },
+                    { id: '5m' as const, label: '5m' },
+                  ]
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() =>
+                      setAuditTfBySource((prev) => ({ ...prev, [source]: item.id }))
+                    }
+                    className={`px-2 py-1 rounded-md text-xs font-mono-num font-medium transition-colors ${
+                      effectiveAuditTf === item.id
+                        ? 'bg-sky-500/20 text-sky-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {/* Session Date Selector */}
             <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#090d14] px-2.5 py-1.5">
               <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />

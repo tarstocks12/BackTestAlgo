@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import type {
+  AuditTf,
   BacktestConfig,
   CandleTf,
   ChartModalPayload,
@@ -14,8 +15,14 @@ import type {
   ScanTf,
   WatchlistKey,
 } from './src/types/lab.ts';
-import { scanLiveReversalAlerts } from './server/alerts/liveAlertEngine.ts';
-import { getLiveAlertsAudit } from './server/alerts/liveAuditEngine.ts';
+import {
+  clearLiveAlertsCache,
+  scanLiveReversalAlerts,
+} from './server/alerts/liveAlertEngine.ts';
+import {
+  clearLiveAuditCache,
+  getLiveAlertsAudit,
+} from './server/alerts/liveAuditEngine.ts';
 import {
   getCachedOrPersistedHtfBacktest,
   getHtfBacktestProgress,
@@ -40,6 +47,7 @@ import {
   fetchUpstoxFullMarketQuote,
   getActiveDataProvider,
   getDataFeedStatusPayload,
+  getProviderStoredCandles,
   getRequiredTfsForCtf,
   setActiveDataProvider,
 } from './server/brokers/brokerManager.ts';
@@ -55,9 +63,15 @@ import {
   getMappedHtf1,
 } from './server/indicators/tsiWaveTrendEngine.ts';
 import {
+  computeAtr14,
+  computeAtrRiskLevels,
+  computeVolAndVwapMetrics,
+} from './server/indicators/upstoxEnrichment.ts';
+import {
   getCandleDb,
   getStoredCandles,
   getWarehouseCoverage,
+  purgeCandlesBySource,
 } from './server/storage/candleStore.ts';
 import { getWaveTrendDashboardData } from './server/niftyPulse/wavetrendService.ts';
 import {
@@ -101,6 +115,13 @@ function parseAlertSource(val: unknown): LiveAlertSource {
   if (raw === 'htf') return 'htf';
   if (raw === 'laya') return 'laya';
   return 'explorer';
+}
+
+function parseAuditTf(val: unknown): AuditTf {
+  const raw = String(val ?? '1D').trim();
+  if (raw === '1H' || raw === '1h' || raw === '60m') return '60m';
+  if (raw === '5m' || raw === '5M') return '5m';
+  return '1D';
 }
 
 function defaultLookbackDays(tf: ScanTf): number {
@@ -194,6 +215,8 @@ async function createServer() {
       res.status(400).json({ error: result.error, status: getDataFeedStatusPayload() });
       return;
     }
+    clearLiveAlertsCache();
+    clearLiveAuditCache();
     res.json({ ok: true, status: getDataFeedStatusPayload() });
   };
 
@@ -229,6 +252,8 @@ async function createServer() {
         res.status(400).json({ error: result.error, status: result.status });
         return;
       }
+      clearLiveAlertsCache();
+      clearLiveAuditCache();
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
@@ -253,6 +278,8 @@ async function createServer() {
       return;
     }
     const status = clearProviderRuntimeToken(rawId);
+    clearLiveAlertsCache();
+    clearLiveAuditCache();
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, status });
   });
@@ -322,6 +349,61 @@ async function createServer() {
 
   app.post('/api/backfill/cancel', (_req, res) => {
     res.json(cancelBackfillJob());
+  });
+
+  /**
+   * PHASE 1.1 (STRICTLY UPSTOX-ONLY):
+   * Parameterized purge of stale Yahoo Finance cached candles when Upstox Read-Only is active,
+   * followed by an optional Upstox backfill job. Strictly rejected in Yahoo mode.
+   */
+  app.post('/api/warehouse/purge-yahoo', async (req, res) => {
+    try {
+      const provider = getActiveDataProvider();
+      if (provider.id !== 'upstox_readonly') {
+        res.status(400).json({
+          error:
+            'Purging Yahoo cache is only available when Upstox Read-Only Market Data is active.',
+        });
+        return;
+      }
+
+      const purged = purgeCandlesBySource('yahoo');
+      clearLiveAlertsCache();
+      clearLiveAuditCache();
+
+      const shouldBackfill = req.body?.startBackfill !== false;
+      let backfillStatus = getBackfillStatus();
+      if (shouldBackfill) {
+        const watchlist = parseWatchlist(req.body?.watchlist, 'fno');
+        const rawTfs = Array.isArray(req.body?.timeframes)
+          ? req.body.timeframes
+          : ['5m', '60m', '1D', '1W'];
+        const timeframes = rawTfs
+          .map((t: unknown) => parseScanTf(t, '1D'))
+          .filter((t: CandleTf, i: number, arr: CandleTf[]) => arr.indexOf(t) === i);
+        const maxSymbols =
+          req.body?.maxSymbols != null
+            ? Math.max(1, Math.min(2500, Number(req.body.maxSymbols)))
+            : undefined;
+
+        backfillStatus = await startBackfillJob({
+          watchlist,
+          timeframes: timeframes.length ? timeframes : ['5m', '60m', '1D', '1W'],
+          forceRefresh: true,
+          maxSymbols,
+        });
+      }
+
+      res.json({
+        ok: true,
+        deletedRows: purged.deletedRows,
+        backfill: backfillStatus,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to purge Yahoo cache',
+      });
+    }
   });
 
   // =========================================================================
@@ -496,6 +578,7 @@ async function createServer() {
       const source = parseAlertSource(req.query.source);
       const watchlist = parseWatchlist(req.query.watchlist, 'fno');
       const setupFilter = req.query.setupFilter ? parseSetupFilter(req.query.setupFilter, 'ALL') : 'ALL';
+      const auditTf = parseAuditTf(req.query.auditTf);
       const forceRefresh = req.query.force === '1' || req.query.force === 'true';
       const maxSymbols = req.query.maxSymbols
         ? Math.max(5, Math.min(250, Number(req.query.maxSymbols)))
@@ -505,6 +588,7 @@ async function createServer() {
         source,
         watchlist,
         setupFilter,
+        auditTf,
         forceRefresh,
         maxSymbols,
       });
@@ -524,22 +608,29 @@ async function createServer() {
       const timeframe = parseScanTf(req.query.tf ?? req.query.timeframe, '5m');
       const htf1 = getMappedHtf1(timeframe);
       const reqTfs = getRequiredTfsForCtf(timeframe);
+      const provider = getActiveDataProvider();
+      const isUpstox = provider.id === 'upstox_readonly';
+
+      const readSymCandles = (tf: CandleTf) =>
+        isUpstox
+          ? getProviderStoredCandles(rawSym, tf, undefined, undefined, 'upstox_readonly')
+          : getStoredCandles(rawSym, tf);
 
       for (const tf of reqTfs) {
-        const stored = getStoredCandles(rawSym, tf);
+        const stored = readSymCandles(tf);
         const minBars = tf === '1M' ? 36 : tf === '1W' ? 60 : 70;
         if (stored.length < minBars) {
           await fetchAndPersistCandles(rawSym, tf, false).catch(() => null);
         }
       }
 
-      const ctfCandles = getStoredCandles(rawSym, timeframe);
+      const ctfCandles = readSymCandles(timeframe);
       if (ctfCandles.length < 30) {
         res.status(404).json({ error: `Insufficient ${timeframe} candle history stored for ${rawSym}` });
         return;
       }
 
-      const htf1Candles = htf1 === timeframe ? ctfCandles : getStoredCandles(rawSym, htf1);
+      const htf1Candles = htf1 === timeframe ? ctfCandles : readSymCandles(htf1);
 
       const indicatorBars = computePureOscillatorSeries({
         ctf: timeframe,
@@ -552,14 +643,39 @@ async function createServer() {
       const firstChartTime = chartCandles[0]?.time ?? 0;
       const chartIndicators = indicatorBars.filter((b) => b.time >= firstChartTime);
 
+      // PHASE 2.4 / 2.5 (STRICTLY UPSTOX-ONLY): attach ATR(14) Stop/Target & Vol/VWAP levels
+      let upstoxRiskLevels: ChartModalPayload['upstoxRiskLevels'];
+      if (isUpstox && ctfCandles.length >= 16) {
+        const lastClose = ctfCandles[ctfCandles.length - 1].close;
+        const atr14 = computeAtr14(ctfCandles, 14);
+        if (atr14 !== null && atr14 > 0 && lastClose > 0) {
+          const bull = computeAtrRiskLevels(lastClose, 'BULL', atr14);
+          const bear = computeAtrRiskLevels(lastClose, 'BEAR', atr14);
+          const intraday5m =
+            timeframe === '5m' ? ctfCandles : readSymCandles('5m');
+          const volVwap = computeVolAndVwapMetrics(ctfCandles, timeframe, undefined, intraday5m);
+          upstoxRiskLevels = {
+            atr14: Math.round(atr14 * 100) / 100,
+            stopLossBull: bull.stopLoss,
+            targetBull: bull.targetPrice,
+            stopLossBear: bear.stopLoss,
+            targetBear: bear.targetPrice,
+            riskReward: bull.riskReward,
+            volRatio: volVwap.volRatio,
+            vwapDistAtr: volVwap.vwapDistAtr,
+          };
+        }
+      }
+
       const payload: ChartModalPayload = {
         symbol: rawSym,
         timeframe,
         htf1,
-        providerUsed: getActiveDataProvider().id,
+        providerUsed: provider.id,
         candles: chartCandles,
         indicatorBars: chartIndicators,
         tradeOverlay: null,
+        ...(upstoxRiskLevels ? { upstoxRiskLevels } : {}),
       };
       res.json(payload);
     } catch (err) {

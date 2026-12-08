@@ -4,6 +4,8 @@ export type CandleTf = '5m' | '60m' | '1D' | '1W' | '1M';
 
 export type ScanTf = '5m' | '60m' | '1D' | '1W';
 
+export type AuditTf = '1D' | '60m' | '5m';
+
 export type DataProviderId = 'yahoo' | 'upstox_readonly' | 'dhan_readonly';
 
 export type SignalDirection = 'BULL' | 'BEAR';
@@ -456,6 +458,19 @@ export interface HtfBacktestRunResult {
   trades: HtfBacktestTrade[];
 }
 
+export interface LayaCalibrationSummary {
+  watchlist: WatchlistKey;
+  timeframe: ScanTf;
+  temperature: number;
+  conformalQuantile: number;
+  ece: number;
+  brierScore: number;
+  autoPrecisionPct: number;
+  fitSamples: number;
+  valSamples: number;
+  calibratedAt: string;
+}
+
 export interface LiveReversalAlert {
   id: string;
   source?: LiveAlertSource;
@@ -502,6 +517,14 @@ export interface LiveReversalAlert {
   layaRoute?: 'auto' | 'review';
   layaPredictionSetSize?: number;
   layaRegimeLabel?: string;
+  // Upstox-Only Exchange Volume / Live VWAP & ATR(14) Risk Levels (undefined in Yahoo mode)
+  volRatio?: number;
+  vwap?: number;
+  vwapDistAtr?: number;
+  atr14?: number;
+  stopLoss?: number;
+  targetPrice?: number;
+  riskReward?: number;
   // Matched Rule Summary & Out-of-Sample Proof
   matchedRuleSummary?: string;
   proof: {
@@ -530,6 +553,11 @@ export interface LiveAlertsPayload {
   provenRuleCount?: number;
   exhaustionBlockedCount?: number;
   abstainedCount?: number;
+  // Upstox-only telemetry & fallback notice (undefined in Yahoo mode)
+  fallbackNotice?: string;
+  batchQuoteMs?: number;
+  batchQuoteCount?: number;
+  layaCalibration?: LayaCalibrationSummary | null;
   bullAlerts: LiveReversalAlert[];
   bearAlerts: LiveReversalAlert[];
 }
@@ -572,6 +600,8 @@ export interface LiveAlertsAuditPayload {
   source: LiveAlertSource;
   watchlist: WatchlistKey;
   setupFilter?: HtfSetupFilter;
+  auditTf?: AuditTf;
+  providerUsed?: DataProviderId;
   updatedAt: string;
   symbolsAudited: number;
   daysAudited: number;
@@ -587,6 +617,16 @@ export interface ChartModalPayload {
   providerUsed: DataProviderId;
   candles: Candle[];
   indicatorBars: TsiWtBar[];
+  upstoxRiskLevels?: {
+    atr14: number;
+    stopLossBull: number;
+    targetBull: number;
+    stopLossBear: number;
+    targetBear: number;
+    riskReward: number;
+    volRatio: number | null;
+    vwapDistAtr: number | null;
+  } | null;
   tradeOverlay?: {
     direction: SignalDirection;
     entryTime: number;
@@ -595,5 +635,11 @@ export interface ChartModalPayload {
     exitPrice: number;
     netPct: number;
     score?: number;
+    atr14?: number;
+    stopLoss?: number;
+    targetPrice?: number;
+    riskReward?: number;
+    volRatio?: number;
+    vwapDistAtr?: number;
   } | null;
 }

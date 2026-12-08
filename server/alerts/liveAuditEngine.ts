@@ -1,9 +1,11 @@
 import type {
+  AuditTf,
   Candle,
   CandleTf,
   HtfSetupBlueprint,
   HtfSetupFilter,
   HtfSetupType,
+  LayaCalibrationSummary,
   LiveAlertsAuditPayload,
   LiveAlertSource,
   LiveAuditDayEntry,
@@ -13,7 +15,11 @@ import type {
   TsiWtBar,
   WatchlistKey,
 } from '../../src/types/lab.ts';
-import { fetchAndPersistCandles } from '../brokers/brokerManager.ts';
+import {
+  fetchAndPersistCandles,
+  getActiveDataProvider,
+  getProviderStoredCandles,
+} from '../brokers/brokerManager.ts';
 import { ensureAllNseSymbols, getWatchlistSymbols } from '../brokers/nseSession.ts';
 import {
   computeCascadingMtfScore,
@@ -36,14 +42,18 @@ import {
   IncrementalTsiWtState,
   type OscSnapshot,
 } from '../indicators/tsiWaveTrendEngine.ts';
-import { evaluateLayaReversal } from '../indicators/layaReversalEngine.ts';
+import {
+  calibrateLayaFromWarehouse,
+  evaluateLayaReversal,
+} from '../indicators/layaReversalEngine.ts';
+import { computeAtrRiskLevels } from '../indicators/upstoxEnrichment.ts';
 import {
   getPersistedBlueprints,
   getPersistedHtfBlueprints,
   getStoredCandles,
 } from '../storage/candleStore.ts';
 
-const AUDIT_TTL_MS = 15 * 60 * 1000; // 15 minutes per (source, watchlist, setupFilter)
+const AUDIT_TTL_MS = 15 * 60 * 1000; // 15 minutes per (provider, source, watchlist, setupFilter, auditTf)
 const TARGET_AUDIT_DAYS = 30;
 const PICKS_PER_SIDE = 20;
 
@@ -54,6 +64,10 @@ interface CachedAudit {
 
 const auditCache = new Map<string, CachedAudit>();
 const auditInFlight = new Map<string, Promise<LiveAlertsAuditPayload>>();
+
+export function clearLiveAuditCache(): void {
+  auditCache.clear();
+}
 
 function r2(n: number): number {
   return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
@@ -436,7 +450,8 @@ function scoreLayaCandidate(
   prevSig: DailyEvalFrame | null,
   sig: DailyEvalFrame,
   out: DailyEvalFrame,
-  provenHtfBlueprints: HtfSetupBlueprint[]
+  provenHtfBlueprints: HtfSetupBlueprint[],
+  calibration?: LayaCalibrationSummary | null
 ): { candidate: ScoredCandidate | null; abstained: boolean } {
   const rawMovePct = sig.close > 0 ? ((out.close - sig.close) / sig.close) * 100 : 0;
   if (!Number.isFinite(rawMovePct) || Math.abs(rawMovePct) > 22) {
@@ -457,6 +472,8 @@ function scoreLayaCandidate(
     dailyMovePct: priorDailyMovePct,
     strictLatestFresh: true,
     provenHtfBlueprints,
+    calibratedTemperature: calibration?.temperature,
+    calibratedConformalQuantile: calibration?.conformalQuantile,
   });
 
   if (decision.abstain || decision.unbound || decision.route !== 'auto' || !decision.direction) {
@@ -495,10 +512,49 @@ function scoreLayaCandidate(
   };
 }
 
+function rankAuditSide(list: ScoredCandidate[]): LiveAuditPickRecord[] {
+  return list
+    .sort((a, b) => {
+      if (a.strictTrigger !== b.strictTrigger) return a.strictTrigger ? -1 : 1;
+      if (b.signalScore !== a.signalScore) return b.signalScore - a.signalScore;
+      if ((b.layaConfidence ?? 0) !== (a.layaConfidence ?? 0)) {
+        return (b.layaConfidence ?? 0) - (a.layaConfidence ?? 0);
+      }
+      return a.ctfWtBars - b.ctfWtBars;
+    })
+    .slice(0, PICKS_PER_SIDE)
+    .map((c, idx) => ({
+      rank: idx + 1,
+      symbol: c.symbol,
+      prediction: c.direction,
+      signalScore: c.signalScore,
+      mtfScore: c.mtfScore,
+      setupTier: c.setupTier,
+      strictTrigger: c.strictTrigger,
+      layaConfidence: c.layaConfidence,
+      layaFollowThrough: c.layaFollowThrough,
+      layaTrapRisk: c.layaTrapRisk,
+      layaRoute: c.layaRoute,
+      layaPredictionSetSize: c.layaPredictionSetSize,
+      layaRegimeLabel: c.layaRegimeLabel,
+      ctfWt1: c.ctfWt1,
+      ctfWtBars: c.ctfWtBars,
+      ctfTsi: c.ctfTsi,
+      htfWt1: c.htfWt1,
+      htfTsi: c.htfTsi,
+      entryClose: c.entryClose,
+      outcomeClose: c.outcomeClose,
+      pnlPercent: c.pnlPercent,
+      directionalPnl: c.directionalPnl,
+      actualOutcome: c.actualOutcome,
+    }));
+}
+
 export async function getLiveAlertsAudit(params: {
   source: LiveAlertSource;
   watchlist: WatchlistKey;
   setupFilter?: HtfSetupFilter;
+  auditTf?: AuditTf;
   forceRefresh?: boolean;
   maxSymbols?: number;
 }): Promise<LiveAlertsAuditPayload> {
@@ -506,15 +562,27 @@ export async function getLiveAlertsAudit(params: {
     params.source === 'htf' ? 'htf' : params.source === 'laya' ? 'laya' : 'explorer';
   const setupFilter: HtfSetupFilter = source === 'htf' ? (params.setupFilter ?? 'ALL') : 'ALL';
 
+  const activeProvider = getActiveDataProvider();
+  const isUpstox = activeProvider.id === 'upstox_readonly';
+
+  // STRICT ISOLATION: Yahoo mode ALWAYS runs 1D audit unchanged; 1H/5m audit is Upstox-only
+  const requestedTf: AuditTf =
+    params.auditTf === '60m' || params.auditTf === '5m' ? params.auditTf : '1D';
+  const effectiveAuditTf: AuditTf = isUpstox ? requestedTf : '1D';
+
   const latestRunId =
     source === 'htf' || source === 'laya'
-      ? getPersistedHtfBlueprints('1D', params.watchlist).runId ??
+      ? getPersistedHtfBlueprints(effectiveAuditTf, params.watchlist).runId ??
+        getPersistedHtfBlueprints('1D', params.watchlist).runId ??
         getPersistedHtfBlueprints('1D').runId ??
         'none'
-      : getPersistedBlueprints('1D').runId ?? getPersistedBlueprints().runId ?? 'none';
+      : getPersistedBlueprints(effectiveAuditTf).runId ??
+        getPersistedBlueprints('1D').runId ??
+        getPersistedBlueprints().runId ??
+        'none';
 
   const capKey = params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default';
-  const cacheKey = `${source}|${params.watchlist}|${setupFilter}|${capKey}|${latestRunId}`;
+  const cacheKey = `${activeProvider.id}|${source}|${params.watchlist}|${setupFilter}|${effectiveAuditTf}|${capKey}|${latestRunId}`;
 
   if (!params.forceRefresh) {
     const cached = auditCache.get(cacheKey);
@@ -525,13 +593,25 @@ export async function getLiveAlertsAudit(params: {
     if (existing) return existing;
   }
 
-  const job = computeLiveAlertsAudit({
-    source,
-    watchlist: params.watchlist,
-    setupFilter,
-    forceRefresh: Boolean(params.forceRefresh),
-    maxSymbols: params.maxSymbols,
-  })
+  const job = (
+    isUpstox && effectiveAuditTf !== '1D'
+      ? computeIntradayUpstoxAudit({
+          source,
+          watchlist: params.watchlist,
+          setupFilter,
+          auditTf: effectiveAuditTf,
+          forceRefresh: Boolean(params.forceRefresh),
+          maxSymbols: params.maxSymbols,
+        })
+      : computeLiveAlertsAudit({
+          source,
+          watchlist: params.watchlist,
+          setupFilter,
+          forceRefresh: Boolean(params.forceRefresh),
+          maxSymbols: params.maxSymbols,
+          isUpstox,
+        })
+  )
     .then((payload) => {
       auditCache.set(cacheKey, { payload, computedAt: Date.now() });
       return payload;
@@ -550,14 +630,18 @@ async function computeLiveAlertsAudit(params: {
   setupFilter: HtfSetupFilter;
   forceRefresh: boolean;
   maxSymbols?: number;
+  isUpstox: boolean;
 }): Promise<LiveAlertsAuditPayload> {
   if (params.watchlist === 'all') {
     await ensureAllNseSymbols();
   }
 
   const allSymbols = getWatchlistSymbols(params.watchlist);
-  const defaultCap =
-    params.source === 'laya' && params.watchlist === 'fno'
+  const defaultCap = params.isUpstox
+    ? params.watchlist === 'fno' || params.watchlist === 'nifty50' || params.watchlist === 'personal'
+      ? allSymbols.length
+      : Math.min(allSymbols.length, 225)
+    : params.source === 'laya' && params.watchlist === 'fno'
       ? allSymbols.length
       : params.watchlist === 'nifty50' || params.watchlist === 'personal'
         ? allSymbols.length
@@ -599,42 +683,56 @@ async function computeLiveAlertsAudit(params: {
   const provenRuleCount =
     params.source === 'htf' || params.source === 'laya' ? provenHtf.length : provenExplorer.length;
 
-  // Hydrate daily + weekly (+ monthly for HTF & Laya) series cleanly from SQLite / Yahoo
+  const readCandles = (sym: string, tf: CandleTf): Candle[] =>
+    params.isUpstox
+      ? getProviderStoredCandles(sym, tf, undefined, undefined, 'upstox_readonly')
+      : getStoredCandles(sym, tf);
+
+  // Hydrate daily + weekly (+ monthly for HTF & Laya) series cleanly from SQLite / active provider
   const seriesList: SymbolAuditSeries[] = [];
   let cursor = 0;
-  const workers = Array.from({ length: Math.min(8, Math.max(1, symbols.length)) }, async () => {
-    while (cursor < symbols.length) {
-      const idx = cursor++;
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      const sym = symbols[idx];
-      try {
-        let daily = getStoredCandles(sym, '1D');
-        if (daily.length < 100 || params.forceRefresh) {
-          await fetchAndPersistCandles(sym, '1D', params.forceRefresh).catch(() => null);
-          daily = getStoredCandles(sym, '1D');
-        }
-        let weekly = getStoredCandles(sym, '1W');
-        if (weekly.length < 45) {
-          await fetchAndPersistCandles(sym, '1W', false).catch(() => null);
-          weekly = getStoredCandles(sym, '1W');
-        }
-        let monthly: Candle[] = [];
-        if (params.source === 'htf' || params.source === 'laya') {
-          monthly = getStoredCandles(sym, '1M');
-          if (monthly.length < 52) {
-            await fetchAndPersistCandles(sym, '1M', false).catch(() => null);
-            monthly = getStoredCandles(sym, '1M');
+  const workers = Array.from(
+    { length: Math.min(params.isUpstox ? 3 : 8, Math.max(1, symbols.length)) },
+    async () => {
+      while (cursor < symbols.length) {
+        const idx = cursor++;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const sym = symbols[idx];
+        try {
+          let daily = readCandles(sym, '1D');
+          if (daily.length < 100 || params.forceRefresh) {
+            await fetchAndPersistCandles(sym, '1D', params.forceRefresh).catch(() => null);
+            daily = readCandles(sym, '1D');
           }
+          let weekly = readCandles(sym, '1W');
+          if (weekly.length < 45) {
+            await fetchAndPersistCandles(sym, '1W', false).catch(() => null);
+            weekly = readCandles(sym, '1W');
+          }
+          let monthly: Candle[] = [];
+          if (params.source === 'htf' || params.source === 'laya') {
+            monthly = readCandles(sym, '1M');
+            if (monthly.length < 52 && !params.isUpstox) {
+              await fetchAndPersistCandles(sym, '1M', false).catch(() => null);
+              monthly = readCandles(sym, '1M');
+            }
+          }
+          const built = buildSymbolAuditSeries(sym, daily, weekly, monthly);
+          if (built) seriesList.push(built);
+        } catch {
+          // skip symbol errors
         }
-        const built = buildSymbolAuditSeries(sym, daily, weekly, monthly);
-        if (built) seriesList.push(built);
-      } catch {
-        // skip symbol errors
       }
     }
-  });
+  );
 
   await Promise.all(workers);
+
+  // Upstox-only empirical Laya calibration on stored Upstox 1D history
+  const layaCalibration =
+    params.isUpstox && params.source === 'laya'
+      ? calibrateLayaFromWarehouse(params.watchlist, '1D', params.forceRefresh)
+      : null;
 
   // Discover canonical closed NSE trading calendar (dates present across >= 40% of audited symbols)
   const dateCounts = new Map<string, number>();
@@ -674,7 +772,14 @@ async function computeLiveAlertsAudit(params: {
 
       let scored: ScoredCandidate | null = null;
       if (params.source === 'laya') {
-        const res = scoreLayaCandidate(s.symbol, prevSigFrame, sigFrame, outFrame, provenHtf);
+        const res = scoreLayaCandidate(
+          s.symbol,
+          prevSigFrame,
+          sigFrame,
+          outFrame,
+          provenHtf,
+          layaCalibration
+        );
         if (res.abstained) totalAbstained++;
         scored = res.candidate;
       } else if (params.source === 'htf') {
@@ -688,45 +793,8 @@ async function computeLiveAlertsAudit(params: {
       else bearCands.push(scored);
     }
 
-    const rankSide = (list: ScoredCandidate[]): LiveAuditPickRecord[] =>
-      list
-        .sort((a, b) => {
-          if (a.strictTrigger !== b.strictTrigger) return a.strictTrigger ? -1 : 1;
-          if (b.signalScore !== a.signalScore) return b.signalScore - a.signalScore;
-          if ((b.layaConfidence ?? 0) !== (a.layaConfidence ?? 0)) {
-            return (b.layaConfidence ?? 0) - (a.layaConfidence ?? 0);
-          }
-          return a.ctfWtBars - b.ctfWtBars;
-        })
-        .slice(0, PICKS_PER_SIDE)
-        .map((c, idx) => ({
-          rank: idx + 1,
-          symbol: c.symbol,
-          prediction: c.direction,
-          signalScore: c.signalScore,
-          mtfScore: c.mtfScore,
-          setupTier: c.setupTier,
-          strictTrigger: c.strictTrigger,
-          layaConfidence: c.layaConfidence,
-          layaFollowThrough: c.layaFollowThrough,
-          layaTrapRisk: c.layaTrapRisk,
-          layaRoute: c.layaRoute,
-          layaPredictionSetSize: c.layaPredictionSetSize,
-          layaRegimeLabel: c.layaRegimeLabel,
-          ctfWt1: c.ctfWt1,
-          ctfWtBars: c.ctfWtBars,
-          ctfTsi: c.ctfTsi,
-          htfWt1: c.htfWt1,
-          htfTsi: c.htfTsi,
-          entryClose: c.entryClose,
-          outcomeClose: c.outcomeClose,
-          pnlPercent: c.pnlPercent,
-          directionalPnl: c.directionalPnl,
-          actualOutcome: c.actualOutcome,
-        }));
-
-    const bullishPicks = rankSide(bullCands);
-    const bearishPicks = rankSide(bearCands);
+    const bullishPicks = rankAuditSide(bullCands);
+    const bearishPicks = rankAuditSide(bearCands);
 
     if (bullishPicks.length > 0 || bearishPicks.length > 0 || params.source === 'laya') {
       entries.push({
@@ -743,8 +811,386 @@ async function computeLiveAlertsAudit(params: {
     source: params.source,
     watchlist: params.watchlist,
     setupFilter: params.source === 'htf' ? params.setupFilter : undefined,
+    ...(params.isUpstox ? { auditTf: '1D' as AuditTf, providerUsed: 'upstox_readonly' as const } : {}),
     updatedAt: new Date().toISOString(),
     symbolsAudited: seriesList.length,
+    daysAudited: entries.length,
+    provenRuleCount,
+    abstainedCount: params.source === 'laya' ? totalAbstained : undefined,
+    entries,
+  };
+}
+
+/**
+ * PHASE 2.6 (STRICTLY UPSTOX-ONLY):
+ * Causal intraday walk-forward 30-session audit on stored Upstox `60m` (1H) or `5m` candles.
+ * Evaluates each symbol's strongest fresh trigger per IST session for the active engine
+ * (Backtest Explorer, HTF Backtest, or calibrated Laya Intel) and grades forward via ATR(14)
+ * (+2.2x ATR target before -1.2x ATR stop, fallback to horizon close).
+ */
+async function computeIntradayUpstoxAudit(params: {
+  source: LiveAlertSource;
+  watchlist: WatchlistKey;
+  setupFilter: HtfSetupFilter;
+  auditTf: '60m' | '5m';
+  forceRefresh: boolean;
+  maxSymbols?: number;
+}): Promise<LiveAlertsAuditPayload> {
+  if (params.watchlist === 'all') {
+    await ensureAllNseSymbols();
+  }
+
+  const allSymbols = getWatchlistSymbols(params.watchlist);
+  const defaultCap =
+    params.watchlist === 'fno' || params.watchlist === 'nifty50' || params.watchlist === 'personal'
+      ? allSymbols.length
+      : Math.min(allSymbols.length, 225);
+  const scanLimit =
+    params.maxSymbols && params.maxSymbols > 0
+      ? Math.min(allSymbols.length, params.maxSymbols)
+      : defaultCap;
+  const symbols = allSymbols.slice(0, scanLimit);
+
+  const auditTf = params.auditTf;
+  const horizonBars = auditTf === '60m' ? 6 : 12;
+
+  const provenHtf: HtfSetupBlueprint[] =
+    params.source === 'htf' || params.source === 'laya'
+      ? (
+          getPersistedHtfBlueprints(auditTf, params.watchlist).blueprints.length > 0
+            ? getPersistedHtfBlueprints(auditTf, params.watchlist).blueprints
+            : getPersistedHtfBlueprints('1D', params.watchlist).blueprints.length > 0
+              ? getPersistedHtfBlueprints('1D', params.watchlist).blueprints
+              : getPersistedHtfBlueprints('1D').blueprints
+        ).filter(
+          (bp) =>
+            bp.totalSamples >= PROVEN_MIN_SAMPLES &&
+            bp.oosSamples >= PROVEN_MIN_OOS_SAMPLES &&
+            (params.source === 'laya' || params.setupFilter === 'ALL' || bp.setupType === params.setupFilter)
+        )
+      : [];
+
+  const provenExplorer: SetupBlueprint[] =
+    params.source === 'explorer'
+      ? (
+          getPersistedBlueprints(auditTf).blueprints.length > 0
+            ? getPersistedBlueprints(auditTf).blueprints
+            : getPersistedBlueprints('1D').blueprints.length > 0
+              ? getPersistedBlueprints('1D').blueprints
+              : getPersistedBlueprints().blueprints
+        ).filter(
+          (bp) =>
+            bp.totalSamples >= EXPLORER_MIN_SAMPLES &&
+            bp.oosSamples >= EXPLORER_MIN_OOS_SAMPLES
+        )
+      : [];
+
+  const provenRuleCount =
+    params.source === 'htf' || params.source === 'laya' ? provenHtf.length : provenExplorer.length;
+
+  const layaCalibration =
+    params.source === 'laya'
+      ? calibrateLayaFromWarehouse(params.watchlist, auditTf, params.forceRefresh)
+      : null;
+
+  // Map dateKey -> { bull: ScoredCandidate[], bear: ScoredCandidate[] }
+  const sessionMap = new Map<string, { bull: ScoredCandidate[]; bear: ScoredCandidate[] }>();
+  const dateCoverage = new Map<string, number>();
+  let symbolsAudited = 0;
+  let totalAbstained = 0;
+
+  for (let sIdx = 0; sIdx < symbols.length; sIdx++) {
+    if (sIdx > 0 && sIdx % 8 === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    const sym = symbols[sIdx];
+    const ctfCandles = getProviderStoredCandles(sym, auditTf, undefined, undefined, 'upstox_readonly');
+    if (ctfCandles.length < 80) continue;
+
+    const candles1H =
+      auditTf === '5m'
+        ? getProviderStoredCandles(sym, '60m', undefined, undefined, 'upstox_readonly')
+        : ctfCandles;
+    const candles1D = getProviderStoredCandles(sym, '1D', undefined, undefined, 'upstox_readonly');
+    const candles1W = getProviderStoredCandles(sym, '1W', undefined, undefined, 'upstox_readonly');
+    const candles1M = getProviderStoredCandles(sym, '1M', undefined, undefined, 'upstox_readonly');
+
+    if (candles1D.length < 40 || candles1W.length < 25) continue;
+    if (auditTf === '5m' && candles1H.length < 40) continue;
+
+    symbolsAudited++;
+
+    // Keep last ~35 sessions of intraday bars plus 60 warmup bars
+    const uniqueDatesInSym = new Set<string>();
+    const barDates = ctfCandles.map((c) => toIstDateKey(c.time));
+    for (const d of barDates) uniqueDatesInSym.add(d);
+    const orderedSymDates = Array.from(uniqueDatesInSym).sort((a, b) => a.localeCompare(b));
+    const activeDates = new Set(orderedSymDates.slice(-TARGET_AUDIT_DAYS));
+    for (const d of activeDates) {
+      dateCoverage.set(d, (dateCoverage.get(d) ?? 0) + 1);
+    }
+
+    // Precompute Wilder ATR(14) causally over ctfCandles
+    const atrArr = new Array<number>(ctfCandles.length).fill(0);
+    for (let i = 1; i < ctfCandles.length; i++) {
+      const c = ctfCandles[i];
+      const pc = ctfCandles[i - 1].close;
+      const tr = Math.max(c.high - c.low, Math.abs(c.high - pc), Math.abs(c.low - pc));
+      atrArr[i] = i < 14 ? tr : (atrArr[i - 1] * 13 + tr) / 14;
+    }
+
+    const ctfState = new IncrementalTsiWtState();
+    const tracker1H = auditTf === '5m' ? new CausalHtfTracker('60m', candles1H) : null;
+    const tracker1D = new CausalHtfTracker('1D', candles1D);
+    const tracker1W = new CausalHtfTracker('1W', candles1W);
+    const has1M = candles1M.length >= 52;
+    const tracker1M = has1M ? new CausalHtfTracker('1M', candles1M) : null;
+
+    const htf1Candles = auditTf === '5m' ? candles1H : candles1D;
+    const oscSeries =
+      params.source === 'explorer'
+        ? computePureOscillatorSeries({
+            ctf: auditTf,
+            ctfCandles,
+            htf1Candles,
+          })
+        : [];
+    const oscByTime = new Map<number, TsiWtBar>();
+    for (const b of oscSeries) oscByTime.set(b.time, b);
+
+    // Track strongest candidate per IST date for this symbol
+    const bestByDate = new Map<string, ScoredCandidate>();
+
+    for (let i = 0; i < ctfCandles.length; i++) {
+      const bar = ctfCandles[i];
+      const snapCtf = ctfState.commitBar(bar);
+      const snap1H = tracker1H ? tracker1H.step(bar) : snapCtf;
+      const snap1D = tracker1D.step(bar);
+      const snap1W = tracker1W.step(bar);
+      const snap1M = tracker1M ? tracker1M.step(bar) : null;
+
+      if (i < 50 || i + 1 >= ctfCandles.length) continue;
+      const dateKey = barDates[i];
+      if (!activeDates.has(dateKey)) continue;
+
+      const atr14 = atrArr[i];
+      if (!(atr14 > 0) || !(bar.close > 0)) continue;
+
+      let direction: SignalDirection | null = null;
+      let signalScore = 0;
+      let mtfScore: number | undefined;
+      let setupTier: HtfSetupType | 'ALIGNED' | undefined;
+      let strictTrigger = false;
+      let layaMeta: Partial<ScoredCandidate> = {};
+
+      if (params.source === 'laya') {
+        const snaps: Partial<Record<CandleTf, OscSnapshot | null>> =
+          auditTf === '5m'
+            ? { '5m': snapCtf, '60m': snap1H, '1D': snap1D, '1W': snap1W, '1M': snap1M }
+            : { '60m': snapCtf, '1D': snap1D, '1W': snap1W, '1M': snap1M };
+        const dec = evaluateLayaReversal({
+          ctf: auditTf,
+          snaps,
+          has1M,
+          strictLatestFresh: true,
+          provenHtfBlueprints: provenHtf,
+          calibratedTemperature: layaCalibration?.temperature,
+          calibratedConformalQuantile: layaCalibration?.conformalQuantile,
+        });
+        if (dec.abstain || dec.unbound || dec.route !== 'auto' || !dec.direction) {
+          totalAbstained++;
+          continue;
+        }
+        direction = dec.direction;
+        signalScore = dec.layaScore;
+        mtfScore = dec.mtfScore;
+        strictTrigger = true;
+        layaMeta = {
+          layaConfidence: dec.answerConfidence,
+          layaFollowThrough: dec.followThroughProb,
+          layaTrapRisk: dec.trapRisk,
+          layaRoute: dec.route,
+          layaPredictionSetSize: dec.predictionSet.length,
+          layaRegimeLabel: dec.regimeLabel,
+        };
+      } else if (params.source === 'htf') {
+        const snaps: Partial<Record<CandleTf, OscSnapshot | null>> =
+          auditTf === '5m'
+            ? { '5m': snapCtf, '60m': snap1H, '1D': snap1D, '1W': snap1W, '1M': snap1M }
+            : { '60m': snapCtf, '1D': snap1D, '1W': snap1W, '1M': snap1M };
+        const detail = evaluateHtfTriggerDetailed({
+          ctf: auditTf,
+          snaps,
+          has1M,
+          strictLive: true,
+        });
+        if (detail.blockedByExhaustion || !detail.trigger) continue;
+        if (params.setupFilter !== 'ALL' && detail.trigger.setupType !== params.setupFilter) continue;
+        direction = detail.trigger.direction;
+        setupTier = detail.trigger.setupType;
+        strictTrigger = true;
+        mtfScore = Math.round(
+          computeCascadingMtfScore({
+            ctf: auditTf,
+            direction,
+            setupType: setupTier,
+            snaps,
+            has1M,
+          })
+        );
+        signalScore = Math.round(clamp(mtfScore * 0.72 + 24, 10, 99));
+      } else {
+        const oscBar = oscByTime.get(bar.time);
+        if (!oscBar) continue;
+        const trigDir = evaluatePureReversalTrigger(oscBar);
+        if (!trigDir) continue;
+        const isBull = trigDir === 'BULL';
+        if (
+          isBull &&
+          (oscBar.wt1 > 35 || oscBar.scaledTsi > 35 || oscBar.htfWt1 > 35 || oscBar.htfTsi > 35)
+        ) {
+          continue;
+        }
+        if (
+          !isBull &&
+          (oscBar.wt1 < -35 || oscBar.scaledTsi < -35 || oscBar.htfWt1 < -35 || oscBar.htfTsi < -35)
+        ) {
+          continue;
+        }
+        direction = trigDir;
+        strictTrigger = true;
+        let sc = 48;
+        if (oscBar.ctfWtBars <= 3) sc += 20;
+        if (isBull ? oscBar.wt1 <= -35 : oscBar.wt1 >= 35) sc += 14;
+        if (oscBar.tsiRegime === direction) sc += 8;
+        if (oscBar.htfWtRegime === direction) sc += 6;
+        if (provenExplorer.length > 0) {
+          let bestSim = 0;
+          let bestBp: SetupBlueprint | null = null;
+          for (const bp of provenExplorer) {
+            if (bp.direction !== direction) continue;
+            const sim = scoreExplorerBlueprintMatch(bp, oscBar);
+            if (sim > bestSim) {
+              bestSim = sim;
+              bestBp = bp;
+            }
+          }
+          if (bestBp && bestSim >= 0.45) {
+            sc += Math.round((bestBp.score / 100) * 12 * bestSim);
+          }
+        }
+        signalScore = Math.round(clamp(sc, 10, 99));
+      }
+
+      if (!direction) continue;
+      const existingBest = bestByDate.get(dateKey);
+      if (existingBest && existingBest.signalScore >= signalScore) continue;
+
+      // Grade forward using ATR(14) Target (+2.2x ATR) vs Stop (-1.2x ATR) over horizonBars
+      const entryPrice = ctfCandles[i + 1].open > 0 ? ctfCandles[i + 1].open : bar.close;
+      const risk = computeAtrRiskLevels(entryPrice, direction, atr14);
+      const endIdx = Math.min(ctfCandles.length - 1, i + horizonBars);
+      const isBull = direction === 'BULL';
+
+      let exitPrice = ctfCandles[endIdx].close;
+      let hitTarget = false;
+      let hitStop = false;
+
+      for (let j = i + 1; j <= endIdx; j++) {
+        const fc = ctfCandles[j];
+        if (isBull) {
+          if (fc.low <= risk.stopLoss) {
+            exitPrice = risk.stopLoss;
+            hitStop = true;
+            break;
+          }
+          if (fc.high >= risk.targetPrice) {
+            exitPrice = risk.targetPrice;
+            hitTarget = true;
+            break;
+          }
+        } else {
+          if (fc.high >= risk.stopLoss) {
+            exitPrice = risk.stopLoss;
+            hitStop = true;
+            break;
+          }
+          if (fc.low <= risk.targetPrice) {
+            exitPrice = risk.targetPrice;
+            hitTarget = true;
+            break;
+          }
+        }
+      }
+
+      const rawMovePct = entryPrice > 0 ? ((exitPrice - entryPrice) / entryPrice) * 100 : 0;
+      if (!Number.isFinite(rawMovePct) || Math.abs(rawMovePct) > 22) continue;
+
+      const directionalPnl = isBull ? rawMovePct : -rawMovePct;
+      const actualOutcome = hitTarget ? true : hitStop ? false : directionalPnl > 0;
+
+      const htfSnap = auditTf === '5m' ? snap1H : snap1D;
+      bestByDate.set(dateKey, {
+        symbol: sym,
+        direction,
+        signalScore,
+        mtfScore,
+        setupTier,
+        strictTrigger,
+        ...layaMeta,
+        ctfWt1: r2(snapCtf.wt1),
+        ctfWtBars: snapCtf.wtBars,
+        ctfTsi: r2(snapCtf.scaledTsi),
+        htfWt1: r2(htfSnap.wt1),
+        htfTsi: r2(htfSnap.scaledTsi),
+        entryClose: r2(entryPrice),
+        outcomeClose: r2(exitPrice),
+        pnlPercent: r2(rawMovePct),
+        directionalPnl: r2(directionalPnl),
+        actualOutcome,
+      });
+    }
+
+    for (const [dateKey, cand] of bestByDate.entries()) {
+      let bucket = sessionMap.get(dateKey);
+      if (!bucket) {
+        bucket = { bull: [], bear: [] };
+        sessionMap.set(dateKey, bucket);
+      }
+      if (cand.direction === 'BULL') bucket.bull.push(cand);
+      else bucket.bear.push(cand);
+    }
+  }
+
+  const sortedDates = Array.from(dateCoverage.keys())
+    .sort((a, b) => a.localeCompare(b))
+    .slice(-TARGET_AUDIT_DAYS);
+
+  const entries: LiveAuditDayEntry[] = [];
+  for (let di = sortedDates.length - 1; di >= 0; di--) {
+    const d = sortedDates[di];
+    const bucket = sessionMap.get(d);
+    const bullishPicks = bucket ? rankAuditSide(bucket.bull) : [];
+    const bearishPicks = bucket ? rankAuditSide(bucket.bear) : [];
+    if (bullishPicks.length > 0 || bearishPicks.length > 0 || params.source === 'laya') {
+      entries.push({
+        date: d,
+        signalDate: d,
+        source: params.source,
+        bullishPicks,
+        bearishPicks,
+      });
+    }
+  }
+
+  return {
+    source: params.source,
+    watchlist: params.watchlist,
+    setupFilter: params.source === 'htf' ? params.setupFilter : undefined,
+    auditTf,
+    providerUsed: 'upstox_readonly',
+    updatedAt: new Date().toISOString(),
+    symbolsAudited,
     daysAudited: entries.length,
     provenRuleCount,
     abstainedCount: params.source === 'laya' ? totalAbstained : undefined,

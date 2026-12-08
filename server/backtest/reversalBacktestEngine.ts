@@ -22,6 +22,7 @@ import type {
 import {
   fetchAndPersistCandles,
   getActiveDataProvider,
+  getProviderStoredCandles,
   getRequiredTfsForCtf,
 } from '../brokers/brokerManager.ts';
 import {
@@ -41,7 +42,6 @@ import {
 } from '../indicators/tsiWaveTrendEngine.ts';
 import {
   getLatestBacktestRun,
-  getStoredCandles,
   saveBacktestRun,
 } from '../storage/candleStore.ts';
 
@@ -1097,15 +1097,15 @@ async function executeReversalBacktest(
                     : tf === '60m'
                       ? 1200
                       : 1800;
-            const stored = getStoredCandles(sym, tf);
+            const stored = getProviderStoredCandles(sym, tf);
             if (stored.length < minNeeded) {
               await fetchAndPersistCandles(sym, tf, false).catch(() => null);
               if (activeBacktestRunId !== runId) return;
             }
           }
 
-          const ctfCandles = getStoredCandles(sym, config.timeframe);
-          const htf1Candles = getStoredCandles(sym, htf1Tf);
+          const ctfCandles = getProviderStoredCandles(sym, config.timeframe);
+          const htf1Candles = getProviderStoredCandles(sym, htf1Tf);
 
           if (ctfCandles.length >= minCtfBars) {
             progressState.stage = 'simulating';
@@ -1193,11 +1193,11 @@ async function executeReversalBacktest(
       }
       const sym = symbols[sIdx];
       const candlesByTf: Partial<Record<CandleTf, Candle[]>> = {
-        '5m': getStoredCandles(sym, '5m'),
-        '60m': getStoredCandles(sym, '60m'),
-        '1D': getStoredCandles(sym, '1D'),
-        '1W': getStoredCandles(sym, '1W'),
-        '1M': getStoredCandles(sym, '1M'),
+        '5m': getProviderStoredCandles(sym, '5m'),
+        '60m': getProviderStoredCandles(sym, '60m'),
+        '1D': getProviderStoredCandles(sym, '1D'),
+        '1W': getProviderStoredCandles(sym, '1W'),
+        '1M': getProviderStoredCandles(sym, '1M'),
       };
       const evalRes = evaluateLiveExplorerForSymbol({
         symbol: sym,

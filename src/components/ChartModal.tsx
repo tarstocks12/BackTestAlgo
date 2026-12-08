@@ -25,10 +25,22 @@ interface TradeOverlay {
   score?: number;
 }
 
+interface AlertRiskOverlay {
+  direction: SignalDirection;
+  entryPrice: number;
+  atr14: number;
+  stopLoss: number;
+  targetPrice: number;
+  riskReward: number;
+  volRatio?: number;
+  vwapDistAtr?: number;
+}
+
 interface ChartModalProps {
   symbol: string;
   initialTf: ScanTf;
   tradeOverlay?: TradeOverlay | null;
+  alertRiskOverlay?: AlertRiskOverlay | null;
   onClose: () => void;
 }
 
@@ -48,7 +60,13 @@ function fmtSigned(n: number, digits = 1): string {
   return `${s}${n.toFixed(digits)}`;
 }
 
-export function ChartModal({ symbol, initialTf, tradeOverlay, onClose }: ChartModalProps) {
+export function ChartModal({
+  symbol,
+  initialTf,
+  tradeOverlay,
+  alertRiskOverlay,
+  onClose,
+}: ChartModalProps) {
   const [tf, setTf] = useState<ScanTf>(initialTf);
   const [data, setData] = useState<ChartModalPayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -458,6 +476,67 @@ export function ChartModal({ symbol, initialTf, tradeOverlay, onClose }: ChartMo
             </div>
           </div>
         )}
+
+        {/* Upstox-Only ATR(14) Suggested Risk Levels & Vol/VWAP Readout (Hidden in Yahoo Mode) */}
+        {data &&
+          data.providerUsed === 'upstox_readonly' &&
+          (alertRiskOverlay && tf === initialTf ? (
+            <div className="px-5 py-2 border-b border-slate-800/80 bg-[#0b111b] flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono-num">
+              <span className="text-slate-400">
+                Upstox Risk ({alertRiskOverlay.direction}):
+              </span>
+              <span className="text-slate-200">
+                ATR(14) ₹{alertRiskOverlay.atr14.toFixed(2)}
+              </span>
+              <span className="text-rose-300">
+                SL ₹{alertRiskOverlay.stopLoss.toFixed(2)} (1.2× ATR)
+              </span>
+              <span className="text-emerald-300">
+                Target ₹{alertRiskOverlay.targetPrice.toFixed(2)} (2.2× ATR)
+              </span>
+              <span className="text-sky-300">
+                R:R {alertRiskOverlay.riskReward.toFixed(2)}
+              </span>
+              {alertRiskOverlay.volRatio != null && (
+                <span className="text-slate-300">
+                  Vol {alertRiskOverlay.volRatio.toFixed(1)}×
+                </span>
+              )}
+              {alertRiskOverlay.vwapDistAtr != null && (
+                <span className="text-slate-300">
+                  VWAP {fmtSigned(alertRiskOverlay.vwapDistAtr, 1)} ATR
+                </span>
+              )}
+            </div>
+          ) : data.upstoxRiskLevels ? (
+            <div className="px-5 py-2 border-b border-slate-800/80 bg-[#0b111b] flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono-num">
+              <span className="text-slate-400">Upstox ATR(14) Levels:</span>
+              <span className="text-slate-200">
+                ATR ₹{data.upstoxRiskLevels.atr14.toFixed(2)}
+              </span>
+              <span className="text-emerald-300">
+                Bull SL ₹{data.upstoxRiskLevels.stopLossBull.toFixed(2)} / Tgt ₹
+                {data.upstoxRiskLevels.targetBull.toFixed(2)}
+              </span>
+              <span className="text-rose-300">
+                Bear SL ₹{data.upstoxRiskLevels.stopLossBear.toFixed(2)} / Tgt ₹
+                {data.upstoxRiskLevels.targetBear.toFixed(2)}
+              </span>
+              <span className="text-sky-300">
+                R:R {data.upstoxRiskLevels.riskReward.toFixed(2)}
+              </span>
+              {data.upstoxRiskLevels.volRatio != null && (
+                <span className="text-slate-300">
+                  Vol {data.upstoxRiskLevels.volRatio.toFixed(1)}×
+                </span>
+              )}
+              {data.upstoxRiskLevels.vwapDistAtr != null && (
+                <span className="text-slate-300">
+                  VWAP {fmtSigned(data.upstoxRiskLevels.vwapDistAtr, 1)} ATR
+                </span>
+              )}
+            </div>
+          ) : null)}
 
         {/* Charts Body */}
         <div className="p-4 space-y-2 overflow-y-auto bg-[#090d14]">

@@ -51,6 +51,7 @@ export function getCandleDb(): DatabaseSync {
     );
 
     CREATE INDEX IF NOT EXISTS idx_candles_sym_tf_time ON candles(symbol, tf, time);
+    CREATE INDEX IF NOT EXISTS idx_candles_sym_tf_src_time ON candles(symbol, tf, source, time);
 
     CREATE TABLE IF NOT EXISTS backtest_runs (
       run_id TEXT PRIMARY KEY,
@@ -178,9 +179,31 @@ export function getStoredCandles(
   symbol: string,
   tf: CandleTf,
   fromTimeSec?: number,
-  limit?: number
+  limit?: number,
+  sourceFilter?: string
 ): Candle[] {
   const db = getCandleDb();
+  if (sourceFilter) {
+    if (fromTimeSec != null && Number.isFinite(fromTimeSec)) {
+      const stmt = db.prepare(`
+        SELECT time, open, high, low, close, volume
+        FROM candles
+        WHERE symbol = ? AND tf = ? AND source = ? AND time >= ?
+        ORDER BY time ASC
+      `);
+      const rows = stmt.all(symbol, tf, sourceFilter, Math.floor(fromTimeSec)) as unknown as Candle[];
+      return limit && rows.length > limit ? rows.slice(-limit) : rows;
+    }
+    const stmt = db.prepare(`
+      SELECT time, open, high, low, close, volume
+      FROM candles
+      WHERE symbol = ? AND tf = ? AND source = ?
+      ORDER BY time ASC
+    `);
+    const rows = stmt.all(symbol, tf, sourceFilter) as unknown as Candle[];
+    return limit && rows.length > limit ? rows.slice(-limit) : rows;
+  }
+
   if (fromTimeSec != null && Number.isFinite(fromTimeSec)) {
     const stmt = db.prepare(`
       SELECT time, open, high, low, close, volume
@@ -201,18 +224,64 @@ export function getStoredCandles(
   return limit && rows.length > limit ? rows.slice(-limit) : rows;
 }
 
-export function getLatestCandleTime(symbol: string, tf: CandleTf): number | null {
+export function getLatestCandleTime(
+  symbol: string,
+  tf: CandleTf,
+  sourceFilter?: string
+): number | null {
   const db = getCandleDb();
+  if (sourceFilter) {
+    const stmt = db.prepare(
+      `SELECT MAX(time) as max_time FROM candles WHERE symbol = ? AND tf = ? AND source = ?`
+    );
+    const row = stmt.get(symbol, tf, sourceFilter) as { max_time: number | null } | undefined;
+    return row?.max_time ?? null;
+  }
   const stmt = db.prepare(`SELECT MAX(time) as max_time FROM candles WHERE symbol = ? AND tf = ?`);
   const row = stmt.get(symbol, tf) as { max_time: number | null } | undefined;
   return row?.max_time ?? null;
 }
 
-export function getCandleCount(symbol: string, tf: CandleTf): number {
+export function getCandleCount(symbol: string, tf: CandleTf, sourceFilter?: string): number {
   const db = getCandleDb();
+  if (sourceFilter) {
+    const stmt = db.prepare(
+      `SELECT COUNT(*) as cnt FROM candles WHERE symbol = ? AND tf = ? AND source = ?`
+    );
+    const row = stmt.get(symbol, tf, sourceFilter) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
   const stmt = db.prepare(`SELECT COUNT(*) as cnt FROM candles WHERE symbol = ? AND tf = ?`);
   const row = stmt.get(symbol, tf) as { cnt: number } | undefined;
   return Number(row?.cnt ?? 0);
+}
+
+export function purgeCandlesBySource(source: string): { deletedRows: number } {
+  const db = getCandleDb();
+  const stmt = db.prepare(`DELETE FROM candles WHERE source = ?`);
+  const info = stmt.run(source) as { changes?: number | bigint };
+  return { deletedRows: Number(info?.changes ?? 0) };
+}
+
+export function getMetaJson<T>(key: string): T | null {
+  const db = getCandleDb();
+  const row = db.prepare(`SELECT value FROM meta WHERE key = ?`).get(key) as
+    | { value: string }
+    | undefined;
+  if (!row) return null;
+  try {
+    return JSON.parse(row.value) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function setMetaJson(key: string, value: unknown): void {
+  const db = getCandleDb();
+  db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`).run(
+    key,
+    JSON.stringify(value)
+  );
 }
 
 export function getWarehouseCoverage(): {

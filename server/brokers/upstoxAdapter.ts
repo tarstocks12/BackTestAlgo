@@ -383,6 +383,19 @@ export class UpstoxReadOnlyProvider implements ReadOnlyDataProvider {
     }
   }
 
+  async fetchIntradayCandlesForToday(symbol: string, tf: CandleTf): Promise<Candle[]> {
+    const accessToken = getUpstoxToken();
+    if (!accessToken) {
+      throw new Error('Upstox read-only market data token not configured');
+    }
+    const spec = UPSTOX_V3_TF_MAP[tf];
+    if (!spec || !spec.supportsIntraday) return [];
+    const instrumentKey = await this.resolveInstrumentKey(symbol);
+    if (!instrumentKey) return [];
+    const intraday = await this.fetchV3IntradayCandles(instrumentKey, spec, accessToken);
+    return normalizeNseCandles(intraday, tf);
+  }
+
   async fetchHistoricalCandles(
     symbol: string,
     tf: CandleTf,

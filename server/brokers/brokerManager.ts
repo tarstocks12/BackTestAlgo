@@ -170,6 +170,120 @@ export async function fetchUpstoxFullMarketQuote(
   return Object.values(quotes)[0] ?? null;
 }
 
+/**
+ * Batch Upstox Full Market Quotes (up to 450 symbols per HTTP call) returning a symbol-keyed map.
+ * Strictly invoked ONLY when activeProvider.id === 'upstox_readonly'.
+ */
+export async function fetchUpstoxBatchFullMarketQuotes(
+  symbols: string[]
+): Promise<{
+  bySymbol: Map<string, UpstoxFullMarketQuote>;
+  elapsedMs: number;
+  count: number;
+}> {
+  const started = Date.now();
+  const bySymbol = new Map<string, UpstoxFullMarketQuote>();
+  const unique = Array.from(new Set(symbols.map((s) => s.trim().toUpperCase()).filter(Boolean)));
+  const CHUNK_SIZE = 450;
+
+  for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + CHUNK_SIZE);
+    const keyToSym = new Map<string, string>();
+    const keys: string[] = [];
+    for (const sym of chunk) {
+      const k = await upstoxProvider.resolveInstrumentKey(sym);
+      if (k) {
+        keyToSym.set(k, sym);
+        keys.push(k);
+      }
+    }
+    if (keys.length === 0) continue;
+
+    const rawQuotes = await upstoxProvider.fetchFullMarketQuotes(keys);
+    for (const [respKey, quote] of Object.entries(rawQuotes)) {
+      const symFromKey = keyToSym.get(quote.instrumentKey);
+      if (symFromKey) {
+        bySymbol.set(symFromKey, quote);
+        continue;
+      }
+      const colonIdx = respKey.indexOf(':');
+      if (colonIdx !== -1) {
+        const trailing = respKey.slice(colonIdx + 1).trim().toUpperCase();
+        if (trailing) bySymbol.set(trailing, quote);
+      }
+    }
+  }
+
+  return {
+    bySymbol,
+    elapsedMs: Date.now() - started,
+    count: bySymbol.size,
+  };
+}
+
+/**
+ * Fetches ONLY today's completed Upstox V3 intraday bars and persists them under 'upstox_readonly'.
+ */
+export async function fetchUpstoxIntradayToday(symbol: string, tf: CandleTf): Promise<Candle[]> {
+  const fetched = await upstoxProvider.fetchIntradayCandlesForToday(symbol, tf);
+  if (fetched.length > 0) {
+    upsertCandles(symbol, tf, fetched, 'upstox_readonly');
+  }
+  return getProviderStoredCandles(symbol, tf, undefined, undefined, 'upstox_readonly');
+}
+
+/**
+ * Provider-aware candle reader:
+ * - When activeProvider.id === 'yahoo': executes the exact existing getStoredCandles() unchanged.
+ * - When activeProvider.id === 'upstox_readonly':
+ *   * 5m, 60m, 1D strictly read ONLY source = 'upstox_readonly' (never mixing stale Yahoo bars).
+ *   * 1W reads 'upstox_readonly' or derives cleanly from Upstox 1D candles.
+ *   * 1M reads 'upstox_readonly' and keeps silent fallback when < 52 monthly bars exist.
+ */
+export function getProviderStoredCandles(
+  symbol: string,
+  tf: CandleTf,
+  fromTimeSec?: number,
+  limit?: number,
+  preferSource?: DataProviderId
+): Candle[] {
+  const effectiveProvider = preferSource ?? getActiveDataProvider().id;
+  if (effectiveProvider !== 'upstox_readonly') {
+    return getStoredCandles(symbol, tf, fromTimeSec, limit);
+  }
+
+  if (tf === '5m' || tf === '60m' || tf === '1D') {
+    return getStoredCandles(symbol, tf, fromTimeSec, limit, 'upstox_readonly');
+  }
+
+  if (tf === '1W') {
+    const upstoxW = getStoredCandles(symbol, '1W', fromTimeSec, limit, 'upstox_readonly');
+    if (upstoxW.length >= 40) return upstoxW;
+    const upstoxD = getStoredCandles(symbol, '1D', undefined, undefined, 'upstox_readonly');
+    if (upstoxD.length >= 40) {
+      const derived = buildWeeklyFromDaily(upstoxD);
+      const filtered =
+        fromTimeSec != null && Number.isFinite(fromTimeSec)
+          ? derived.filter((c) => c.time >= Math.floor(fromTimeSec))
+          : derived;
+      return limit && filtered.length > limit ? filtered.slice(-limit) : filtered;
+    }
+    return upstoxW;
+  }
+
+  // Silent 1M macro gate: prefer Upstox 1M / derived Upstox 1D->1M, silent fallback if < 52 bars
+  const upstoxM = getStoredCandles(symbol, '1M', fromTimeSec, limit, 'upstox_readonly');
+  if (upstoxM.length >= 52) return upstoxM;
+  const upstoxW = getProviderStoredCandles(symbol, '1W', undefined, undefined, 'upstox_readonly');
+  if (upstoxW.length >= 160) {
+    const derivedM = buildMonthlyFromDailyOrWeekly(upstoxW);
+    if (derivedM.length >= 52) {
+      return limit && derivedM.length > limit ? derivedM.slice(-limit) : derivedM;
+    }
+  }
+  return getStoredCandles(symbol, '1M', fromTimeSec, limit);
+}
+
 export function getDataFeedStatusPayload(): DataFeedStatusPayload {
   const active = getActiveDataProvider();
   const list: DataFeedProviderStatus[] = (
@@ -217,20 +331,22 @@ export async function fetchAndPersistCandles(
       ? preferred
       : providers.yahoo;
 
-  const cacheKey = `${symbol}_${tf}`;
+  const isUpstoxTarget = useProvider.id === 'upstox_readonly';
+  const sourceFilter = isUpstoxTarget ? 'upstox_readonly' : undefined;
+  const cacheKey = isUpstoxTarget ? `${symbol}_${tf}_upstox` : `${symbol}_${tf}`;
   const now = Date.now();
   const lastFetched = lastFetchedAtMap.get(cacheKey) ?? 0;
-  const existingCount = getCandleCount(symbol, tf);
+  const existingCount = getCandleCount(symbol, tf, sourceFilter);
 
   if (!forceRefresh && existingCount > 0 && now - lastFetched < FRESHNESS_TTL_MS[tf]) {
     return {
-      candles: getStoredCandles(symbol, tf),
+      candles: getProviderStoredCandles(symbol, tf, undefined, undefined, useProvider.id),
       fetchedCount: 0,
       source: useProvider.id,
     };
   }
 
-  const latestTime = getLatestCandleTime(symbol, tf);
+  const latestTime = getLatestCandleTime(symbol, tf, sourceFilter);
   const fromSec =
     useProvider.id !== 'yahoo' && latestTime && existingCount >= MIN_BARS_REQUIRED[tf]
       ? latestTime - 3 * 86400
@@ -245,6 +361,9 @@ export async function fetchAndPersistCandles(
     if (err instanceof Error && err.message === 'RATE_LIMIT_429') {
       throw err;
     }
+    if (isUpstoxTarget && err instanceof Error && /401|unauthorized|invalid token/i.test(err.message)) {
+      throw err;
+    }
     if (useProvider.id !== 'yahoo') {
       fetched = await providers.yahoo.fetchHistoricalCandles(symbol, tf).catch(() => []);
       actualSource = 'yahoo';
@@ -253,14 +372,14 @@ export async function fetchAndPersistCandles(
 
   // If 1W or 1M returned insufficient bars, derive cleanly from stored/fetched 1D candles
   if (tf === '1W' && fetched.length < 40) {
-    const daily = getStoredCandles(symbol, '1D');
+    const daily = getProviderStoredCandles(symbol, '1D', undefined, undefined, actualSource);
     const dailySrc = daily.length >= 120 ? daily : (await fetchAndPersistCandles(symbol, '1D', false)).candles;
     if (dailySrc.length > 0) {
       const derived = buildWeeklyFromDaily(dailySrc);
       if (derived.length > fetched.length) fetched = derived;
     }
   } else if (tf === '1M' && fetched.length < 36) {
-    const weekly = getStoredCandles(symbol, '1W');
+    const weekly = getProviderStoredCandles(symbol, '1W', undefined, undefined, actualSource);
     const weekSrc = weekly.length >= 80 ? weekly : (await fetchAndPersistCandles(symbol, '1W', false)).candles;
     if (weekSrc.length > 0) {
       const derived = buildMonthlyFromDailyOrWeekly(weekSrc);
@@ -274,7 +393,7 @@ export async function fetchAndPersistCandles(
   }
 
   return {
-    candles: getStoredCandles(symbol, tf),
+    candles: getProviderStoredCandles(symbol, tf, undefined, undefined, actualSource),
     fetchedCount: fetched.length,
     source: actualSource,
   };

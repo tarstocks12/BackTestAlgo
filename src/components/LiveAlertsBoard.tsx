@@ -10,6 +10,8 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AuditTf,
+  DataProviderId,
   HtfSetupFilter,
   HtfSetupType,
   LiveAlertsAuditPayload,
@@ -24,8 +26,20 @@ import { LiveAlertsAuditSection } from './LiveAlertsAuditSection';
 import { MtfStackStrip } from './MtfStackStrip';
 import { TvLink } from './TvLink';
 
+export interface AlertRiskOverlay {
+  direction: SignalDirection;
+  entryPrice: number;
+  atr14: number;
+  stopLoss: number;
+  targetPrice: number;
+  riskReward: number;
+  volRatio?: number;
+  vwapDistAtr?: number;
+}
+
 interface LiveAlertsBoardProps {
-  onOpenChart: (symbol: string, tf: ScanTf) => void;
+  activeProvider?: DataProviderId;
+  onOpenChart: (symbol: string, tf: ScanTf, alertRisk?: AlertRiskOverlay | null) => void;
 }
 
 const ALL_TFS: { id: ScanTf; label: string }[] = [
@@ -110,7 +124,10 @@ function getSortValue(a: LiveReversalAlert, key: AlertSortKey): number {
   }
 }
 
-export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
+export function LiveAlertsBoard({
+  activeProvider = 'yahoo',
+  onOpenChart,
+}: LiveAlertsBoardProps) {
   const [source, setSource] = useState<LiveAlertSource>('explorer');
   const [watchlist, setWatchlist] = useState<WatchlistKey>('fno');
   const [timeframes, setTimeframes] = useState<ScanTf[]>(['5m', '60m', '1D', '1W']);
@@ -186,10 +203,15 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
     engine: LiveAlertSource,
     wl: WatchlistKey,
     setupFilterVal: HtfSetupFilter,
-    force: boolean
+    force: boolean,
+    auditTfVal: AuditTf = '1D'
   ): Promise<LiveAlertsAuditPayload | null> {
     const effective = engine === 'htf' ? setupFilterVal : 'ALL';
-    const cacheKey = `${engine}|${wl}|${effective}`;
+    const effectiveTf: AuditTf = auditTfVal === '60m' || auditTfVal === '5m' ? auditTfVal : '1D';
+    const cacheKey =
+      effectiveTf === '1D'
+        ? `${engine}|${wl}|${effective}`
+        : `${engine}|${wl}|${effective}|${effectiveTf}`;
     const flightKey = `${cacheKey}|${force ? '1' : '0'}`;
     const existing = inFlightAuditRef.current.get(flightKey);
     if (existing) return existing;
@@ -199,6 +221,7 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
         source: engine,
         watchlist: wl,
         setupFilter: effective,
+        ...(effectiveTf !== '1D' ? { auditTf: effectiveTf } : {}),
         force: force ? '1' : '0',
       });
       const res = await fetch(`/api/alerts/audit?${qs.toString()}`);
@@ -465,7 +488,24 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
                 alerts.map((a, idx) => (
                   <tr
                     key={a.id}
-                    onClick={() => onOpenChart(a.symbol, a.timeframe)}
+                    onClick={() =>
+                      onOpenChart(
+                        a.symbol,
+                        a.timeframe,
+                        a.atr14 != null && a.stopLoss != null && a.targetPrice != null
+                          ? {
+                              direction: a.direction,
+                              entryPrice: a.ltp,
+                              atr14: a.atr14,
+                              stopLoss: a.stopLoss,
+                              targetPrice: a.targetPrice,
+                              riskReward: a.riskReward ?? 1.83,
+                              volRatio: a.volRatio,
+                              vwapDistAtr: a.vwapDistAtr,
+                            }
+                          : null
+                      )
+                    }
                     className="hover:bg-slate-800/35 cursor-pointer transition-colors align-top"
                   >
                     <td className="px-3 py-2.5 whitespace-nowrap">
@@ -517,6 +557,27 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
                       <div className="font-mono-num text-[11px] text-slate-400 mt-0.5">
                         {fmtTf(a.timeframe)} · ₹{a.ltp.toFixed(2)}
                       </div>
+                      {(a.volRatio != null || a.vwapDistAtr != null) && (
+                        <div className="font-mono-num text-[10px] text-slate-400 mt-0.5">
+                          {a.volRatio != null && (
+                            <span className={a.volRatio >= 1.4 ? 'text-emerald-400' : 'text-slate-400'}>
+                              Vol {a.volRatio.toFixed(1)}×
+                            </span>
+                          )}
+                          {a.volRatio != null && a.vwapDistAtr != null && (
+                            <span className="text-slate-600"> · </span>
+                          )}
+                          {a.vwapDistAtr != null && (
+                            <span
+                              className={
+                                Math.abs(a.vwapDistAtr) > 1.5 ? 'text-amber-300' : 'text-sky-300'
+                              }
+                            >
+                              VWAP {fmtSigned(a.vwapDistAtr, 1)} ATR
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </td>
 
                     <td className="px-3 py-2.5 font-mono-num">
@@ -586,6 +647,13 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
                         <span className="text-slate-500">
                           {isHtfMode ? 'Run HTF test' : 'Run backtest'}
                         </span>
+                      )}
+                      {a.stopLoss != null && a.targetPrice != null && (
+                        <div className="text-[10px] text-slate-400 mt-0.5">
+                          <span className="text-rose-300/90">SL ₹{a.stopLoss.toFixed(1)}</span>
+                          <span className="text-slate-600"> · </span>
+                          <span className="text-emerald-300/90">Tgt ₹{a.targetPrice.toFixed(1)}</span>
+                        </div>
                       )}
                     </td>
 
@@ -785,6 +853,22 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
                 Abstained by Laya: {payload.abstainedCount}
               </span>
             )}
+            {payload?.providerUsed === 'upstox_readonly' &&
+              payload.source === 'laya' &&
+              payload.layaCalibration && (
+                <span className="text-emerald-300/90">
+                  Calibrated ECE {payload.layaCalibration.ece.toFixed(3)} · Auto Precision{' '}
+                  {payload.layaCalibration.autoPrecisionPct.toFixed(1)}% (T=
+                  {payload.layaCalibration.temperature.toFixed(2)})
+                </span>
+              )}
+            {payload?.providerUsed === 'upstox_readonly' &&
+              payload.batchQuoteCount !== undefined &&
+              payload.batchQuoteCount > 0 && (
+                <span className="text-sky-300/90">
+                  Upstox Batch Quotes: {payload.batchQuoteCount} ({payload.batchQuoteMs ?? 0}ms)
+                </span>
+              )}
             {payload?.exhaustionBlockedCount !== undefined && (
               <span className="text-amber-300/90">
                 ±35 Exhaustion Guard Blocked: {payload.exhaustionBlockedCount}
@@ -884,6 +968,12 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
         </div>
       </div>
 
+      {payload?.fallbackNotice && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-200">
+          {payload.fallbackNotice}
+        </div>
+      )}
+
       {error && (
         <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-sm text-rose-200">
           {error}
@@ -925,7 +1015,8 @@ export function LiveAlertsBoard({ onOpenChart }: LiveAlertsBoardProps) {
         source={source}
         watchlist={watchlist}
         setupFilter={isHtfMode ? setupTypeFilter : 'ALL'}
-        onOpenChart={onOpenChart}
+        providerUsed={payload?.providerUsed ?? activeProvider}
+        onOpenChart={(symbol, tf) => onOpenChart(symbol, tf, null)}
         externalAuditCache={auditCache}
         onAuditLoaded={(key, data) =>
           setAuditCache((prev) => ({ ...prev, [key]: data }))
