@@ -13,16 +13,28 @@ import type {
   HtfSetupFilter,
   LiveAlertSource,
   ScanTf,
+  SwingSetupFilter,
+  SwingTf,
   WatchlistKey,
 } from './src/types/lab.ts';
 import {
   clearLiveAlertsCache,
+  getLiveScanStatus,
   scanLiveReversalAlerts,
 } from './server/alerts/liveAlertEngine.ts';
 import {
   clearLiveAuditCache,
   getLiveAlertsAudit,
 } from './server/alerts/liveAuditEngine.ts';
+import {
+  clearSwingAlertsCache,
+  getSwingScanStatus,
+  scanSwingAlerts,
+} from './server/swing/swingAlertEngine.ts';
+import {
+  clearSwingAuditCache,
+  getSwingAlertsAudit,
+} from './server/swing/swingAuditEngine.ts';
 import {
   getCachedOrPersistedHtfBacktest,
   getHtfBacktestProgress,
@@ -124,6 +136,20 @@ function parseAuditTf(val: unknown): AuditTf {
   return '1D';
 }
 
+function parseSwingTf(val: unknown, fallback: SwingTf = '1D'): SwingTf {
+  const raw = String(val ?? '').trim();
+  if (raw === '1H' || raw === '1h' || raw === '60m') return '60m';
+  if (raw === '1D' || raw === '1d') return '1D';
+  if (raw === '1W' || raw === '1w') return '1W';
+  return fallback;
+}
+
+function parseSwingSetupType(val: unknown, fallback: SwingSetupFilter = 'ALL'): SwingSetupFilter {
+  const raw = String(val ?? '').trim().toUpperCase();
+  if (raw === 'PULLBACK' || raw === 'REVERSAL' || raw === 'ALL') return raw;
+  return fallback;
+}
+
 function defaultLookbackDays(tf: ScanTf): number {
   switch (tf) {
     case '5m':
@@ -217,6 +243,8 @@ async function createServer() {
     }
     clearLiveAlertsCache();
     clearLiveAuditCache();
+    clearSwingAlertsCache();
+    clearSwingAuditCache();
     res.json({ ok: true, status: getDataFeedStatusPayload() });
   };
 
@@ -254,6 +282,8 @@ async function createServer() {
       }
       clearLiveAlertsCache();
       clearLiveAuditCache();
+      clearSwingAlertsCache();
+      clearSwingAuditCache();
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
@@ -280,6 +310,8 @@ async function createServer() {
     const status = clearProviderRuntimeToken(rawId);
     clearLiveAlertsCache();
     clearLiveAuditCache();
+    clearSwingAlertsCache();
+    clearSwingAuditCache();
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, status });
   });
@@ -370,6 +402,8 @@ async function createServer() {
       const purged = purgeCandlesBySource('yahoo');
       clearLiveAlertsCache();
       clearLiveAuditCache();
+      clearSwingAlertsCache();
+      clearSwingAuditCache();
 
       const shouldBackfill = req.body?.startBackfill !== false;
       let backfillStatus = getBackfillStatus();
@@ -544,6 +578,38 @@ async function createServer() {
   // MODULE 4: LIVE REVERSAL ALERTS & CLEAN INTERACTIVE CHART DATA
   // =========================================================================
 
+  app.get('/api/alerts/live/status', (req, res) => {
+    try {
+      const source = parseAlertSource(req.query.source);
+      const watchlist = parseWatchlist(req.query.watchlist, 'fno');
+      const setupFilter = req.query.setupFilter ? parseSetupFilter(req.query.setupFilter, 'ALL') : 'ALL';
+      const rawTfStr = String(req.query.timeframes ?? '5m,60m,1D,1W');
+      const timeframes = rawTfStr
+        .split(',')
+        .map((s) => parseScanTf(s.trim()))
+        .filter((v, i, a) => a.indexOf(v) === i);
+      const maxSymbols = req.query.maxSymbols
+        ? Math.max(5, Math.min(250, Number(req.query.maxSymbols)))
+        : undefined;
+      const since = typeof req.query.since === 'string' && req.query.since.trim()
+        ? req.query.since.trim()
+        : null;
+
+      const status = getLiveScanStatus({
+        source,
+        watchlist,
+        timeframes: timeframes.length ? timeframes : ['5m'],
+        setupFilter,
+        maxSymbols,
+        since,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Live alert status check failed' });
+    }
+  });
+
   app.get('/api/alerts/live', async (req, res) => {
     try {
       const source = parseAlertSource(req.query.source);
@@ -555,6 +621,7 @@ async function createServer() {
         .map((s) => parseScanTf(s.trim()))
         .filter((v, i, a) => a.indexOf(v) === i);
       const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+      const poll = req.query.poll === '1' || req.query.poll === 'true';
       const maxSymbols = req.query.maxSymbols
         ? Math.max(5, Math.min(250, Number(req.query.maxSymbols)))
         : undefined;
@@ -566,7 +633,9 @@ async function createServer() {
         setupFilter,
         forceRefresh,
         maxSymbols,
+        poll,
       });
+      res.setHeader('Cache-Control', 'no-store');
       res.json(payload);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Live alert scan failed' });
@@ -595,6 +664,95 @@ async function createServer() {
       res.json(payload);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : '30-day audit failed' });
+    }
+  });
+
+  // =========================================================================
+  // MODULE 4B: SWING TRADES ENGINE (MULTI-DAY PULLBACK & REVERSAL SETUPS)
+  // =========================================================================
+
+  app.get('/api/swing/live/status', (req, res) => {
+    try {
+      const watchlist = parseWatchlist(req.query.watchlist, 'fno');
+      const setupType = parseSwingSetupType(req.query.setupType, 'ALL');
+      const rawTfStr = String(req.query.timeframes ?? '1D,1W');
+      const timeframes = rawTfStr
+        .split(',')
+        .map((s) => parseSwingTf(s.trim(), '1D'))
+        .filter((v, i, a) => a.indexOf(v) === i);
+      const maxSymbols = req.query.maxSymbols
+        ? Math.max(5, Math.min(250, Number(req.query.maxSymbols)))
+        : undefined;
+      const since =
+        typeof req.query.since === 'string' && req.query.since.trim()
+          ? req.query.since.trim()
+          : null;
+
+      const status = getSwingScanStatus({
+        watchlist,
+        timeframes: timeframes.length ? timeframes : ['1D', '1W'],
+        setupType,
+        maxSymbols,
+        since,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(status);
+    } catch (err) {
+      res
+        .status(500)
+        .json({ error: err instanceof Error ? err.message : 'Swing scan status check failed' });
+    }
+  });
+
+  app.get('/api/swing/live', async (req, res) => {
+    try {
+      const watchlist = parseWatchlist(req.query.watchlist, 'fno');
+      const setupType = parseSwingSetupType(req.query.setupType, 'ALL');
+      const rawTfStr = String(req.query.timeframes ?? '1D,1W');
+      const timeframes = rawTfStr
+        .split(',')
+        .map((s) => parseSwingTf(s.trim(), '1D'))
+        .filter((v, i, a) => a.indexOf(v) === i);
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+      const poll = req.query.poll === '1' || req.query.poll === 'true';
+      const maxSymbols = req.query.maxSymbols
+        ? Math.max(5, Math.min(250, Number(req.query.maxSymbols)))
+        : undefined;
+
+      const payload = await scanSwingAlerts({
+        watchlist,
+        timeframes: timeframes.length ? timeframes : ['1D', '1W'],
+        setupType,
+        forceRefresh,
+        maxSymbols,
+        poll,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Swing trade scan failed' });
+    }
+  });
+
+  app.get('/api/swing/audit', async (req, res) => {
+    try {
+      const watchlist = parseWatchlist(req.query.watchlist, 'fno');
+      const setupType = parseSwingSetupType(req.query.setupType, 'ALL');
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+      const maxSymbols = req.query.maxSymbols
+        ? Math.max(5, Math.min(250, Number(req.query.maxSymbols)))
+        : undefined;
+
+      const payload = await getSwingAlertsAudit({
+        watchlist,
+        setupType,
+        forceRefresh,
+        maxSymbols,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Swing 30-day audit failed' });
     }
   });
 

@@ -35,6 +35,10 @@ export interface AlertRiskOverlay {
   riskReward: number;
   volRatio?: number;
   vwapDistAtr?: number;
+  label?: string;
+  slMultLabel?: string;
+  tpMultLabel?: string;
+  alwaysShow?: boolean;
 }
 
 interface LiveAlertsBoardProps {
@@ -144,11 +148,147 @@ export function LiveAlertsBoard({
   const [error, setError] = useState<string | null>(null);
 
   const sequenceTokenRef = useRef(0);
-  const inFlightLiveRef = useRef<Map<string, Promise<LiveAlertsPayload | null>>>(new Map());
+  const mountedRef = useRef(true);
+  const didMountFiltersRef = useRef(false);
+  const pollTimersRef = useRef<Map<string, number>>(new Map());
+  const pollPromisesRef = useRef<Map<string, Promise<LiveAlertsPayload | null>>>(new Map());
+  const inFlightLiveRef = useRef<
+    Map<
+      string,
+      Promise<{
+        initial: LiveAlertsPayload | null;
+        done: Promise<LiveAlertsPayload | null>;
+      }>
+    >
+  >(new Map());
   const inFlightAuditRef = useRef<Map<string, Promise<LiveAlertsAuditPayload | null>>>(new Map());
 
   const activeLiveKey = `${source}|${watchlist}|${timeframes.join(',')}`;
   const payload = payloadCache[activeLiveKey] ?? null;
+  const isScanningActive = Boolean(payload?.scanning);
+  const activeScanProgress = payload?.scanProgress ?? null;
+
+  function clearPollTimer(cacheKey: string) {
+    const existingTimer = pollTimersRef.current.get(cacheKey);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      pollTimersRef.current.delete(cacheKey);
+    }
+  }
+
+  function clearAllPollTimers() {
+    for (const timerId of pollTimersRef.current.values()) {
+      window.clearTimeout(timerId);
+    }
+    pollTimersRef.current.clear();
+    pollPromisesRef.current.clear();
+  }
+
+  function pollLiveScanUntilComplete(
+    engine: LiveAlertSource,
+    wl: WatchlistKey,
+    tfs: ScanTf[],
+    cacheKey: string,
+    sinceUpdatedAt: string | null
+  ): Promise<LiveAlertsPayload | null> {
+    const existingPoll = pollPromisesRef.current.get(cacheKey);
+    if (existingPoll) return existingPoll;
+
+    const promise = new Promise<LiveAlertsPayload | null>((resolve) => {
+      const tick = async () => {
+        if (!mountedRef.current) {
+          clearPollTimer(cacheKey);
+          pollPromisesRef.current.delete(cacheKey);
+          resolve(null);
+          return;
+        }
+        try {
+          const qs = new URLSearchParams({
+            source: engine,
+            watchlist: wl,
+            timeframes: tfs.join(','),
+            ...(sinceUpdatedAt ? { since: sinceUpdatedAt } : {}),
+          });
+          const res = await fetch(`/api/alerts/live/status?${qs.toString()}`);
+          if (!res.ok) {
+            throw new Error(`Status check failed (${res.status})`);
+          }
+          const status = (await res.json()) as {
+            scanning: boolean;
+            scanProgress: LiveAlertsPayload['scanProgress'];
+            hasNewResult: boolean;
+            updatedAt: string | null;
+            payload: LiveAlertsPayload | null;
+          };
+
+          if (!mountedRef.current) {
+            clearPollTimer(cacheKey);
+            pollPromisesRef.current.delete(cacheKey);
+            resolve(null);
+            return;
+          }
+
+          if (status.scanning) {
+            // Update progress in place while preserving currently displayed Bull & Bear rows
+            setPayloadCache((prev) => {
+              const cur = prev[cacheKey] ?? status.payload;
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [cacheKey]: {
+                  ...cur,
+                  scanning: true,
+                  scanProgress: status.scanProgress ?? cur.scanProgress ?? null,
+                },
+              };
+            });
+            const timerId = window.setTimeout(tick, 2500);
+            pollTimersRef.current.set(cacheKey, timerId);
+            return;
+          }
+
+          // Background scan finished: smoothly swap completed payload into cache
+          clearPollTimer(cacheKey);
+          pollPromisesRef.current.delete(cacheKey);
+          if (status.payload) {
+            const completed: LiveAlertsPayload = {
+              ...status.payload,
+              scanning: false,
+              scanProgress: null,
+              isStaleSnapshot: false,
+            };
+            setPayloadCache((prev) => ({ ...prev, [cacheKey]: completed }));
+            resolve(completed);
+            return;
+          }
+          setPayloadCache((prev) => {
+            const cur = prev[cacheKey];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [cacheKey]: { ...cur, scanning: false, scanProgress: null, isStaleSnapshot: false },
+            };
+          });
+          resolve(null);
+        } catch {
+          if (!mountedRef.current) {
+            clearPollTimer(cacheKey);
+            pollPromisesRef.current.delete(cacheKey);
+            resolve(null);
+            return;
+          }
+          const timerId = window.setTimeout(tick, 2500);
+          pollTimersRef.current.set(cacheKey, timerId);
+        }
+      };
+
+      const initialTimer = window.setTimeout(tick, 2500);
+      pollTimersRef.current.set(cacheKey, initialTimer);
+    });
+
+    pollPromisesRef.current.set(cacheKey, promise);
+    return promise;
+  }
 
   function toggleTf(tf: ScanTf) {
     setTimeframes((prev) =>
@@ -170,7 +310,10 @@ export function LiveAlertsBoard({
     wl: WatchlistKey,
     tfs: ScanTf[],
     force: boolean
-  ): Promise<LiveAlertsPayload | null> {
+  ): Promise<{
+    initial: LiveAlertsPayload | null;
+    done: Promise<LiveAlertsPayload | null>;
+  }> {
     const cacheKey = `${engine}|${wl}|${tfs.join(',')}`;
     const flightKey = `${cacheKey}|${force ? '1' : '0'}`;
     const existing = inFlightLiveRef.current.get(flightKey);
@@ -189,8 +332,36 @@ export function LiveAlertsBoard({
         throw new Error(data.error || `Failed to scan live alerts for ${engine}`);
       }
       const parsed = data as LiveAlertsPayload;
-      setPayloadCache((prev) => ({ ...prev, [cacheKey]: parsed }));
-      return parsed;
+      if (mountedRef.current) {
+        setPayloadCache((prev) => {
+          const prevEntry = prev[cacheKey];
+          // If server returned a cold empty scanning payload while we already have alerts on screen, keep them visible
+          if (
+            parsed.scanning &&
+            parsed.bullAlerts.length === 0 &&
+            parsed.bearAlerts.length === 0 &&
+            prevEntry &&
+            (prevEntry.bullAlerts.length > 0 || prevEntry.bearAlerts.length > 0)
+          ) {
+            return {
+              ...prev,
+              [cacheKey]: {
+                ...prevEntry,
+                scanning: true,
+                scanProgress: parsed.scanProgress ?? prevEntry.scanProgress ?? null,
+                isStaleSnapshot: true,
+              },
+            };
+          }
+          return { ...prev, [cacheKey]: parsed };
+        });
+      }
+
+      const done = parsed.scanning
+        ? pollLiveScanUntilComplete(engine, wl, tfs, cacheKey, parsed.updatedAt)
+        : Promise.resolve(parsed);
+
+      return { initial: parsed, done };
     })().finally(() => {
       inFlightLiveRef.current.delete(flightKey);
     });
@@ -228,7 +399,9 @@ export function LiveAlertsBoard({
       const data = await res.json();
       if (!res.ok) return null;
       const parsed = data as LiveAlertsAuditPayload;
-      setAuditCache((prev) => ({ ...prev, [cacheKey]: parsed }));
+      if (mountedRef.current) {
+        setAuditCache((prev) => ({ ...prev, [cacheKey]: parsed }));
+      }
       return parsed;
     })()
       .catch(() => null)
@@ -241,9 +414,9 @@ export function LiveAlertsBoard({
   }
 
   /**
-   * Runs the active engine scan first; once all symbols finish loading, automatically
-   * triggers backend latest-market-bar scans + audit warm-ups strictly in sequence:
-   * Backtest Explorer -> HTF Backtest -> Laya Intel.
+   * Runs the active engine scan first (rendering its persisted snapshot IMMEDIATELY while any
+   * stale/forced refresh finishes in the background); once the active engine finishes, triggers
+   * sequential backend warm-ups: Backtest Explorer -> HTF Backtest -> Laya Intel.
    */
   async function scanWithSequentialWarmup(
     force = false,
@@ -256,16 +429,21 @@ export function LiveAlertsBoard({
     const token = runFollowUps ? ++sequenceTokenRef.current : sequenceTokenRef.current;
 
     const liveKey = `${activeSource}|${wl}|${tfs.join(',')}`;
-    const alreadyCached = !force && Boolean(payloadCache[liveKey]);
+    const existingPayload = payloadCache[liveKey];
+    const alreadyFreshInState = !force && Boolean(existingPayload && !existingPayload.scanning);
 
-    if (!alreadyCached) {
+    // Only show initial spinner if we have NO visible payload at all yet
+    if (!existingPayload) {
       setLoading(true);
     }
     setError(null);
 
     try {
-      const livePromise = alreadyCached
-        ? Promise.resolve(payloadCache[liveKey])
+      const liveCall = alreadyFreshInState
+        ? Promise.resolve({
+            initial: existingPayload,
+            done: Promise.resolve(existingPayload),
+          })
         : fetchLiveEngine(activeSource, wl, tfs, force);
 
       const auditEff: HtfSetupFilter = activeSource === 'htf' ? setupTypeFilter : 'ALL';
@@ -275,13 +453,16 @@ export function LiveAlertsBoard({
           ? Promise.resolve(auditCache[auditKey])
           : fetchAuditEngine(activeSource, wl, auditEff, false);
 
-      await livePromise;
-      setLoading(false);
+      // Initial response returns immediately (<100ms) with last SQLite snapshot
+      const { done: activeScanDone } = await liveCall;
+      if (mountedRef.current) {
+        setLoading(false);
+      }
 
-      // Wait for active engine's full load (live symbols + audit) before launching sequential follow-ups
-      await auditPromise;
+      // Wait for active engine's background scan + audit to complete before launching sequential follow-ups
+      await Promise.all([activeScanDone.catch(() => null), auditPromise]);
 
-      if (!runFollowUps || sequenceTokenRef.current !== token) return;
+      if (!runFollowUps || sequenceTokenRef.current !== token || !mountedRef.current) return;
 
       // Strict sequential backend scan order: HTF Backtest first, then Laya Intel
       const followUpOrder: LiveAlertSource[] =
@@ -292,14 +473,19 @@ export function LiveAlertsBoard({
             : ['htf', 'explorer'];
 
       for (const nextEngine of followUpOrder) {
-        if (sequenceTokenRef.current !== token) return;
-        await fetchLiveEngine(nextEngine, wl, tfs, force).catch(() => null);
-        if (sequenceTokenRef.current !== token) return;
+        if (sequenceTokenRef.current !== token || !mountedRef.current) return;
+        const followUpRes = await fetchLiveEngine(nextEngine, wl, tfs, force).catch(() => null);
+        if (followUpRes) {
+          await followUpRes.done.catch(() => null);
+        }
+        if (sequenceTokenRef.current !== token || !mountedRef.current) return;
         await fetchAuditEngine(nextEngine, wl, 'ALL', false).catch(() => null);
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Network error');
-      setLoading(false);
+      if (mountedRef.current) {
+        setError(e instanceof Error ? e.message : 'Network error');
+        setLoading(false);
+      }
     }
   }
 
@@ -313,14 +499,27 @@ export function LiveAlertsBoard({
   }
 
   useEffect(() => {
-    // Initial default load: wait for Backtest Explorer to finish completely,
+    mountedRef.current = true;
+    // Initial default load: immediately display persisted snapshot while scanning in background,
     // then sequentially trigger HTF Backtest followed by Laya Intel in the background.
     scanWithSequentialWarmup(false, 'explorer', true);
     return () => {
+      mountedRef.current = false;
       sequenceTokenRef.current++;
+      clearAllPollTimers();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!didMountFiltersRef.current) {
+      didMountFiltersRef.current = true;
+      return;
+    }
+    // Load persisted snapshot (and refresh in background) cleanly whenever watchlist or scan timeframes change
+    scanWithSequentialWarmup(false, source, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchlist, timeframes]);
 
   useEffect(() => {
     if (!autoRefresh) return;
@@ -475,8 +674,10 @@ export function LiveAlertsBoard({
               {alerts.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                    {loading
-                      ? 'Scanning latest market candles...'
+                    {loading || isScanningActive
+                      ? activeScanProgress && activeScanProgress.total > 0
+                        ? `Scanning latest market candles (${activeScanProgress.processed} / ${activeScanProgress.total} symbols)...`
+                        : 'Scanning latest market candles...'
                       : isLayaMode
                         ? `0 ${isBull ? 'bullish' : 'bearish'} setups cleared Laya Intel 90% conformal settling (AUTO route, Conf ≥ 58%, FT ≥ 54%, Trap < 45%, 1–3b fresh turn). Ambiguous or exhausted symbols are honestly abstained.`
                         : payload?.hasProvenBlueprints === false
@@ -820,12 +1021,18 @@ export function LiveAlertsBoard({
 
             <button
               type="button"
-              disabled={loading}
+              disabled={loading || isScanningActive}
               onClick={() => scanWithSequentialWarmup(true, source, true)}
               className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span>{loading ? 'Scanning Latest Bars...' : 'Scan Latest Market Bars Now'}</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${loading || isScanningActive ? 'animate-spin' : ''}`} />
+              <span>
+                {isScanningActive && activeScanProgress && activeScanProgress.total > 0
+                  ? `Updating ${activeScanProgress.processed}/${activeScanProgress.total}...`
+                  : loading || isScanningActive
+                    ? 'Updating in background...'
+                    : 'Scan Latest Market Bars Now'}
+              </span>
             </button>
           </div>
         </div>
@@ -848,6 +1055,16 @@ export function LiveAlertsBoard({
                   } · Updated ${new Date(payload.updatedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })} IST`
                 : 'Ready to scan'}
             </span>
+            {isScanningActive && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-mono-num text-sky-300">
+                <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
+                <span>
+                  {activeScanProgress && activeScanProgress.total > 0
+                    ? `Updating in background: ${activeScanProgress.processed} / ${activeScanProgress.total} symbols...`
+                    : 'Updating in background...'}
+                </span>
+              </span>
+            )}
             {payload?.source === 'laya' && payload.abstainedCount !== undefined && (
               <span className="text-violet-300/90">
                 Abstained by Laya: {payload.abstainedCount}

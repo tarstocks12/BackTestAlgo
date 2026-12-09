@@ -1,10 +1,11 @@
-import { Activity, BarChart3, Flame, Layers, Play, Settings, Waves } from 'lucide-react';
+import { Activity, BarChart3, Compass, Flame, Layers, Play, Settings, Waves } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { BacktestExplorer } from './components/BacktestExplorer';
 import { ChartModal } from './components/ChartModal';
 import { HtfBacktestExplorer } from './components/HtfBacktestExplorer';
 import { LiveAlertsBoard, type AlertRiskOverlay } from './components/LiveAlertsBoard';
 import { SettingsPanel } from './components/SettingsPanel';
+import { SwingTradesBoard } from './components/SwingTradesBoard';
 import { WaveTrendDashboardView } from './niftyPulse/components/WaveTrendDashboardView';
 import { XtsiDashboardView } from './niftyPulse/components/XtsiDashboardView';
 import {
@@ -27,7 +28,7 @@ import type {
   WarehouseSummary,
 } from './types/lab';
 
-type ActiveTab = 'alerts' | 'xtsi' | 'wavetrend' | 'htf' | 'backtest' | 'settings';
+type ActiveTab = 'swing' | 'alerts' | 'xtsi' | 'wavetrend' | 'htf' | 'backtest' | 'settings';
 
 interface ChartModalState {
   symbol: string;
@@ -45,7 +46,7 @@ interface ChartModalState {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('alerts');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('swing');
   const [dataFeedStatus, setDataFeedStatus] = useState<DataFeedStatusPayload | null>(null);
   const [warehouseSummary, setWarehouseSummary] = useState<WarehouseSummary | null>(null);
 
@@ -293,6 +294,7 @@ export default function App() {
   }
 
   const navItems: { id: ActiveTab; label: string; icon: typeof Activity }[] = [
+    { id: 'swing', label: 'Swing Trades', icon: Compass },
     { id: 'alerts', label: 'Live Alerts', icon: Activity },
     { id: 'xtsi', label: 'X TSI Scanner', icon: Flame },
     { id: 'wavetrend', label: 'WaveTrend Scanner', icon: Waves },
@@ -324,7 +326,7 @@ export default function App() {
           {/* Zone 1: Brand */}
           <button
             type="button"
-            onClick={() => setActiveTab('alerts')}
+            onClick={() => setActiveTab('swing')}
             className="flex items-center gap-2.5 shrink-0 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 rounded-md"
           >
             <div className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center font-mono-num text-xs font-bold text-emerald-400">
@@ -394,6 +396,20 @@ export default function App() {
               Dismiss
             </button>
           </div>
+        )}
+
+        {activeTab === 'swing' && (
+          <SwingTradesBoard
+            activeProvider={dataFeedStatus?.activeProvider ?? 'yahoo'}
+            onOpenChart={(symbol, tf, alertRiskOverlay) =>
+              setChartModal({
+                symbol,
+                tf,
+                tradeOverlay: null,
+                alertRiskOverlay: alertRiskOverlay ?? null,
+              })
+            }
+          />
         )}
 
         {activeTab === 'alerts' && (

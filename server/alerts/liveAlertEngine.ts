@@ -4,6 +4,7 @@ import type {
   HtfSetupBlueprint,
   HtfSetupFilter,
   LayaCalibrationSummary,
+  LiveAlertScanProgress,
   LiveAlertsPayload,
   LiveAlertSource,
   LiveReversalAlert,
@@ -49,12 +50,23 @@ import {
   patchCandlesWithLiveQuote,
 } from '../indicators/upstoxEnrichment.ts';
 import {
+  getLiveAlertSnapshot,
   getPersistedBlueprints,
   getPersistedHtfBlueprints,
   getStoredCandles,
+  saveLiveAlertSnapshot,
 } from '../storage/candleStore.ts';
 
-const liveCache = new Map<string, { payload: LiveAlertsPayload; scannedAt: number }>();
+interface LiveCacheEntry {
+  payload: LiveAlertsPayload;
+  scannedAt: number;
+  runSig: string;
+}
+
+const LIVE_CACHE_TTL_MS = 90 * 1000;
+const liveCache = new Map<string, LiveCacheEntry>();
+const inFlightScans = new Map<string, Promise<LiveAlertsPayload>>();
+const scanProgressMap = new Map<string, LiveAlertScanProgress>();
 const bootstrapInFlight = new Map<LiveAlertSource, Promise<void>>();
 
 async function ensureProvenBlueprintsReady(source: LiveAlertSource): Promise<void> {
@@ -125,6 +137,159 @@ export function clearLiveAlertsCache(): void {
   liveCache.clear();
 }
 
+function normalizeLiveScanParams(params: {
+  source?: LiveAlertSource;
+  watchlist: WatchlistKey;
+  timeframes: ScanTf[];
+  setupFilter?: HtfSetupFilter;
+  maxSymbols?: number;
+}) {
+  const source: LiveAlertSource =
+    params.source === 'htf' ? 'htf' : params.source === 'laya' ? 'laya' : 'explorer';
+  const tfs: ScanTf[] = params.timeframes.length ? params.timeframes : ['5m', '60m', '1D', '1W'];
+  const setupFilter: HtfSetupFilter = params.setupFilter ?? 'ALL';
+  const capKey = params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default';
+  const activeProvider = getActiveDataProvider();
+  const providerId = activeProvider.id;
+  const normalizedTfs = tfs.join(',');
+  const snapshotKey = `${providerId}|${source}|${params.watchlist}|${normalizedTfs}|${setupFilter}|${capKey}`;
+  return {
+    source,
+    tfs,
+    normalizedTfs,
+    setupFilter,
+    capKey,
+    providerId,
+    snapshotKey,
+  };
+}
+
+function computeBlueprintRunSig(
+  source: LiveAlertSource,
+  watchlist: WatchlistKey,
+  tfs: ScanTf[]
+): string {
+  return tfs
+    .map((tf) =>
+      source === 'htf' || source === 'laya'
+        ? getPersistedHtfBlueprints(tf, watchlist).runId ?? getPersistedHtfBlueprints(tf).runId ?? 'none'
+        : getPersistedBlueprints(tf).runId ?? getPersistedBlueprints().runId ?? 'none'
+    )
+    .join(',');
+}
+
+export interface LiveScanStatusPayload {
+  scanning: boolean;
+  scanProgress: LiveAlertScanProgress | null;
+  hasNewResult: boolean;
+  updatedAt: string | null;
+  payload: LiveAlertsPayload | null;
+}
+
+export function getLiveScanStatus(params: {
+  source?: LiveAlertSource;
+  watchlist: WatchlistKey;
+  timeframes: ScanTf[];
+  setupFilter?: HtfSetupFilter;
+  maxSymbols?: number;
+  since?: string | null;
+}): LiveScanStatusPayload {
+  const { source, normalizedTfs, providerId, snapshotKey } = normalizeLiveScanParams(params);
+  const scanning = inFlightScans.has(snapshotKey);
+  const scanProgress = scanning ? (scanProgressMap.get(snapshotKey) ?? null) : null;
+
+  const cached = liveCache.get(snapshotKey);
+  const persisted =
+    cached?.payload ??
+    getLiveAlertSnapshot(snapshotKey, {
+      source,
+      watchlist: params.watchlist,
+      timeframes: normalizedTfs,
+    });
+
+  const updatedAt = persisted?.updatedAt ?? null;
+  const hasNewResult = Boolean(
+    !scanning && persisted && (!params.since || persisted.updatedAt !== params.since)
+  );
+
+  // Never leak Upstox-only telemetry if fallback snapshot came from another provider in Yahoo mode
+  let safePayload: LiveAlertsPayload | null = persisted;
+  if (safePayload && providerId === 'yahoo' && safePayload.providerUsed !== 'yahoo') {
+    safePayload = {
+      ...safePayload,
+      providerUsed: 'yahoo',
+      batchQuoteMs: undefined,
+      batchQuoteCount: undefined,
+      layaCalibration: undefined,
+    };
+  }
+
+  return {
+    scanning,
+    scanProgress,
+    hasNewResult,
+    updatedAt,
+    payload: safePayload
+      ? {
+          ...safePayload,
+          scanning,
+          scanProgress,
+          isStaleSnapshot: scanning,
+        }
+      : null,
+  };
+}
+
+function startBackgroundLiveScan(params: {
+  source: LiveAlertSource;
+  watchlist: WatchlistKey;
+  tfs: ScanTf[];
+  setupFilter: HtfSetupFilter;
+  forceRefresh: boolean;
+  maxSymbols?: number;
+  snapshotKey: string;
+}): Promise<LiveAlertsPayload> {
+  const existing = inFlightScans.get(params.snapshotKey);
+  if (existing) return existing;
+
+  const allSymbolsEstimate = getWatchlistSymbols(params.watchlist).length;
+  scanProgressMap.set(params.snapshotKey, {
+    processed: 0,
+    total:
+      params.maxSymbols && params.maxSymbols > 0
+        ? Math.min(allSymbolsEstimate, params.maxSymbols)
+        : allSymbolsEstimate,
+    currentSymbol: null,
+  });
+
+  const job = executeLiveReversalScan(params)
+    .then((payload) => {
+      const runSig = computeBlueprintRunSig(params.source, params.watchlist, params.tfs);
+      liveCache.set(params.snapshotKey, {
+        payload,
+        scannedAt: Date.now(),
+        runSig,
+      });
+      if (params.source === 'laya' || (payload.provenRuleCount ?? 0) > 0) {
+        saveLiveAlertSnapshot(params.snapshotKey, payload);
+      }
+      return payload;
+    })
+    .catch((err) => {
+      console.error(`[LiveAlerts] Background scan error (${params.snapshotKey}):`, err);
+      throw err;
+    })
+    .finally(() => {
+      inFlightScans.delete(params.snapshotKey);
+      scanProgressMap.delete(params.snapshotKey);
+    });
+
+  // Prevent unhandled rejection warnings when called fire-and-forget
+  job.catch(() => null);
+  inFlightScans.set(params.snapshotKey, job);
+  return job;
+}
+
 export async function scanLiveReversalAlerts(params: {
   source?: LiveAlertSource;
   watchlist: WatchlistKey;
@@ -132,12 +297,129 @@ export async function scanLiveReversalAlerts(params: {
   setupFilter?: HtfSetupFilter;
   forceRefresh?: boolean;
   maxSymbols?: number;
+  poll?: boolean;
 }): Promise<LiveAlertsPayload> {
-  const source: LiveAlertSource =
-    params.source === 'htf' ? 'htf' : params.source === 'laya' ? 'laya' : 'explorer';
-  const tfs: ScanTf[] = params.timeframes.length ? params.timeframes : ['5m', '60m', '1D', '1W'];
-  const setupFilter: HtfSetupFilter = params.setupFilter ?? 'ALL';
-  const capKey = params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default';
+  const { source, tfs, normalizedTfs, setupFilter, providerId, snapshotKey } =
+    normalizeLiveScanParams(params);
+
+  // Lightweight poll mode never kicks off a new scan
+  if (params.poll) {
+    const status = getLiveScanStatus(params);
+    if (status.payload) {
+      return status.payload;
+    }
+    return {
+      source,
+      watchlist: params.watchlist,
+      timeframes: tfs,
+      setupFilter: source === 'htf' ? setupFilter : undefined,
+      providerUsed: providerId,
+      updatedAt: new Date().toISOString(),
+      scannedSymbols: status.scanProgress?.processed ?? 0,
+      totalSymbols: status.scanProgress?.total ?? 0,
+      blueprintSourceRunId: null,
+      scanning: status.scanning,
+      scanProgress: status.scanProgress,
+      isStaleSnapshot: false,
+      bullAlerts: [],
+      bearAlerts: [],
+    };
+  }
+
+  const latestRunSig = computeBlueprintRunSig(source, params.watchlist, tfs);
+  const cached = liveCache.get(snapshotKey);
+
+  // 1. Fresh RAM cache (< 90s) when not force-refreshing
+  if (
+    !params.forceRefresh &&
+    cached &&
+    Date.now() - cached.scannedAt < LIVE_CACHE_TTL_MS &&
+    cached.runSig === latestRunSig
+  ) {
+    const scanning = inFlightScans.has(snapshotKey);
+    return {
+      ...cached.payload,
+      scanning,
+      scanProgress: scanning ? (scanProgressMap.get(snapshotKey) ?? null) : null,
+      isStaleSnapshot: false,
+    };
+  }
+
+  // 2. Check last persisted SQLite snapshot (or stale RAM snapshot)
+  let existingSnapshot =
+    cached?.payload ??
+    getLiveAlertSnapshot(snapshotKey, {
+      source,
+      watchlist: params.watchlist,
+      timeframes: normalizedTfs,
+    });
+
+  if (existingSnapshot && providerId === 'yahoo' && existingSnapshot.providerUsed !== 'yahoo') {
+    existingSnapshot = {
+      ...existingSnapshot,
+      providerUsed: 'yahoo',
+      batchQuoteMs: undefined,
+      batchQuoteCount: undefined,
+      layaCalibration: undefined,
+    };
+  }
+
+  // Kick off full scan asynchronously in the background (deduplicated per snapshotKey)
+  startBackgroundLiveScan({
+    source,
+    watchlist: params.watchlist,
+    tfs,
+    setupFilter,
+    forceRefresh: Boolean(params.forceRefresh),
+    maxSymbols: params.maxSymbols,
+    snapshotKey,
+  });
+
+  const progress = scanProgressMap.get(snapshotKey) ?? {
+    processed: 0,
+    total: existingSnapshot?.totalSymbols ?? 0,
+    currentSymbol: null,
+  };
+
+  // Return last scanned snapshot IMMEDIATELY while background scan runs
+  if (existingSnapshot) {
+    return {
+      ...existingSnapshot,
+      scanning: true,
+      scanProgress: progress,
+      isStaleSnapshot: true,
+    };
+  }
+
+  // Cold database (no prior snapshot yet): return immediately with scanning=true so request never hangs
+  return {
+    source,
+    watchlist: params.watchlist,
+    timeframes: tfs,
+    setupFilter: source === 'htf' ? setupFilter : undefined,
+    providerUsed: providerId,
+    updatedAt: new Date().toISOString(),
+    scannedSymbols: 0,
+    totalSymbols: progress.total,
+    blueprintSourceRunId: null,
+    scanning: true,
+    scanProgress: progress,
+    isStaleSnapshot: false,
+    bullAlerts: [],
+    bearAlerts: [],
+  };
+}
+
+async function executeLiveReversalScan(params: {
+  source: LiveAlertSource;
+  watchlist: WatchlistKey;
+  tfs: ScanTf[];
+  setupFilter: HtfSetupFilter;
+  forceRefresh: boolean;
+  maxSymbols?: number;
+  snapshotKey: string;
+}): Promise<LiveAlertsPayload> {
+  const { source, tfs, setupFilter, snapshotKey } = params;
 
   const activeProvider = getActiveDataProvider();
   let effectiveProviderId = activeProvider.id;
@@ -147,20 +429,6 @@ export async function scanLiveReversalAlerts(params: {
   // (Laya Intel works out of the box from its own macro-weighted System-1 engine)
   if (source !== 'laya') {
     await ensureProvenBlueprintsReady(source);
-  }
-
-  const latestRunSig = tfs
-    .map((tf) =>
-      source === 'htf' || source === 'laya'
-        ? getPersistedHtfBlueprints(tf, params.watchlist).runId ?? getPersistedHtfBlueprints(tf).runId ?? 'none'
-        : getPersistedBlueprints(tf).runId ?? getPersistedBlueprints().runId ?? 'none'
-    )
-    .join(',');
-  const cacheKey = `${effectiveProviderId}|${source}|${params.watchlist}|${tfs.join(',')}|${setupFilter}|${capKey}|${latestRunSig}`;
-
-  const cached = liveCache.get(cacheKey);
-  if (!params.forceRefresh && cached && Date.now() - cached.scannedAt < 90 * 1000) {
-    return cached.payload;
   }
 
   if (params.watchlist === 'all') {
@@ -254,6 +522,12 @@ export async function scanLiveReversalAlerts(params: {
   let exhaustionBlockedCount = 0;
   let abstainedCount = 0;
   let blueprintSourceRunId: string | null = null;
+
+  scanProgressMap.set(snapshotKey, {
+    processed: 0,
+    total: symbols.length,
+    currentSymbol: symbols[0] ?? null,
+  });
 
   const activeTfSet = new Set<CandleTf>(tfs);
 
@@ -405,6 +679,11 @@ export async function scanLiveReversalAlerts(params: {
           // continue on symbol error
         } finally {
           scannedSymbols++;
+          scanProgressMap.set(snapshotKey, {
+            processed: scannedSymbols,
+            total: symbols.length,
+            currentSymbol: sym,
+          });
         }
       }
     });
@@ -447,11 +726,13 @@ export async function scanLiveReversalAlerts(params: {
             layaCalibration: primaryLayaCalibration,
           }
         : {}),
+      scanning: false,
+      scanProgress: null,
+      isStaleSnapshot: false,
       bullAlerts: rankLayaAlerts(bullAlerts),
       bearAlerts: rankLayaAlerts(bearAlerts),
     };
 
-    liveCache.set(cacheKey, { payload, scannedAt: Date.now() });
     return payload;
   }
 
@@ -531,6 +812,11 @@ export async function scanLiveReversalAlerts(params: {
           // continue on symbol error
         } finally {
           scannedSymbols++;
+          scanProgressMap.set(snapshotKey, {
+            processed: scannedSymbols,
+            total: symbols.length,
+            currentSymbol: sym,
+          });
         }
       }
     });
@@ -562,13 +848,13 @@ export async function scanLiveReversalAlerts(params: {
       exhaustionBlockedCount,
       ...(fallbackNotice ? { fallbackNotice } : {}),
       ...(isUpstoxMode ? { batchQuoteMs, batchQuoteCount } : {}),
+      scanning: false,
+      scanProgress: null,
+      isStaleSnapshot: false,
       bullAlerts: rankHtfAlerts(bullAlerts),
       bearAlerts: rankHtfAlerts(bearAlerts),
     };
 
-    if (effectiveRuleCount > 0) {
-      liveCache.set(cacheKey, { payload, scannedAt: Date.now() });
-    }
     return payload;
   }
 
@@ -638,6 +924,11 @@ export async function scanLiveReversalAlerts(params: {
         // continue on symbol error
       } finally {
         scannedSymbols++;
+        scanProgressMap.set(snapshotKey, {
+          processed: scannedSymbols,
+          total: symbols.length,
+          currentSymbol: sym,
+        });
       }
     }
   });
@@ -668,12 +959,12 @@ export async function scanLiveReversalAlerts(params: {
     exhaustionBlockedCount,
     ...(fallbackNotice ? { fallbackNotice } : {}),
     ...(isUpstoxMode ? { batchQuoteMs, batchQuoteCount } : {}),
+    scanning: false,
+    scanProgress: null,
+    isStaleSnapshot: false,
     bullAlerts: rankExplorerAlerts(bullAlerts),
     bearAlerts: rankExplorerAlerts(bearAlerts),
   };
 
-  if (effectiveRuleCount > 0) {
-    liveCache.set(cacheKey, { payload, scannedAt: Date.now() });
-  }
   return payload;
 }

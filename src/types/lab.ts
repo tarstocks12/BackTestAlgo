@@ -539,6 +539,12 @@ export interface LiveReversalAlert {
   };
 }
 
+export interface LiveAlertScanProgress {
+  processed: number;
+  total: number;
+  currentSymbol?: string | null;
+}
+
 export interface LiveAlertsPayload {
   source: LiveAlertSource;
   watchlist: WatchlistKey;
@@ -558,6 +564,10 @@ export interface LiveAlertsPayload {
   batchQuoteMs?: number;
   batchQuoteCount?: number;
   layaCalibration?: LayaCalibrationSummary | null;
+  // Non-blocking stale-while-revalidate scan state metadata
+  scanning?: boolean;
+  scanProgress?: LiveAlertScanProgress | null;
+  isStaleSnapshot?: boolean;
   bullAlerts: LiveReversalAlert[];
   bearAlerts: LiveReversalAlert[];
 }
@@ -643,3 +653,132 @@ export interface ChartModalPayload {
     vwapDistAtr?: number;
   } | null;
 }
+
+// =========================================================================
+// SWING TRADES ENGINE TYPES (MULTI-DAY PULLBACK & REVERSAL SETUPS)
+// =========================================================================
+
+export type SwingTf = '60m' | '1D' | '1W';
+
+export type SwingSetupType = 'PULLBACK' | 'REVERSAL';
+
+export type SwingSetupFilter = 'ALL' | SwingSetupType;
+
+export interface SwingAlert {
+  id: string;
+  symbol: string;
+  timeframe: SwingTf;
+  direction: SignalDirection;
+  setupType: SwingSetupType;
+  setupRank: number;
+  swingScore: number; // 0-100 composite swing conviction score
+  mtfScore: number; // 0-100 macro-to-entry MTF alignment score
+  ltp: number;
+  // Exact Recommendation Date Tracking
+  recTime: number; // Unix seconds of crossover/trigger bar
+  recDateIst: string; // e.g., "08 Dec 2026"
+  recDateKey: string; // YYYY-MM-DD (IST)
+  daysSinceTrigger: number; // 1 = Fresh (today/latest bar), 2..4 = active swing window
+  recAgeLabel: string; // "Day 1 · Fresh" | "Day 2" | "Day 3" | "Day 4"
+  recPrice?: number; // Reference price at recommendation trigger bar
+  changeSinceRecPct?: number; // Percentage price change from recPrice to current LTP (+/-)
+  // Pure EMA WaveTrend (7,18,4) & Normalized TSI (13,25,13)
+  ctfWt1: number;
+  ctfWt2: number;
+  ctfWtRegime: OscRegime;
+  ctfWtBars: number;
+  ctfWtZone: OscZone;
+  ctfTsi: number;
+  ctfTsiSig: number;
+  ctfTsiRegime: OscRegime;
+  ctfTsiBars: number;
+  ctfTsiZone: OscZone;
+  htfWt1: number;
+  htfWt2: number;
+  htfWtRegime: OscRegime;
+  htfWtBars: number;
+  htfWtSlope: OscSlope;
+  htfWtZone: OscZone;
+  htfTsi: number;
+  htfTsiSig: number;
+  htfTsiRegime: OscRegime;
+  htfTsiBars: number;
+  htfTsiSlope: OscSlope;
+  htfTsiZone: OscZone;
+  mtfStack: MtfTfSlot[];
+  // Swing Accuracy Parameters
+  sma50?: number;
+  sma200?: number;
+  aboveSma50?: boolean;
+  aboveSma200?: boolean;
+  smaStructureLabel: string; // e.g. "Above 50 & 200-SMA", "Above 200-SMA", "Below 200-SMA"
+  volRatio?: number; // latestVol / SMA20(vol)
+  rs20dPct?: number; // stock 20d % - NIFTY 50 20d %
+  // Swing ATR(14) Risk Levels (1.5x ATR Stop, 3.0x ATR Target = 2.0R)
+  atr14?: number;
+  stopLoss?: number;
+  targetPrice?: number;
+  riskReward?: number;
+  setupSummary: string;
+}
+
+export interface SwingAlertsPayload {
+  watchlist: WatchlistKey;
+  timeframes: SwingTf[];
+  setupType: SwingSetupFilter;
+  providerUsed: DataProviderId;
+  updatedAt: string;
+  scannedSymbols: number;
+  totalSymbols: number;
+  exhaustionBlockedCount: number;
+  pullbackCount: number;
+  reversalCount: number;
+  nifty20dPct?: number | null;
+  fallbackNotice?: string;
+  batchQuoteMs?: number;
+  batchQuoteCount?: number;
+  scanning?: boolean;
+  scanProgress?: LiveAlertScanProgress | null;
+  isStaleSnapshot?: boolean;
+  bullAlerts: SwingAlert[];
+  bearAlerts: SwingAlert[];
+}
+
+export interface SwingAuditPickRecord extends LiveAuditPickRecord {
+  swingSetupType: SwingSetupType;
+  recDateKey: string;
+  aboveSma200?: boolean;
+  volRatio?: number;
+  rs20dPct?: number;
+  // 3-Day Swing Follow-Through Grading (D[t+2] when available)
+  outcome3dClose?: number;
+  pnl3dPercent?: number;
+  directional3dPnl?: number;
+  actual3dOutcome?: boolean;
+}
+
+export interface SwingAuditDayEntry {
+  date: string; // Outcome session YYYY-MM-DD (IST)
+  signalDate: string; // Prior EOD signal session YYYY-MM-DD (IST)
+  source: LiveAlertSource; // kept as 'htf' for compatibility with LiveAuditDayEntry consumers
+  bullishPicks: SwingAuditPickRecord[];
+  bearishPicks: SwingAuditPickRecord[];
+}
+
+export interface SwingAlertsAuditPayload {
+  watchlist: WatchlistKey;
+  setupType: SwingSetupFilter;
+  providerUsed: DataProviderId;
+  updatedAt: string;
+  symbolsAudited: number;
+  daysAudited: number;
+  // 3-Day Swing Follow-Through Aggregate KPIs
+  followThrough3dTotal: number;
+  followThrough3dWins: number;
+  followThrough3dWinRate: number;
+  followThrough3dAvgDirPnl: number;
+  pullbackWinRate: number;
+  reversalWinRate: number;
+  entries: SwingAuditDayEntry[];
+}
+

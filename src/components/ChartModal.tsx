@@ -34,6 +34,10 @@ interface AlertRiskOverlay {
   riskReward: number;
   volRatio?: number;
   vwapDistAtr?: number;
+  label?: string;
+  slMultLabel?: string;
+  tpMultLabel?: string;
+  alwaysShow?: boolean;
 }
 
 interface ChartModalProps {
@@ -477,22 +481,24 @@ export function ChartModal({
           </div>
         )}
 
-        {/* Upstox-Only ATR(14) Suggested Risk Levels & Vol/VWAP Readout (Hidden in Yahoo Mode) */}
+        {/* ATR(14) Risk Levels & Vol/VWAP Readout (Upstox-only for Live Alerts; always shown for Swing Trades overlay) */}
         {data &&
-          data.providerUsed === 'upstox_readonly' &&
-          (alertRiskOverlay && tf === initialTf ? (
+          (alertRiskOverlay &&
+          tf === initialTf &&
+          (alertRiskOverlay.alwaysShow || data.providerUsed === 'upstox_readonly') ? (
             <div className="px-5 py-2 border-b border-slate-800/80 bg-[#0b111b] flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono-num">
               <span className="text-slate-400">
-                Upstox Risk ({alertRiskOverlay.direction}):
+                {alertRiskOverlay.label ?? 'Upstox Risk'} ({alertRiskOverlay.direction}):
               </span>
               <span className="text-slate-200">
                 ATR(14) ₹{alertRiskOverlay.atr14.toFixed(2)}
               </span>
               <span className="text-rose-300">
-                SL ₹{alertRiskOverlay.stopLoss.toFixed(2)} (1.2× ATR)
+                SL ₹{alertRiskOverlay.stopLoss.toFixed(2)} ({alertRiskOverlay.slMultLabel ?? '1.2× ATR'})
               </span>
               <span className="text-emerald-300">
-                Target ₹{alertRiskOverlay.targetPrice.toFixed(2)} (2.2× ATR)
+                Target ₹{alertRiskOverlay.targetPrice.toFixed(2)} (
+                {alertRiskOverlay.tpMultLabel ?? '2.2× ATR'})
               </span>
               <span className="text-sky-300">
                 R:R {alertRiskOverlay.riskReward.toFixed(2)}
@@ -508,7 +514,7 @@ export function ChartModal({
                 </span>
               )}
             </div>
-          ) : data.upstoxRiskLevels ? (
+          ) : data.providerUsed === 'upstox_readonly' && data.upstoxRiskLevels ? (
             <div className="px-5 py-2 border-b border-slate-800/80 bg-[#0b111b] flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono-num">
               <span className="text-slate-400">Upstox ATR(14) Levels:</span>
               <span className="text-slate-200">

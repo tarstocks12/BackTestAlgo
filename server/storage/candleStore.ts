@@ -8,9 +8,13 @@ import type {
   HtfBacktestRunResult,
   HtfSetupBlueprint,
   HtfSetupFilter,
+  LiveAlertsPayload,
+  LiveAlertSource,
   ScanTf,
   SetupBlueprint,
   SignalDirection,
+  SwingAlertsPayload,
+  SwingSetupFilter,
   WarehouseCoverageRow,
   WatchlistKey,
 } from '../../src/types/lab.ts';
@@ -96,6 +100,32 @@ export function getCandleDb(): DatabaseSync {
     );
 
     CREATE INDEX IF NOT EXISTS idx_htf_blueprints_tf_dir ON htf_setup_blueprints(timeframe, direction, rank);
+
+    CREATE TABLE IF NOT EXISTS live_alert_snapshots (
+      snapshot_key TEXT PRIMARY KEY,
+      source TEXT NOT NULL,
+      watchlist TEXT NOT NULL,
+      timeframes TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_live_alert_snapshots_lookup
+      ON live_alert_snapshots(source, watchlist, timeframes, updated_at);
+
+    CREATE TABLE IF NOT EXISTS swing_alert_snapshots (
+      snapshot_key TEXT PRIMARY KEY,
+      watchlist TEXT NOT NULL,
+      timeframes TEXT NOT NULL,
+      setup_type TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_swing_alert_snapshots_lookup
+      ON swing_alert_snapshots(watchlist, timeframes, setup_type, updated_at);
   `);
 
   // Clear stale v1 (Pine-label/SMC) backtest runs while preserving all stored OHLCV candles!
@@ -584,4 +614,118 @@ export function getPersistedHtfBlueprints(
     }
   }
   return { runId, blueprints };
+}
+
+export function saveLiveAlertSnapshot(snapshotKey: string, payload: LiveAlertsPayload): void {
+  const db = getCandleDb();
+  const cleanPayload: LiveAlertsPayload = {
+    ...payload,
+    scanning: false,
+    scanProgress: null,
+    isStaleSnapshot: false,
+  };
+  db.prepare(`
+    INSERT OR REPLACE INTO live_alert_snapshots (
+      snapshot_key, source, watchlist, timeframes, provider, updated_at, payload_json
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    snapshotKey,
+    cleanPayload.source,
+    cleanPayload.watchlist,
+    cleanPayload.timeframes.join(','),
+    cleanPayload.providerUsed,
+    cleanPayload.updatedAt,
+    JSON.stringify(cleanPayload)
+  );
+}
+
+export function getLiveAlertSnapshot(
+  snapshotKey: string,
+  fallbackMatch?: {
+    source: LiveAlertSource;
+    watchlist: WatchlistKey;
+    timeframes: string;
+  }
+): LiveAlertsPayload | null {
+  const db = getCandleDb();
+  let row = db
+    .prepare(`SELECT payload_json FROM live_alert_snapshots WHERE snapshot_key = ?`)
+    .get(snapshotKey) as { payload_json: string } | undefined;
+
+  if (!row && fallbackMatch) {
+    row = db
+      .prepare(
+        `SELECT payload_json FROM live_alert_snapshots
+         WHERE source = ? AND watchlist = ? AND timeframes = ?
+         ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(fallbackMatch.source, fallbackMatch.watchlist, fallbackMatch.timeframes) as
+      | { payload_json: string }
+      | undefined;
+  }
+
+  if (!row) return null;
+  try {
+    return JSON.parse(row.payload_json) as LiveAlertsPayload;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSwingAlertSnapshot(snapshotKey: string, payload: SwingAlertsPayload): void {
+  const db = getCandleDb();
+  const cleanPayload: SwingAlertsPayload = {
+    ...payload,
+    scanning: false,
+    scanProgress: null,
+    isStaleSnapshot: false,
+  };
+  db.prepare(`
+    INSERT OR REPLACE INTO swing_alert_snapshots (
+      snapshot_key, watchlist, timeframes, setup_type, provider, updated_at, payload_json
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    snapshotKey,
+    cleanPayload.watchlist,
+    cleanPayload.timeframes.join(','),
+    cleanPayload.setupType,
+    cleanPayload.providerUsed,
+    cleanPayload.updatedAt,
+    JSON.stringify(cleanPayload)
+  );
+}
+
+export function getSwingAlertSnapshot(
+  snapshotKey: string,
+  fallbackMatch?: {
+    watchlist: WatchlistKey;
+    timeframes: string;
+    setupType: SwingSetupFilter;
+  }
+): SwingAlertsPayload | null {
+  const db = getCandleDb();
+  let row = db
+    .prepare(`SELECT payload_json FROM swing_alert_snapshots WHERE snapshot_key = ?`)
+    .get(snapshotKey) as { payload_json: string } | undefined;
+
+  if (!row && fallbackMatch) {
+    row = db
+      .prepare(
+        `SELECT payload_json FROM swing_alert_snapshots
+         WHERE watchlist = ? AND timeframes = ? AND setup_type = ?
+         ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(fallbackMatch.watchlist, fallbackMatch.timeframes, fallbackMatch.setupType) as
+      | { payload_json: string }
+      | undefined;
+  }
+
+  if (!row) return null;
+  try {
+    return JSON.parse(row.payload_json) as SwingAlertsPayload;
+  } catch {
+    return null;
+  }
 }
