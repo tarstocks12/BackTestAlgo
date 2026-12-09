@@ -50,6 +50,7 @@ import {
   patchCandlesWithLiveQuote,
 } from '../indicators/upstoxEnrichment.ts';
 import {
+  getLatestSnapshotAgeMs,
   getLiveAlertSnapshot,
   getPersistedBlueprints,
   getPersistedHtfBlueprints,
@@ -63,11 +64,21 @@ interface LiveCacheEntry {
   runSig: string;
 }
 
+interface SharedUpstoxQuoteBatch {
+  bySymbol: Map<string, UpstoxFullMarketQuote>;
+  elapsedMs: number;
+  count: number;
+  fetchedAt: number;
+}
+
 const LIVE_CACHE_TTL_MS = 90 * 1000;
+const SHARED_QUOTE_BATCH_TTL_MS = 30 * 1000;
 const liveCache = new Map<string, LiveCacheEntry>();
 const inFlightScans = new Map<string, Promise<LiveAlertsPayload>>();
 const scanProgressMap = new Map<string, LiveAlertScanProgress>();
 const bootstrapInFlight = new Map<LiveAlertSource, Promise<void>>();
+const sequentialLiveQueues = new Map<string, Promise<void>>();
+const sharedQuoteBatchCache = new Map<string, SharedUpstoxQuoteBatch>();
 
 async function ensureProvenBlueprintsReady(source: LiveAlertSource): Promise<void> {
   const existing = bootstrapInFlight.get(source);
@@ -135,6 +146,7 @@ function isCandleCacheStale(candles: Candle[], maxAgeSec: number): boolean {
 
 export function clearLiveAlertsCache(): void {
   liveCache.clear();
+  sharedQuoteBatchCache.clear();
 }
 
 function normalizeLiveScanParams(params: {
@@ -290,6 +302,105 @@ function startBackgroundLiveScan(params: {
   return job;
 }
 
+function getSequentialEngineOrder(activeSource: LiveAlertSource): LiveAlertSource[] {
+  if (activeSource === 'explorer') return ['explorer', 'htf', 'laya'];
+  if (activeSource === 'htf') return ['htf', 'laya', 'explorer'];
+  return ['laya', 'explorer', 'htf'];
+}
+
+function scheduleRemainingLiveEnginesSequentially(params: {
+  activeSource: LiveAlertSource;
+  activeJob: Promise<LiveAlertsPayload>;
+  watchlist: WatchlistKey;
+  tfs: ScanTf[];
+  setupFilter: HtfSetupFilter;
+  forceRefresh: boolean;
+  maxSymbols?: number;
+  providerId: string;
+  normalizedTfs: string;
+  capKey: string;
+}): void {
+  const queueKey = `${params.providerId}|${params.watchlist}|${params.normalizedTfs}|${params.capKey}`;
+  if (sequentialLiveQueues.has(queueKey)) return;
+
+  const followUps = getSequentialEngineOrder(params.activeSource).slice(1);
+  const chain = (async () => {
+    await params.activeJob.catch(() => null);
+    for (const nextSource of followUps) {
+      const nextSetupFilter: HtfSetupFilter = nextSource === 'htf' ? params.setupFilter : 'ALL';
+      const nextNorm = normalizeLiveScanParams({
+        source: nextSource,
+        watchlist: params.watchlist,
+        timeframes: params.tfs,
+        setupFilter: nextSetupFilter,
+        maxSymbols: params.maxSymbols,
+      });
+      const cached = liveCache.get(nextNorm.snapshotKey);
+      const runSig = computeBlueprintRunSig(nextSource, params.watchlist, nextNorm.tfs);
+      if (
+        !params.forceRefresh &&
+        cached &&
+        Date.now() - cached.scannedAt < LIVE_CACHE_TTL_MS &&
+        cached.runSig === runSig
+      ) {
+        continue;
+      }
+      await startBackgroundLiveScan({
+        source: nextSource,
+        watchlist: params.watchlist,
+        tfs: nextNorm.tfs,
+        setupFilter: nextNorm.setupFilter,
+        forceRefresh: params.forceRefresh,
+        maxSymbols: params.maxSymbols,
+        snapshotKey: nextNorm.snapshotKey,
+      }).catch(() => null);
+    }
+  })()
+    .catch(() => undefined)
+    .finally(() => {
+      sequentialLiveQueues.delete(queueKey);
+    });
+
+  sequentialLiveQueues.set(queueKey, chain);
+}
+
+export async function scanAllLiveVariationsInBackground(params?: {
+  watchlist?: WatchlistKey;
+  timeframes?: ScanTf[];
+  activeSource?: LiveAlertSource;
+  forceRefresh?: boolean;
+  staleAfterMs?: number;
+}): Promise<void> {
+  const watchlist: WatchlistKey = params?.watchlist ?? 'fno';
+  const timeframes: ScanTf[] = params?.timeframes?.length
+    ? params.timeframes
+    : ['5m', '60m', '1D', '1W'];
+  const activeSource: LiveAlertSource = params?.activeSource ?? 'explorer';
+  const staleAfterMs = params?.staleAfterMs ?? 15 * 60 * 1000;
+  const order = getSequentialEngineOrder(activeSource);
+
+  for (const engine of order) {
+    const norm = normalizeLiveScanParams({
+      source: engine,
+      watchlist,
+      timeframes,
+      setupFilter: 'ALL',
+    });
+    if (!params?.forceRefresh) {
+      const age = getLatestSnapshotAgeMs({ kind: 'live', key: norm.snapshotKey });
+      if (age !== null && age <= staleAfterMs) continue;
+    }
+    await startBackgroundLiveScan({
+      source: engine,
+      watchlist,
+      tfs: norm.tfs,
+      setupFilter: 'ALL',
+      forceRefresh: Boolean(params?.forceRefresh),
+      snapshotKey: norm.snapshotKey,
+    }).catch(() => null);
+  }
+}
+
 export async function scanLiveReversalAlerts(params: {
   source?: LiveAlertSource;
   watchlist: WatchlistKey;
@@ -365,7 +476,8 @@ export async function scanLiveReversalAlerts(params: {
   }
 
   // Kick off full scan asynchronously in the background (deduplicated per snapshotKey)
-  startBackgroundLiveScan({
+  // and chain remaining engines sequentially on the Node.js backend (explorer -> htf -> laya)
+  const activeJob = startBackgroundLiveScan({
     source,
     watchlist: params.watchlist,
     tfs,
@@ -373,6 +485,19 @@ export async function scanLiveReversalAlerts(params: {
     forceRefresh: Boolean(params.forceRefresh),
     maxSymbols: params.maxSymbols,
     snapshotKey,
+  });
+
+  scheduleRemainingLiveEnginesSequentially({
+    activeSource: source,
+    activeJob,
+    watchlist: params.watchlist,
+    tfs,
+    setupFilter,
+    forceRefresh: Boolean(params.forceRefresh),
+    maxSymbols: params.maxSymbols,
+    providerId,
+    normalizedTfs,
+    capKey: params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default',
   });
 
   const progress = scanProgressMap.get(snapshotKey) ?? {
@@ -471,10 +596,28 @@ async function executeLiveReversalScan(params: {
 
   if (isUpstoxMode) {
     try {
-      const batch = await fetchUpstoxBatchFullMarketQuotes(symbols);
-      quoteMap = batch.bySymbol;
-      batchQuoteMs = batch.elapsedMs;
-      batchQuoteCount = batch.count;
+      const quoteCacheKey = `${params.watchlist}|${symbols.length}`;
+      const cachedBatch = sharedQuoteBatchCache.get(quoteCacheKey);
+      if (
+        !params.forceRefresh &&
+        cachedBatch &&
+        Date.now() - cachedBatch.fetchedAt < SHARED_QUOTE_BATCH_TTL_MS
+      ) {
+        quoteMap = cachedBatch.bySymbol;
+        batchQuoteMs = cachedBatch.elapsedMs;
+        batchQuoteCount = cachedBatch.count;
+      } else {
+        const batch = await fetchUpstoxBatchFullMarketQuotes(symbols);
+        quoteMap = batch.bySymbol;
+        batchQuoteMs = batch.elapsedMs;
+        batchQuoteCount = batch.count;
+        sharedQuoteBatchCache.set(quoteCacheKey, {
+          bySymbol: batch.bySymbol,
+          elapsedMs: batch.elapsedMs,
+          count: batch.count,
+          fetchedAt: Date.now(),
+        });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/401|unauthorized|invalid token/i.test(msg)) {

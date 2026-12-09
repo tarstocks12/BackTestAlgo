@@ -39,6 +39,7 @@ import {
   patchCandlesWithLiveQuote,
 } from '../indicators/upstoxEnrichment.ts';
 import {
+  getLatestSnapshotAgeMs,
   getStoredCandles,
   getSwingAlertSnapshot,
   saveSwingAlertSnapshot,
@@ -49,9 +50,10 @@ interface SwingCacheEntry {
   scannedAt: number;
 }
 
+const ALL_SWING_VARIANTS: SwingSetupFilter[] = ['REVERSAL', 'PULLBACK', 'ALL'];
 const SWING_CACHE_TTL_MS = 90 * 1000;
 const swingCache = new Map<string, SwingCacheEntry>();
-const inFlightSwingScans = new Map<string, Promise<SwingAlertsPayload>>();
+const inFlightSwingBatches = new Map<string, Promise<Record<SwingSetupFilter, SwingAlertsPayload>>>();
 const swingScanProgressMap = new Map<string, LiveAlertScanProgress>();
 
 const MONTHS_SHORT = [
@@ -934,6 +936,16 @@ export function clearSwingAlertsCache(): void {
   swingCache.clear();
 }
 
+function buildSwingSnapshotKey(
+  providerId: string,
+  watchlist: WatchlistKey,
+  normalizedTfs: string,
+  setupType: SwingSetupFilter,
+  capKey: string
+): string {
+  return `${providerId}|swing|${watchlist}|${normalizedTfs}|${setupType}|${capKey}`;
+}
+
 function normalizeSwingScanParams(params: {
   watchlist: WatchlistKey;
   timeframes: SwingTf[];
@@ -946,7 +958,8 @@ function normalizeSwingScanParams(params: {
   const activeProvider = getActiveDataProvider();
   const providerId = activeProvider.id;
   const normalizedTfs = tfs.join(',');
-  const snapshotKey = `${providerId}|swing|${params.watchlist}|${normalizedTfs}|${setupType}|${capKey}`;
+  const snapshotKey = buildSwingSnapshotKey(providerId, params.watchlist, normalizedTfs, setupType, capKey);
+  const batchKey = `${providerId}|swing|${params.watchlist}|${normalizedTfs}|${capKey}`;
   return {
     tfs,
     normalizedTfs,
@@ -954,6 +967,7 @@ function normalizeSwingScanParams(params: {
     capKey,
     providerId,
     snapshotKey,
+    batchKey,
   };
 }
 
@@ -972,9 +986,10 @@ export function getSwingScanStatus(params: {
   maxSymbols?: number;
   since?: string | null;
 }): SwingScanStatusPayload {
-  const { normalizedTfs, setupType, providerId, snapshotKey } = normalizeSwingScanParams(params);
-  const scanning = inFlightSwingScans.has(snapshotKey);
-  const scanProgress = scanning ? (swingScanProgressMap.get(snapshotKey) ?? null) : null;
+  const { normalizedTfs, setupType, providerId, snapshotKey, batchKey } =
+    normalizeSwingScanParams(params);
+  const scanning = inFlightSwingBatches.has(batchKey);
+  const scanProgress = scanning ? (swingScanProgressMap.get(batchKey) ?? null) : null;
 
   const cached = swingCache.get(snapshotKey);
   const persisted =
@@ -1019,16 +1034,18 @@ export function getSwingScanStatus(params: {
 function startBackgroundSwingScan(params: {
   watchlist: WatchlistKey;
   tfs: SwingTf[];
-  setupType: SwingSetupFilter;
+  normalizedTfs: string;
+  capKey: string;
+  providerId: string;
   forceRefresh: boolean;
   maxSymbols?: number;
-  snapshotKey: string;
-}): Promise<SwingAlertsPayload> {
-  const existing = inFlightSwingScans.get(params.snapshotKey);
+  batchKey: string;
+}): Promise<Record<SwingSetupFilter, SwingAlertsPayload>> {
+  const existing = inFlightSwingBatches.get(params.batchKey);
   if (existing) return existing;
 
   const allSymbolsEstimate = getWatchlistSymbols(params.watchlist).length;
-  swingScanProgressMap.set(params.snapshotKey, {
+  swingScanProgressMap.set(params.batchKey, {
     processed: 0,
     total:
       params.maxSymbols && params.maxSymbols > 0
@@ -1037,27 +1054,87 @@ function startBackgroundSwingScan(params: {
     currentSymbol: null,
   });
 
-  const job = executeSwingScan(params)
-    .then((payload) => {
-      swingCache.set(params.snapshotKey, {
-        payload,
-        scannedAt: Date.now(),
-      });
-      saveSwingAlertSnapshot(params.snapshotKey, payload);
-      return payload;
+  const job = executeSwingScanAllVariations({
+    watchlist: params.watchlist,
+    tfs: params.tfs,
+    forceRefresh: params.forceRefresh,
+    maxSymbols: params.maxSymbols,
+    batchKey: params.batchKey,
+  })
+    .then((allPayloads) => {
+      const now = Date.now();
+      for (const variant of ALL_SWING_VARIANTS) {
+        const p = allPayloads[variant];
+        const key = buildSwingSnapshotKey(
+          params.providerId,
+          params.watchlist,
+          params.normalizedTfs,
+          variant,
+          params.capKey
+        );
+        swingCache.set(key, { payload: p, scannedAt: now });
+        saveSwingAlertSnapshot(key, p);
+        if (p.providerUsed !== params.providerId) {
+          const effKey = buildSwingSnapshotKey(
+            p.providerUsed,
+            params.watchlist,
+            params.normalizedTfs,
+            variant,
+            params.capKey
+          );
+          swingCache.set(effKey, { payload: p, scannedAt: now });
+          saveSwingAlertSnapshot(effKey, p);
+        }
+      }
+      return allPayloads;
     })
     .catch((err) => {
-      console.error(`[SwingTrades] Background scan error (${params.snapshotKey}):`, err);
+      console.error(`[SwingTrades] Background single-pass scan error (${params.batchKey}):`, err);
       throw err;
     })
     .finally(() => {
-      inFlightSwingScans.delete(params.snapshotKey);
-      swingScanProgressMap.delete(params.snapshotKey);
+      inFlightSwingBatches.delete(params.batchKey);
+      swingScanProgressMap.delete(params.batchKey);
     });
 
   job.catch(() => null);
-  inFlightSwingScans.set(params.snapshotKey, job);
+  inFlightSwingBatches.set(params.batchKey, job);
   return job;
+}
+
+export async function triggerSwingBackgroundWarmup(params?: {
+  watchlist?: WatchlistKey;
+  timeframes?: SwingTf[];
+  forceRefresh?: boolean;
+  staleAfterMs?: number;
+}): Promise<void> {
+  const watchlist: WatchlistKey = params?.watchlist ?? 'fno';
+  const timeframes: SwingTf[] = params?.timeframes?.length ? params.timeframes : ['1D', '1W'];
+  const staleAfterMs = params?.staleAfterMs ?? 15 * 60 * 1000;
+  const { tfs, normalizedTfs, capKey, providerId, batchKey } = normalizeSwingScanParams({
+    watchlist,
+    timeframes,
+    setupType: 'REVERSAL',
+  });
+
+  if (!params?.forceRefresh) {
+    const needsScan = ALL_SWING_VARIANTS.some((variant) => {
+      const key = buildSwingSnapshotKey(providerId, watchlist, normalizedTfs, variant, capKey);
+      const age = getLatestSnapshotAgeMs({ kind: 'swing', key });
+      return age === null || age > staleAfterMs;
+    });
+    if (!needsScan) return;
+  }
+
+  await startBackgroundSwingScan({
+    watchlist,
+    tfs,
+    normalizedTfs,
+    capKey,
+    providerId,
+    forceRefresh: Boolean(params?.forceRefresh),
+    batchKey,
+  }).catch(() => null);
 }
 
 export async function scanSwingAlerts(params: {
@@ -1068,7 +1145,7 @@ export async function scanSwingAlerts(params: {
   maxSymbols?: number;
   poll?: boolean;
 }): Promise<SwingAlertsPayload> {
-  const { tfs, normalizedTfs, setupType, providerId, snapshotKey } =
+  const { tfs, normalizedTfs, setupType, capKey, providerId, snapshotKey, batchKey } =
     normalizeSwingScanParams(params);
 
   if (params.poll) {
@@ -1095,11 +1172,11 @@ export async function scanSwingAlerts(params: {
 
   const cached = swingCache.get(snapshotKey);
   if (!params.forceRefresh && cached && Date.now() - cached.scannedAt < SWING_CACHE_TTL_MS) {
-    const scanning = inFlightSwingScans.has(snapshotKey);
+    const scanning = inFlightSwingBatches.has(batchKey);
     return {
       ...cached.payload,
       scanning,
-      scanProgress: scanning ? (swingScanProgressMap.get(snapshotKey) ?? null) : null,
+      scanProgress: scanning ? (swingScanProgressMap.get(batchKey) ?? null) : null,
       isStaleSnapshot: false,
     };
   }
@@ -1121,16 +1198,19 @@ export async function scanSwingAlerts(params: {
     };
   }
 
+  // Single-pass background scan populates REVERSAL, PULLBACK, and ALL simultaneously
   startBackgroundSwingScan({
     watchlist: params.watchlist,
     tfs,
-    setupType,
+    normalizedTfs,
+    capKey,
+    providerId,
     forceRefresh: Boolean(params.forceRefresh),
     maxSymbols: params.maxSymbols,
-    snapshotKey,
+    batchKey,
   });
 
-  const progress = swingScanProgressMap.get(snapshotKey) ?? {
+  const progress = swingScanProgressMap.get(batchKey) ?? {
     processed: 0,
     total: existingSnapshot?.totalSymbols ?? 0,
     currentSymbol: null,
@@ -1204,15 +1284,14 @@ function countTradingDaysBetween(
   return clamp(count, 1, 10);
 }
 
-async function executeSwingScan(params: {
+async function executeSwingScanAllVariations(params: {
   watchlist: WatchlistKey;
   tfs: SwingTf[];
-  setupType: SwingSetupFilter;
   forceRefresh: boolean;
   maxSymbols?: number;
-  snapshotKey: string;
-}): Promise<SwingAlertsPayload> {
-  const { tfs, setupType, snapshotKey } = params;
+  batchKey: string;
+}): Promise<Record<SwingSetupFilter, SwingAlertsPayload>> {
+  const { tfs, batchKey } = params;
 
   const activeProvider = getActiveDataProvider();
   let effectiveProviderId = activeProvider.id;
@@ -1353,14 +1432,23 @@ async function executeSwingScan(params: {
     };
   }
 
-  const bullAlerts: SwingAlert[] = [];
-  const bearAlerts: SwingAlert[] = [];
+  const buckets: Record<
+    SwingSetupFilter,
+    {
+      bullAlerts: SwingAlert[];
+      bearAlerts: SwingAlert[];
+      exhaustionBlockedCount: number;
+      pullbackCount: number;
+      reversalCount: number;
+    }
+  > = {
+    REVERSAL: { bullAlerts: [], bearAlerts: [], exhaustionBlockedCount: 0, pullbackCount: 0, reversalCount: 0 },
+    PULLBACK: { bullAlerts: [], bearAlerts: [], exhaustionBlockedCount: 0, pullbackCount: 0, reversalCount: 0 },
+    ALL: { bullAlerts: [], bearAlerts: [], exhaustionBlockedCount: 0, pullbackCount: 0, reversalCount: 0 },
+  };
   let scannedSymbols = 0;
-  let exhaustionBlockedCount = 0;
-  let pullbackCount = 0;
-  let reversalCount = 0;
 
-  swingScanProgressMap.set(snapshotKey, {
+  swingScanProgressMap.set(batchKey, {
     processed: 0,
     total: symbols.length,
     currentSymbol: symbols[0] ?? null,
@@ -1434,133 +1522,144 @@ async function executeSwingScan(params: {
           const volRatio =
             tf === '60m' ? (computeVolumeRatio(c1H) ?? volRatio1D) : volRatio1D;
 
-          const evalRes = evaluateSwingSetupOnSnapshots({
-            tf,
-            snap1H,
-            snap1D,
-            snap1W,
-            snap1M,
-            has1M,
-            aboveSma50,
-            aboveSma200,
-            volRatio,
-            rs20dPct,
-            setupFilter: setupType,
-          });
-
-          if (evalRes.blockedByExhaustion) {
-            exhaustionBlockedCount++;
-          }
-          if (!evalRes.match) continue;
-
-          const { direction, setupType: matchedType, swingScore, mtfScore, triggerBarsAgo, setupSummary } =
-            evalRes.match;
-
-          const recIdx = Math.max(0, ctfCandles.length - 1 - triggerBarsAgo);
-          const recCandle = ctfCandles[recIdx];
-          const recTime = recCandle.time;
-          const recDateKey = getIstDateStr(recTime);
-          const recDateIst = formatSwingDateIst(recTime);
-
-          const isCurrentTriggerBar = recIdx >= ctfCandles.length - 1;
-          const recPriceRaw = isCurrentTriggerBar
-            ? recCandle.open > 0
-              ? recCandle.open
-              : recIdx > 0 && ctfCandles[recIdx - 1].close > 0
-                ? ctfCandles[recIdx - 1].close
-                : recCandle.close
-            : recCandle.close;
-          const recPrice = r2(recPriceRaw);
-          const changeSinceRecPct =
-            recPriceRaw > 0 ? r2(((ltp - recPriceRaw) / recPriceRaw) * 100) : 0;
-
-          const daysSinceTrigger =
-            tf === '1D'
-              ? clamp(triggerBarsAgo + 1, 1, 4)
-              : tf === '60m'
-                ? clamp(countTradingDaysBetween(c1D, recDateKey, latest1DDateKey), 1, 4)
-                : clamp(triggerBarsAgo + 1, 1, 4);
-
-          const recAgeLabel =
-            tf === '1W'
-              ? daysSinceTrigger <= 1
-                ? 'Wk 1 · Fresh'
-                : `Wk ${daysSinceTrigger}`
-              : daysSinceTrigger <= 1
-                ? 'Day 1 · Fresh'
-                : `Day ${daysSinceTrigger}`;
-
           const atr14 = atr14Daily ?? computeAtr14(ctfCandles, 14);
-          const risk =
-            atr14 != null && atr14 > 0
-              ? computeSwingAtrRiskLevels(ltp, direction, atr14)
-              : null;
 
-          const alert: SwingAlert = {
-            id: `swing-${sym}-${tf}-${direction}-${matchedType}-${recTime}`,
-            symbol: sym,
-            timeframe: tf,
-            direction,
-            setupType: matchedType,
-            setupRank: 0,
-            swingScore,
-            mtfScore,
-            ltp,
-            recTime,
-            recDateIst,
-            recDateKey,
-            daysSinceTrigger,
-            recAgeLabel,
-            recPrice,
-            changeSinceRecPct,
-            ctfWt1: r2(snapCtf.wt1),
-            ctfWt2: r2(snapCtf.wt2),
-            ctfWtRegime: snapCtf.wtRegime as OscRegime,
-            ctfWtBars: snapCtf.wtBars,
-            ctfWtZone: classifyOscZone(snapCtf.wt1),
-            ctfTsi: r2(snapCtf.scaledTsi),
-            ctfTsiSig: r2(snapCtf.scaledTsiSig),
-            ctfTsiRegime: snapCtf.tsiRegime as OscRegime,
-            ctfTsiBars: snapCtf.tsiBars,
-            ctfTsiZone: classifyOscZone(snapCtf.scaledTsi),
-            htfWt1: r2(snapHtf.wt1),
-            htfWt2: r2(snapHtf.wt2),
-            htfWtRegime: snapHtf.wtRegime as OscRegime,
-            htfWtBars: snapHtf.wtBars,
-            htfWtSlope: snapHtf.wtSlope,
-            htfWtZone: classifyOscZone(snapHtf.wt1),
-            htfTsi: r2(snapHtf.scaledTsi),
-            htfTsiSig: r2(snapHtf.scaledTsiSig),
-            htfTsiRegime: snapHtf.tsiRegime as OscRegime,
-            htfTsiBars: snapHtf.tsiBars,
-            htfTsiSlope: snapHtf.tsiSlope,
-            htfTsiZone: classifyOscZone(snapHtf.scaledTsi),
-            mtfStack,
-            sma50: sma50Val != null ? r2(sma50Val) : undefined,
-            sma200: sma200Val != null ? r2(sma200Val) : undefined,
-            aboveSma50,
-            aboveSma200,
-            smaStructureLabel,
-            volRatio: volRatio ?? undefined,
-            rs20dPct,
-            atr14: atr14 != null ? r2(atr14) : undefined,
-            stopLoss: risk?.stopLoss,
-            targetPrice: risk?.targetPrice,
-            riskReward: risk?.riskReward,
-            setupSummary,
-          };
+          // Evaluate all 3 variations (REVERSAL, PULLBACK, ALL) in one pass over the exact same candles
+          for (const variant of ALL_SWING_VARIANTS) {
+            const evalRes = evaluateSwingSetupOnSnapshots({
+              tf,
+              snap1H,
+              snap1D,
+              snap1W,
+              snap1M,
+              has1M,
+              aboveSma50,
+              aboveSma200,
+              volRatio,
+              rs20dPct,
+              setupFilter: variant,
+            });
 
-          if (matchedType === 'PULLBACK') pullbackCount++;
-          else reversalCount++;
+            const bucket = buckets[variant];
+            if (evalRes.blockedByExhaustion) {
+              bucket.exhaustionBlockedCount++;
+            }
+            if (!evalRes.match) continue;
 
-          if (direction === 'BULL') bullAlerts.push(alert);
-          else bearAlerts.push(alert);
+            const {
+              direction,
+              setupType: matchedType,
+              swingScore,
+              mtfScore,
+              triggerBarsAgo,
+              setupSummary,
+            } = evalRes.match;
+
+            const recIdx = Math.max(0, ctfCandles.length - 1 - triggerBarsAgo);
+            const recCandle = ctfCandles[recIdx];
+            const recTime = recCandle.time;
+            const recDateKey = getIstDateStr(recTime);
+            const recDateIst = formatSwingDateIst(recTime);
+
+            const isCurrentTriggerBar = recIdx >= ctfCandles.length - 1;
+            const recPriceRaw = isCurrentTriggerBar
+              ? recCandle.open > 0
+                ? recCandle.open
+                : recIdx > 0 && ctfCandles[recIdx - 1].close > 0
+                  ? ctfCandles[recIdx - 1].close
+                  : recCandle.close
+              : recCandle.close;
+            const recPrice = r2(recPriceRaw);
+            const changeSinceRecPct =
+              recPriceRaw > 0 ? r2(((ltp - recPriceRaw) / recPriceRaw) * 100) : 0;
+
+            const daysSinceTrigger =
+              tf === '1D'
+                ? clamp(triggerBarsAgo + 1, 1, 4)
+                : tf === '60m'
+                  ? clamp(countTradingDaysBetween(c1D, recDateKey, latest1DDateKey), 1, 4)
+                  : clamp(triggerBarsAgo + 1, 1, 4);
+
+            const recAgeLabel =
+              tf === '1W'
+                ? daysSinceTrigger <= 1
+                  ? 'Wk 1 · Fresh'
+                  : `Wk ${daysSinceTrigger}`
+                : daysSinceTrigger <= 1
+                  ? 'Day 1 · Fresh'
+                  : `Day ${daysSinceTrigger}`;
+
+            const risk =
+              atr14 != null && atr14 > 0
+                ? computeSwingAtrRiskLevels(ltp, direction, atr14)
+                : null;
+
+            const alert: SwingAlert = {
+              id: `swing-${sym}-${tf}-${direction}-${matchedType}-${recTime}`,
+              symbol: sym,
+              timeframe: tf,
+              direction,
+              setupType: matchedType,
+              setupRank: 0,
+              swingScore,
+              mtfScore,
+              ltp,
+              recTime,
+              recDateIst,
+              recDateKey,
+              daysSinceTrigger,
+              recAgeLabel,
+              recPrice,
+              changeSinceRecPct,
+              ctfWt1: r2(snapCtf.wt1),
+              ctfWt2: r2(snapCtf.wt2),
+              ctfWtRegime: snapCtf.wtRegime as OscRegime,
+              ctfWtBars: snapCtf.wtBars,
+              ctfWtZone: classifyOscZone(snapCtf.wt1),
+              ctfTsi: r2(snapCtf.scaledTsi),
+              ctfTsiSig: r2(snapCtf.scaledTsiSig),
+              ctfTsiRegime: snapCtf.tsiRegime as OscRegime,
+              ctfTsiBars: snapCtf.tsiBars,
+              ctfTsiZone: classifyOscZone(snapCtf.scaledTsi),
+              htfWt1: r2(snapHtf.wt1),
+              htfWt2: r2(snapHtf.wt2),
+              htfWtRegime: snapHtf.wtRegime as OscRegime,
+              htfWtBars: snapHtf.wtBars,
+              htfWtSlope: snapHtf.wtSlope,
+              htfWtZone: classifyOscZone(snapHtf.wt1),
+              htfTsi: r2(snapHtf.scaledTsi),
+              htfTsiSig: r2(snapHtf.scaledTsiSig),
+              htfTsiRegime: snapHtf.tsiRegime as OscRegime,
+              htfTsiBars: snapHtf.tsiBars,
+              htfTsiSlope: snapHtf.tsiSlope,
+              htfTsiZone: classifyOscZone(snapHtf.scaledTsi),
+              mtfStack,
+              sma50: sma50Val != null ? r2(sma50Val) : undefined,
+              sma200: sma200Val != null ? r2(sma200Val) : undefined,
+              aboveSma50,
+              aboveSma200,
+              smaStructureLabel,
+              volRatio: volRatio ?? undefined,
+              rs20dPct,
+              atr14: atr14 != null ? r2(atr14) : undefined,
+              stopLoss: risk?.stopLoss,
+              targetPrice: risk?.targetPrice,
+              riskReward: risk?.riskReward,
+              setupSummary,
+            };
+
+            if (matchedType === 'PULLBACK') bucket.pullbackCount++;
+            else bucket.reversalCount++;
+
+            if (direction === 'BULL') bucket.bullAlerts.push(alert);
+            else bucket.bearAlerts.push(alert);
+          }
         }
       } catch {
         // continue on symbol error
       } finally {
         scannedSymbols++;
-        swingScanProgressMap.set(snapshotKey, {
+        swingScanProgressMap.set(batchKey, {
           processed: scannedSymbols,
           total: symbols.length,
           currentSymbol: sym,
@@ -1584,24 +1683,34 @@ async function executeSwingScan(params: {
       .slice(0, 25)
       .map((item, idx) => ({ ...item, setupRank: idx + 1 }));
 
+  const updatedAt = new Date().toISOString();
+  const buildPayload = (variant: SwingSetupFilter): SwingAlertsPayload => {
+    const b = buckets[variant];
+    return {
+      watchlist: params.watchlist,
+      timeframes: tfs,
+      setupType: variant,
+      providerUsed: effectiveProviderId,
+      updatedAt,
+      scannedSymbols,
+      totalSymbols: symbols.length,
+      exhaustionBlockedCount: b.exhaustionBlockedCount,
+      pullbackCount: b.pullbackCount,
+      reversalCount: b.reversalCount,
+      nifty20dPct,
+      ...(fallbackNotice ? { fallbackNotice } : {}),
+      ...(isUpstoxMode ? { batchQuoteMs, batchQuoteCount } : {}),
+      scanning: false,
+      scanProgress: null,
+      isStaleSnapshot: false,
+      bullAlerts: rankSide(b.bullAlerts),
+      bearAlerts: rankSide(b.bearAlerts),
+    };
+  };
+
   return {
-    watchlist: params.watchlist,
-    timeframes: tfs,
-    setupType,
-    providerUsed: effectiveProviderId,
-    updatedAt: new Date().toISOString(),
-    scannedSymbols,
-    totalSymbols: symbols.length,
-    exhaustionBlockedCount,
-    pullbackCount,
-    reversalCount,
-    nifty20dPct,
-    ...(fallbackNotice ? { fallbackNotice } : {}),
-    ...(isUpstoxMode ? { batchQuoteMs, batchQuoteCount } : {}),
-    scanning: false,
-    scanProgress: null,
-    isStaleSnapshot: false,
-    bullAlerts: rankSide(bullAlerts),
-    bearAlerts: rankSide(bearAlerts),
+    REVERSAL: buildPayload('REVERSAL'),
+    PULLBACK: buildPayload('PULLBACK'),
+    ALL: buildPayload('ALL'),
   };
 }

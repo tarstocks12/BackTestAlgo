@@ -525,6 +525,8 @@ export interface LiveReversalAlert {
   stopLoss?: number;
   targetPrice?: number;
   riskReward?: number;
+  // Upstox-Only On-Demand Option Chain OI Profile (undefined in Yahoo mode)
+  oiProfile?: OiProfileSummary;
   // Matched Rule Summary & Out-of-Sample Proof
   matchedRuleSummary?: string;
   proof: {
@@ -719,6 +721,8 @@ export interface SwingAlert {
   stopLoss?: number;
   targetPrice?: number;
   riskReward?: number;
+  // Upstox-Only On-Demand Option Chain OI Profile (undefined in Yahoo mode)
+  oiProfile?: OiProfileSummary;
   setupSummary: string;
 }
 
@@ -781,4 +785,33 @@ export interface SwingAlertsAuditPayload {
   reversalWinRate: number;
   entries: SwingAuditDayEntry[];
 }
+
+// =========================================================================
+// UPSTOX-ONLY ON-DEMAND OPTION CHAIN OI PROFILE
+// =========================================================================
+
+export interface OiProfileSummary {
+  symbol: string;
+  expiryDate: string;
+  spot: number;
+  supportStrike: number;
+  supportOi: number;
+  supportOiChange: number;
+  supportDistPct: number;
+  resistanceStrike: number;
+  resistanceOi: number;
+  resistanceOiChange: number;
+  resistanceDistPct: number;
+  maxPainStrike: number;
+  pcr: number;
+  atmStraddle: number;
+  expectedMovePct: number;
+  expectedBullTarget: number;
+  expectedBearFloor: number;
+  atmIv: number | null;
+  nearSupport: boolean;
+  nearResistance: boolean;
+  updatedAt: string;
+}
+
 

@@ -6,13 +6,21 @@ import {
   LineSeries,
   LineStyle,
   type IChartApi,
+  type IPriceLine,
+  type ISeriesApi,
   type SeriesMarker,
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ChartModalPayload, ScanTf, SignalDirection } from '../types/lab';
+import type {
+  ChartModalPayload,
+  DataProviderId,
+  OiProfileSummary,
+  ScanTf,
+  SignalDirection,
+} from '../types/lab';
 import { TvLink } from './TvLink';
 
 interface TradeOverlay {
@@ -43,6 +51,7 @@ interface AlertRiskOverlay {
 interface ChartModalProps {
   symbol: string;
   initialTf: ScanTf;
+  activeProvider?: DataProviderId;
   tradeOverlay?: TradeOverlay | null;
   alertRiskOverlay?: AlertRiskOverlay | null;
   onClose: () => void;
@@ -64,9 +73,17 @@ function fmtSigned(n: number, digits = 1): string {
   return `${s}${n.toFixed(digits)}`;
 }
 
+function fmtInr(val: number): string {
+  if (!Number.isFinite(val)) return '—';
+  return val >= 1000
+    ? val.toLocaleString('en-IN', { maximumFractionDigits: 1 })
+    : val.toFixed(val % 1 === 0 ? 0 : 1);
+}
+
 export function ChartModal({
   symbol,
   initialTf,
+  activeProvider = 'yahoo',
   tradeOverlay,
   alertRiskOverlay,
   onClose,
@@ -75,13 +92,22 @@ export function ChartModal({
   const [data, setData] = useState<ChartModalPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [oiProfile, setOiProfile] = useState<OiProfileSummary | null>(null);
+  const [oiLoading, setOiLoading] = useState(false);
 
   const [showHtfWt, setShowHtfWt] = useState(true);
   const [showCtfTsi, setShowCtfTsi] = useState(true);
   const [showHtfTsi, setShowHtfTsi] = useState(true);
+  const [showOiLevels, setShowOiLevels] = useState(true);
 
   const priceContainerRef = useRef<HTMLDivElement | null>(null);
   const oscContainerRef = useRef<HTMLDivElement | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const oiPriceLinesRef = useRef<IPriceLine[]>([]);
+  const [chartReadySeq, setChartReadySeq] = useState(0);
+
+  const isUpstoxActive =
+    activeProvider === 'upstox_readonly' || data?.providerUsed === 'upstox_readonly';
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -119,6 +145,37 @@ export function ChartModal({
       cancelled = true;
     };
   }, [symbol, tf]);
+
+  // Strictly Upstox-Only on-demand OI Profile fetch for ChartModal (0 calls in Yahoo mode)
+  useEffect(() => {
+    if (activeProvider !== 'upstox_readonly') {
+      setOiProfile(null);
+      setOiLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setOiLoading(true);
+    const atrParam =
+      alertRiskOverlay?.atr14 != null && alertRiskOverlay.atr14 > 0
+        ? `?atr14=${encodeURIComponent(String(alertRiskOverlay.atr14))}`
+        : '';
+    fetch(`/api/oi/profile/${encodeURIComponent(symbol)}${atrParam}`)
+      .then(async (res) => (res.ok ? res.json() : null))
+      .then((body: { enabled?: boolean; profile?: OiProfileSummary | null } | null) => {
+        if (!cancelled) {
+          setOiProfile(body?.enabled && body.profile ? body.profile : null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setOiProfile(null);
+      })
+      .finally(() => {
+        if (!cancelled) setOiLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [symbol, activeProvider, alertRiskOverlay?.atr14]);
 
   const activeBar = useMemo(() => {
     if (!data || data.indicatorBars.length === 0) return null;
@@ -191,6 +248,9 @@ export function ChartModal({
         close: c.close,
       }))
     );
+    candleSeriesRef.current = candleSeries;
+    oiPriceLinesRef.current = [];
+    setChartReadySeq((s) => s + 1);
 
     // Entry & Exit markers when opened from a backtest trade
     if (tradeOverlay && tf === initialTf) {
@@ -339,10 +399,98 @@ export function ChartModal({
 
     return () => {
       ro.disconnect();
+      candleSeriesRef.current = null;
+      oiPriceLinesRef.current = [];
       priceChart.remove();
       oscChart.remove();
     };
   }, [data, tf, initialTf, tradeOverlay, showHtfWt, showCtfTsi, showHtfTsi]);
+
+  // Attach/detach Upstox OI horizontal levels cleanly on candlestick series without recreating chart
+  useEffect(() => {
+    const series = candleSeriesRef.current;
+    if (!series) return;
+
+    for (const line of oiPriceLinesRef.current) {
+      try {
+        series.removePriceLine(line);
+      } catch {
+        // ignore if already removed
+      }
+    }
+    oiPriceLinesRef.current = [];
+
+    if (!isUpstoxActive || !showOiLevels || !oiProfile) return;
+
+    const specs: {
+      price: number;
+      color: string;
+      lineWidth: 1 | 2;
+      lineStyle: LineStyle;
+      title: string;
+    }[] = [];
+
+    if (oiProfile.supportStrike > 0) {
+      specs.push({
+        price: oiProfile.supportStrike,
+        color: '#10b981',
+        lineWidth: 2,
+        lineStyle: LineStyle.Dashed,
+        title: `OI Sup ₹${fmtInr(oiProfile.supportStrike)}`,
+      });
+    }
+    if (oiProfile.resistanceStrike > 0) {
+      specs.push({
+        price: oiProfile.resistanceStrike,
+        color: '#f43f5e',
+        lineWidth: 2,
+        lineStyle: LineStyle.Dashed,
+        title: `OI Res ₹${fmtInr(oiProfile.resistanceStrike)}`,
+      });
+    }
+    if (oiProfile.maxPainStrike > 0) {
+      specs.push({
+        price: oiProfile.maxPainStrike,
+        color: '#fbbf24',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dotted,
+        title: `Max Pain ₹${fmtInr(oiProfile.maxPainStrike)}`,
+      });
+    }
+    if (oiProfile.expectedBullTarget > 0 && oiProfile.atmStraddle > 0) {
+      specs.push({
+        price: oiProfile.expectedBullTarget,
+        color: 'rgba(56,189,248,0.75)',
+        lineWidth: 1,
+        lineStyle: LineStyle.SparseDotted,
+        title: `EM +${oiProfile.expectedMovePct.toFixed(1)}%`,
+      });
+    }
+    if (oiProfile.expectedBearFloor > 0 && oiProfile.atmStraddle > 0) {
+      specs.push({
+        price: oiProfile.expectedBearFloor,
+        color: 'rgba(251,113,133,0.75)',
+        lineWidth: 1,
+        lineStyle: LineStyle.SparseDotted,
+        title: `EM -${oiProfile.expectedMovePct.toFixed(1)}%`,
+      });
+    }
+
+    const created: IPriceLine[] = [];
+    for (const spec of specs) {
+      created.push(
+        series.createPriceLine({
+          price: spec.price,
+          color: spec.color,
+          lineWidth: spec.lineWidth,
+          lineStyle: spec.lineStyle,
+          axisLabelVisible: true,
+          title: spec.title,
+        })
+      );
+    }
+    oiPriceLinesRef.current = created;
+  }, [isUpstoxActive, showOiLevels, oiProfile, chartReadySeq]);
 
   return (
     <div
@@ -477,6 +625,17 @@ export function ChartModal({
                 />
                 <span>HTF TSI</span>
               </label>
+              {isUpstoxActive && oiProfile && (
+                <label className="inline-flex items-center gap-1.5 text-emerald-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showOiLevels}
+                    onChange={(e) => setShowOiLevels(e.target.checked)}
+                    className="accent-emerald-400"
+                  />
+                  <span>OI Levels</span>
+                </label>
+              )}
             </div>
           </div>
         )}
@@ -543,6 +702,56 @@ export function ChartModal({
               )}
             </div>
           ) : null)}
+
+        {/* Upstox-Only Option Chain OI Profile Header Strip */}
+        {isUpstoxActive && (oiProfile || oiLoading) && (
+          <div className="px-5 py-2 border-b border-slate-800/80 bg-[#0a101a] flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono-num">
+            {oiProfile ? (
+              <>
+                <span className="text-slate-400">
+                  OI Profile <span className="text-slate-500">({oiProfile.expiryDate})</span>:
+                </span>
+                <span className="text-emerald-300">
+                  Sup ₹{fmtInr(oiProfile.supportStrike)}{' '}
+                  <span className="text-emerald-400/80">
+                    ({fmtSigned(oiProfile.supportDistPct, 1)}%)
+                  </span>
+                  {oiProfile.nearSupport && (
+                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-[10px] font-bold text-emerald-300">
+                      NEAR SUP
+                    </span>
+                  )}
+                </span>
+                <span className="text-rose-300">
+                  Res ₹{fmtInr(oiProfile.resistanceStrike)}{' '}
+                  <span className="text-rose-400/80">
+                    ({fmtSigned(oiProfile.resistanceDistPct, 1)}%)
+                  </span>
+                  {oiProfile.nearResistance && (
+                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-[10px] font-bold text-rose-300">
+                      NEAR RES
+                    </span>
+                  )}
+                </span>
+                <span className="text-amber-300">
+                  Max Pain ₹{fmtInr(oiProfile.maxPainStrike)}
+                </span>
+                <span className="text-sky-300">PCR {oiProfile.pcr.toFixed(2)}</span>
+                <span className="text-slate-200">
+                  Exp. Move ±{oiProfile.expectedMovePct.toFixed(1)}%{' '}
+                  <span className="text-slate-400">
+                    (₹{fmtInr(oiProfile.expectedBearFloor)} – ₹{fmtInr(oiProfile.expectedBullTarget)})
+                  </span>
+                </span>
+                {oiProfile.atmIv != null && (
+                  <span className="text-slate-400">IV {oiProfile.atmIv.toFixed(1)}%</span>
+                )}
+              </>
+            ) : (
+              <span className="text-slate-500">Loading Upstox Option Chain OI profile...</span>
+            )}
+          </div>
+        )}
 
         {/* Charts Body */}
         <div className="p-4 space-y-2 overflow-y-auto bg-[#090d14]">

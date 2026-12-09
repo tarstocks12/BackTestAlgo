@@ -22,8 +22,10 @@ import type {
 } from '../types/lab';
 import type { AlertRiskOverlay } from './LiveAlertsBoard';
 import { MtfStackStrip } from './MtfStackStrip';
+import { OiProximityCarousel, type OiCarouselCandidate } from './OiProximityCarousel';
 import { SwingAuditSection } from './SwingAuditSection';
 import { TvLink } from './TvLink';
+import { useUpstoxOiBatch } from '../hooks/useUpstoxOiBatch';
 
 interface SwingTradesBoardProps {
   activeProvider?: DataProviderId;
@@ -53,6 +55,13 @@ function fmtSigned(n: number, digits = 1): string {
   return `${s}${n.toFixed(digits)}`;
 }
 
+function fmtInrCompact(val: number): string {
+  if (!Number.isFinite(val)) return '—';
+  return val >= 1000
+    ? val.toLocaleString('en-IN', { maximumFractionDigits: 0 })
+    : val.toFixed(val % 1 === 0 ? 0 : 1);
+}
+
 function scoreColor(score: number): string {
   if (score >= 75) return 'text-emerald-400';
   if (score >= 60) return 'text-sky-400';
@@ -77,7 +86,84 @@ function getSortValue(a: SwingAlert, key: SwingSortKey): number {
   }
 }
 
-export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
+const SWING_PAYLOAD_STORAGE_KEY = 'bta_swing_payload_cache_v1';
+const SWING_AUDIT_STORAGE_KEY = 'bta_swing_audit_cache_v1';
+const ALL_SWING_MODES: SwingSetupFilter[] = ['REVERSAL', 'PULLBACK', 'ALL'];
+
+function formatIstDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return '';
+  const datePart = d.toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    timeZone: 'Asia/Kolkata',
+  });
+  const timePart = d.toLocaleTimeString('en-GB', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'Asia/Kolkata',
+  });
+  return `${datePart} ${timePart} IST`;
+}
+
+function readLocalSwingPayloads(): Record<string, SwingAlertsPayload> {
+  try {
+    const raw = window.localStorage.getItem(SWING_PAYLOAD_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, SwingAlertsPayload>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const clean: Record<string, SwingAlertsPayload> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && Array.isArray(v.bullAlerts) && Array.isArray(v.bearAlerts)) {
+        clean[k] = { ...v, scanning: false, scanProgress: null };
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalSwingPayloads(cache: Record<string, SwingAlertsPayload>): void {
+  try {
+    const toSave: Record<string, SwingAlertsPayload> = {};
+    const entries = Object.entries(cache).slice(-12);
+    for (const [k, v] of entries) {
+      if (!v) continue;
+      if (v.bullAlerts.length === 0 && v.bearAlerts.length === 0 && v.scanning) continue;
+      toSave[k] = { ...v, scanning: false, scanProgress: null, isStaleSnapshot: false };
+    }
+    window.localStorage.setItem(SWING_PAYLOAD_STORAGE_KEY, JSON.stringify(toSave));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readLocalSwingAudits(): Record<string, SwingAlertsAuditPayload> {
+  try {
+    const raw = window.localStorage.getItem(SWING_AUDIT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, SwingAlertsAuditPayload>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalSwingAudits(cache: Record<string, SwingAlertsAuditPayload>): void {
+  try {
+    const entries = Object.entries(cache).slice(-9);
+    window.localStorage.setItem(SWING_AUDIT_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function SwingTradesBoard({
+  activeProvider = 'yahoo',
+  onOpenChart,
+}: SwingTradesBoardProps) {
   const [watchlist, setWatchlist] = useState<WatchlistKey>('fno');
   const [timeframes, setTimeframes] = useState<SwingTf[]>(['1D', '1W']);
   const [setupType, setSetupType] = useState<SwingSetupFilter>('REVERSAL');
@@ -87,8 +173,12 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [autoRefresh, setAutoRefresh] = useState(false);
 
-  const [payloadCache, setPayloadCache] = useState<Record<string, SwingAlertsPayload>>({});
-  const [auditCache, setAuditCache] = useState<Record<string, SwingAlertsAuditPayload>>({});
+  const [payloadCache, setPayloadCache] = useState<Record<string, SwingAlertsPayload>>(() =>
+    readLocalSwingPayloads()
+  );
+  const [auditCache, setAuditCache] = useState<Record<string, SwingAlertsAuditPayload>>(() =>
+    readLocalSwingAudits()
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -108,9 +198,46 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
   const inFlightAuditRef = useRef<Map<string, Promise<SwingAlertsAuditPayload | null>>>(new Map());
 
   const activeCacheKey = `swing|${watchlist}|${timeframes.join(',')}|${setupType}`;
-  const payload = payloadCache[activeCacheKey] ?? null;
-  const isScanningActive = Boolean(payload?.scanning);
-  const activeScanProgress = payload?.scanProgress ?? null;
+  const exactPayload = payloadCache[activeCacheKey] ?? null;
+
+  // Never show a blank screen if any prior snapshot for this Swing variation exists in memory/localStorage
+  const fallbackPayload = useMemo(() => {
+    if (
+      exactPayload &&
+      (exactPayload.bullAlerts.length > 0 || exactPayload.bearAlerts.length > 0 || !exactPayload.scanning)
+    ) {
+      return exactPayload;
+    }
+    const candidates = Object.values(payloadCache).filter(
+      (p) =>
+        p &&
+        p.setupType === setupType &&
+        (p.bullAlerts.length > 0 || p.bearAlerts.length > 0)
+    );
+    if (candidates.length === 0) return exactPayload;
+    const sameWl = candidates.find((p) => p.watchlist === watchlist);
+    const chosen = sameWl ?? candidates[0];
+    return exactPayload
+      ? {
+          ...chosen,
+          scanning: exactPayload.scanning,
+          scanProgress: exactPayload.scanProgress,
+          isStaleSnapshot: true,
+        }
+      : chosen;
+  }, [exactPayload, payloadCache, setupType, watchlist]);
+
+  const payload = fallbackPayload;
+  const isScanningActive = Boolean(exactPayload?.scanning || payload?.scanning);
+  const activeScanProgress = exactPayload?.scanProgress ?? payload?.scanProgress ?? null;
+
+  useEffect(() => {
+    writeLocalSwingPayloads(payloadCache);
+  }, [payloadCache]);
+
+  useEffect(() => {
+    writeLocalSwingAudits(auditCache);
+  }, [auditCache]);
 
   function clearPollTimer(cacheKey: string) {
     const existingTimer = pollTimersRef.current.get(cacheKey);
@@ -328,6 +455,46 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
     return job;
   }
 
+  async function hydrateSiblingSwingVariations(
+    wl: WatchlistKey,
+    tfs: SwingTf[],
+    exclude: SwingSetupFilter
+  ) {
+    for (const mode of ALL_SWING_MODES) {
+      if (mode === exclude) continue;
+      if (!mountedRef.current) return;
+      try {
+        const qs = new URLSearchParams({
+          watchlist: wl,
+          timeframes: tfs.join(','),
+          setupType: mode,
+          poll: '1',
+        });
+        const res = await fetch(`/api/swing/live?${qs.toString()}`);
+        if (res.ok) {
+          const data = (await res.json()) as SwingAlertsPayload;
+          if (mountedRef.current && (data.bullAlerts.length > 0 || data.bearAlerts.length > 0 || !data.scanning)) {
+            const k = `swing|${wl}|${tfs.join(',')}|${mode}`;
+            setPayloadCache((prev) => {
+              const cur = prev[k];
+              if (data.scanning && data.bullAlerts.length === 0 && data.bearAlerts.length === 0 && cur) {
+                return prev;
+              }
+              return { ...prev, [k]: data };
+            });
+          }
+        }
+      } catch {
+        // non-fatal hydration error
+      }
+      if (!mountedRef.current) return;
+      const auditKey = `swing|${wl}|${mode}`;
+      if (!auditCache[auditKey]) {
+        void fetchSwingAudit(wl, mode, false);
+      }
+    }
+  }
+
   async function runSwingLoad(force = false, overrideSetup?: SwingSetupFilter) {
     const activeSetup = overrideSetup ?? setupType;
     const wl = watchlist;
@@ -349,7 +516,15 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
       const { done } = await liveCall;
       if (mountedRef.current) setLoading(false);
 
+      // Hydrate sibling variations' existing SQLite snapshots immediately (0-cost poll=1)
+      void hydrateSiblingSwingVariations(wl, tfs, activeSetup);
+
       await Promise.all([done.catch(() => null), auditPromise]);
+
+      // Once single-pass background scan completes, sync all 3 fresh variations from server cache
+      if (mountedRef.current) {
+        void hydrateSiblingSwingVariations(wl, tfs, activeSetup);
+      }
     } catch (e) {
       if (mountedRef.current) {
         setError(e instanceof Error ? e.message : 'Network error');
@@ -464,6 +639,90 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
     () => filterAndSort(payload?.bearAlerts ?? []),
     [payload, setupType, query, sortKey, sortDir]
   );
+
+  const effectiveProvider: DataProviderId =
+    activeProvider === 'upstox_readonly' ? 'upstox_readonly' : 'yahoo';
+
+  const oiBatchTargets = useMemo(() => {
+    if (effectiveProvider !== 'upstox_readonly') return [];
+    return [...bullAlerts.slice(0, 20), ...bearAlerts.slice(0, 20)].map((a) => ({
+      symbol: a.symbol,
+      atr14: a.atr14,
+    }));
+  }, [effectiveProvider, bullAlerts, bearAlerts]);
+
+  const {
+    profiles: oiProfiles,
+    loading: oiLoading,
+    hydratedCount: oiHydratedCount,
+    totalSymbols: oiTotalSymbols,
+  } = useUpstoxOiBatch(effectiveProvider, oiBatchTargets);
+
+  const oiCarouselItems = useMemo<OiCarouselCandidate[]>(() => {
+    if (effectiveProvider !== 'upstox_readonly') return [];
+    const items: OiCarouselCandidate[] = [];
+    for (const a of bullAlerts.slice(0, 20)) {
+      const oi = oiProfiles[a.symbol.toUpperCase()] ?? a.oiProfile;
+      if (oi && oi.nearSupport) {
+        items.push({
+          id: a.id,
+          symbol: a.symbol,
+          timeframe: a.timeframe,
+          direction: 'BULL',
+          score: a.swingScore,
+          ltp: a.ltp,
+          oi,
+          riskOverlay:
+            a.atr14 != null && a.stopLoss != null && a.targetPrice != null
+              ? {
+                  direction: a.direction,
+                  entryPrice: a.ltp,
+                  atr14: a.atr14,
+                  stopLoss: a.stopLoss,
+                  targetPrice: a.targetPrice,
+                  riskReward: a.riskReward ?? 2.0,
+                  volRatio: a.volRatio,
+                  label: `Swing ${a.setupType} Risk`,
+                  slMultLabel: '1.5× ATR',
+                  tpMultLabel: '3.0× ATR',
+                  alwaysShow: true,
+                }
+              : null,
+        });
+      }
+    }
+    for (const a of bearAlerts.slice(0, 20)) {
+      const oi = oiProfiles[a.symbol.toUpperCase()] ?? a.oiProfile;
+      if (oi && oi.nearResistance) {
+        items.push({
+          id: a.id,
+          symbol: a.symbol,
+          timeframe: a.timeframe,
+          direction: 'BEAR',
+          score: a.swingScore,
+          ltp: a.ltp,
+          oi,
+          riskOverlay:
+            a.atr14 != null && a.stopLoss != null && a.targetPrice != null
+              ? {
+                  direction: a.direction,
+                  entryPrice: a.ltp,
+                  atr14: a.atr14,
+                  stopLoss: a.stopLoss,
+                  targetPrice: a.targetPrice,
+                  riskReward: a.riskReward ?? 2.0,
+                  volRatio: a.volRatio,
+                  label: `Swing ${a.setupType} Risk`,
+                  slMultLabel: '1.5× ATR',
+                  tpMultLabel: '3.0× ATR',
+                  alwaysShow: true,
+                }
+              : null,
+        });
+      }
+    }
+    return items;
+  }, [effectiveProvider, bullAlerts, bearAlerts, oiProfiles]);
 
   function renderSortIcon(key: SwingSortKey) {
     if (sortKey !== key) return <ArrowUpDown className="w-3 h-3 text-slate-600" />;
@@ -699,6 +958,42 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
                         <div className="text-[11px] text-slate-400 mt-0.5 whitespace-nowrap">
                           TSI {fmtSigned(a.ctfTsi, 1)} · {a.ctfTsiBars}b {a.ctfTsiRegime}
                         </div>
+                        {effectiveProvider === 'upstox_readonly' &&
+                          (() => {
+                            const oi = oiProfiles[a.symbol.toUpperCase()] ?? a.oiProfile;
+                            if (!oi) return null;
+                            const isNearKey = isBull ? oi.nearSupport : oi.nearResistance;
+                            return (
+                              <div className="mt-1 pt-1 border-t border-slate-800/60 text-[10px] text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                {isNearKey && (
+                                  <span
+                                    className={`px-1 py-0.5 rounded font-bold ${
+                                      isBull
+                                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                        : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                    }`}
+                                  >
+                                    {isBull ? 'Near Sup' : 'Near Res'}
+                                  </span>
+                                )}
+                                <span className={isBull && oi.nearSupport ? 'text-emerald-300 font-semibold' : ''}>
+                                  Sup ₹{fmtInrCompact(oi.supportStrike)}
+                                </span>
+                                <span className="text-slate-600">·</span>
+                                <span className={!isBull && oi.nearResistance ? 'text-rose-300 font-semibold' : ''}>
+                                  Res ₹{fmtInrCompact(oi.resistanceStrike)}
+                                </span>
+                                <span className="text-slate-600">·</span>
+                                <span className="text-amber-300/90">
+                                  MP ₹{fmtInrCompact(oi.maxPainStrike)}
+                                </span>
+                                <span className="text-slate-600">·</span>
+                                <span className="text-sky-300/90">PCR {oi.pcr.toFixed(2)}</span>
+                                <span className="text-slate-600">·</span>
+                                <span>EM ±{oi.expectedMovePct.toFixed(1)}%</span>
+                              </div>
+                            );
+                          })()}
                       </td>
 
                       {/* HTF1 WT & TSI */}
@@ -775,6 +1070,16 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
 
   return (
     <div className="space-y-6">
+      {/* Upstox-Only OI Support / Resistance Proximity Alert Carousel */}
+      <OiProximityCarousel
+        activeProvider={effectiveProvider}
+        items={oiCarouselItems}
+        loading={oiLoading}
+        hydratedCount={oiHydratedCount}
+        totalCandidateSymbols={oiTotalSymbols}
+        onOpenChart={onOpenChart}
+      />
+
       {/* Top Control Panel — Matching Live Alerts Layout */}
       <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-4">
         <div className="flex items-center gap-3 pb-3 border-b border-slate-800/80">
@@ -948,7 +1253,7 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
           <div className="text-xs text-slate-400 font-mono-num flex flex-wrap items-center gap-x-3 gap-y-1">
             <span>
               {payload
-                ? `Swing Scan · ${payload.scannedSymbols} symbols · ${payload.pullbackCount} pullbacks · ${payload.reversalCount} reversals · Updated ${new Date(payload.updatedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })} IST`
+                ? `Swing Scan · ${payload.scannedSymbols} symbols · ${payload.pullbackCount} pullbacks · ${payload.reversalCount} reversals · Last updated: ${formatIstDateTime(payload.updatedAt)}`
                 : 'Ready to scan Swing setups'}
             </span>
             {isScanningActive && (
@@ -956,8 +1261,8 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
                 <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
                 <span>
                   {activeScanProgress && activeScanProgress.total > 0
-                    ? `Updating in background: ${activeScanProgress.processed} / ${activeScanProgress.total} symbols...`
-                    : 'Updating in background...'}
+                    ? `Background scan: ${activeScanProgress.processed} / ${activeScanProgress.total} symbols...`
+                    : 'Refreshing in background...'}
                 </span>
               </span>
             )}

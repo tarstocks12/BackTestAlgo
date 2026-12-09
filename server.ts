@@ -20,20 +20,24 @@ import type {
 import {
   clearLiveAlertsCache,
   getLiveScanStatus,
+  scanAllLiveVariationsInBackground,
   scanLiveReversalAlerts,
 } from './server/alerts/liveAlertEngine.ts';
 import {
   clearLiveAuditCache,
   getLiveAlertsAudit,
+  warmLiveAuditsInBackground,
 } from './server/alerts/liveAuditEngine.ts';
 import {
   clearSwingAlertsCache,
   getSwingScanStatus,
   scanSwingAlerts,
+  triggerSwingBackgroundWarmup,
 } from './server/swing/swingAlertEngine.ts';
 import {
   clearSwingAuditCache,
   getSwingAlertsAudit,
+  warmSwingAuditsInBackground,
 } from './server/swing/swingAuditEngine.ts';
 import {
   getCachedOrPersistedHtfBacktest,
@@ -79,6 +83,11 @@ import {
   computeAtrRiskLevels,
   computeVolAndVwapMetrics,
 } from './server/indicators/upstoxEnrichment.ts';
+import {
+  clearOiProfileCache,
+  getOiProfileForSymbol,
+  getOiProfilesBatch,
+} from './server/indicators/oiProfileEngine.ts';
 import {
   getCandleDb,
   getStoredCandles,
@@ -245,6 +254,7 @@ async function createServer() {
     clearLiveAuditCache();
     clearSwingAlertsCache();
     clearSwingAuditCache();
+    clearOiProfileCache();
     res.json({ ok: true, status: getDataFeedStatusPayload() });
   };
 
@@ -284,6 +294,7 @@ async function createServer() {
       clearLiveAuditCache();
       clearSwingAlertsCache();
       clearSwingAuditCache();
+      clearOiProfileCache();
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
@@ -312,6 +323,7 @@ async function createServer() {
     clearLiveAuditCache();
     clearSwingAlertsCache();
     clearSwingAuditCache();
+    clearOiProfileCache();
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, status });
   });
@@ -661,6 +673,7 @@ async function createServer() {
         forceRefresh,
         maxSymbols,
       });
+      res.setHeader('Cache-Control', 'no-store');
       res.json(payload);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : '30-day audit failed' });
@@ -753,6 +766,87 @@ async function createServer() {
       res.json(payload);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Swing 30-day audit failed' });
+    }
+  });
+
+  // =========================================================================
+  // MODULE 4C: UPSTOX-ONLY ON-DEMAND OPTION CHAIN OI PROFILE ENDPOINTS
+  // =========================================================================
+
+  app.get('/api/oi/profile/:symbol', async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      if (getActiveDataProvider().id !== 'upstox_readonly') {
+        res.json({ enabled: false, profile: null });
+        return;
+      }
+      const rawSym = String(req.params.symbol || '').trim().toUpperCase();
+      if (!isValidSymbol(rawSym)) {
+        res.status(400).json({ error: 'Invalid NSE symbol format' });
+        return;
+      }
+      const rawAtr = req.query.atr14 != null ? Number(req.query.atr14) : undefined;
+      const atr14 =
+        rawAtr != null && Number.isFinite(rawAtr) && rawAtr > 0 ? rawAtr : undefined;
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+
+      const profile = await getOiProfileForSymbol(rawSym, { atr14, forceRefresh });
+      res.json({ enabled: true, profile });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'OI profile fetch failed';
+      if (msg === 'RATE_LIMIT_429') {
+        res.status(429).json({ error: 'Upstox Option Chain rate limit reached; retry shortly.' });
+        return;
+      }
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/oi/batch', async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      if (getActiveDataProvider().id !== 'upstox_readonly') {
+        res.json({
+          enabled: false,
+          profiles: {},
+          fetchedCount: 0,
+          cachedCount: 0,
+          rateLimited: false,
+        });
+        return;
+      }
+      const rawList = Array.isArray(req.body?.symbols) ? req.body.symbols : [];
+      const validSymbols: string[] = [];
+      const seen = new Set<string>();
+      for (const item of rawList) {
+        if (typeof item !== 'string') continue;
+        const sym = item.trim().toUpperCase();
+        if (!sym || seen.has(sym) || !isValidSymbol(sym)) continue;
+        seen.add(sym);
+        validSymbols.push(sym);
+        if (validSymbols.length >= 40) break;
+      }
+
+      const atrBySymbol: Record<string, number> = {};
+      if (req.body?.atrBySymbol && typeof req.body.atrBySymbol === 'object') {
+        for (const [k, v] of Object.entries(req.body.atrBySymbol as Record<string, unknown>)) {
+          const sym = k.trim().toUpperCase();
+          const num = Number(v);
+          if (seen.has(sym) && Number.isFinite(num) && num > 0) {
+            atrBySymbol[sym] = num;
+          }
+        }
+      }
+
+      const result = await getOiProfilesBatch(validSymbols, atrBySymbol);
+      res.json({
+        enabled: true,
+        ...result,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Batch OI profile fetch failed',
+      });
     }
   });
 
@@ -910,6 +1004,39 @@ async function createServer() {
   const PORT = Number(process.env.PORT) || 3000;
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[2x TSI WaveTrend Reversal Lab] listening on http://0.0.0.0:${PORT}`);
+
+    // Non-blocking startup warm-up (2s after port binds):
+    // Checks default F&O snapshots (>15 min stale or missing) and warms Swing Trades first, then Live Alerts.
+    const STARTUP_STALE_MS = 15 * 60 * 1000;
+    setTimeout(() => {
+      void (async () => {
+        try {
+          await triggerSwingBackgroundWarmup({
+            watchlist: 'fno',
+            timeframes: ['1D', '1W'],
+            forceRefresh: false,
+            staleAfterMs: STARTUP_STALE_MS,
+          });
+          await warmSwingAuditsInBackground({
+            watchlist: 'fno',
+            staleAfterMs: STARTUP_STALE_MS,
+          });
+          await scanAllLiveVariationsInBackground({
+            watchlist: 'fno',
+            timeframes: ['5m', '60m', '1D', '1W'],
+            activeSource: 'explorer',
+            forceRefresh: false,
+            staleAfterMs: STARTUP_STALE_MS,
+          });
+          await warmLiveAuditsInBackground({
+            watchlist: 'fno',
+            staleAfterMs: STARTUP_STALE_MS,
+          });
+        } catch (err) {
+          console.error('[StartupWarmup] Background warm-up error:', err);
+        }
+      })();
+    }, 2000);
   });
 }
 

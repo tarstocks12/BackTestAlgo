@@ -20,7 +20,12 @@ import {
   IncrementalTsiWtState,
   type OscSnapshot,
 } from '../indicators/tsiWaveTrendEngine.ts';
-import { getStoredCandles } from '../storage/candleStore.ts';
+import {
+  getAuditSnapshot,
+  getLatestSnapshotAgeMs,
+  getStoredCandles,
+  saveAuditSnapshot,
+} from '../storage/candleStore.ts';
 import {
   computeReturnPct,
   computeSma,
@@ -206,34 +211,101 @@ export async function getSwingAlertsAudit(params: {
   const isUpstox = activeProvider.id === 'upstox_readonly';
   const capKey = params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default';
   const cacheKey = `${activeProvider.id}|swing|${params.watchlist}|${setupType}|${capKey}`;
+  const auditKey = `swing|${params.watchlist}|${setupType}`;
 
-  if (!params.forceRefresh) {
-    const cached = swingAuditCache.get(cacheKey);
-    if (cached && Date.now() - cached.computedAt < SWING_AUDIT_TTL_MS) {
-      return cached.payload;
-    }
-    const existing = swingAuditInFlight.get(cacheKey);
-    if (existing) return existing;
+  const cached = swingAuditCache.get(cacheKey);
+  if (!params.forceRefresh && cached && Date.now() - cached.computedAt < SWING_AUDIT_TTL_MS) {
+    return cached.payload;
   }
 
-  const job = computeSwingAlertsAudit({
-    watchlist: params.watchlist,
-    setupType,
-    forceRefresh: Boolean(params.forceRefresh),
-    maxSymbols: params.maxSymbols,
-    isUpstox,
-    providerId: activeProvider.id,
-  })
-    .then((payload) => {
-      swingAuditCache.set(cacheKey, { payload, computedAt: Date.now() });
-      return payload;
-    })
-    .finally(() => {
-      swingAuditInFlight.delete(cacheKey);
-    });
+  const persisted =
+    !params.maxSymbols
+      ? getAuditSnapshot<SwingAlertsAuditPayload>(auditKey, {
+          engine: 'swing',
+          watchlist: params.watchlist,
+          variant: setupType,
+        })
+      : null;
 
-  swingAuditInFlight.set(cacheKey, job);
-  return job;
+  const sanitizePersisted = (raw: SwingAlertsAuditPayload): SwingAlertsAuditPayload =>
+    activeProvider.id === 'yahoo' && raw.providerUsed !== 'yahoo'
+      ? { ...raw, providerUsed: 'yahoo' }
+      : raw;
+
+  if (!params.forceRefresh && persisted && persisted.provider === activeProvider.id) {
+    const ageMs = Date.now() - Date.parse(persisted.updatedAt);
+    if (Number.isFinite(ageMs) && ageMs < SWING_AUDIT_TTL_MS) {
+      const clean = sanitizePersisted(persisted.payload);
+      swingAuditCache.set(cacheKey, { payload: clean, computedAt: Date.now() - Math.max(0, ageMs) });
+      return clean;
+    }
+  }
+
+  const startJob = () => {
+    const existing = swingAuditInFlight.get(cacheKey);
+    if (existing) return existing;
+
+    const job = computeSwingAlertsAudit({
+      watchlist: params.watchlist,
+      setupType,
+      forceRefresh: Boolean(params.forceRefresh),
+      maxSymbols: params.maxSymbols,
+      isUpstox,
+      providerId: activeProvider.id,
+    })
+      .then((payload) => {
+        swingAuditCache.set(cacheKey, { payload, computedAt: Date.now() });
+        if (!params.maxSymbols) {
+          saveAuditSnapshot(
+            auditKey,
+            {
+              engine: 'swing',
+              watchlist: params.watchlist,
+              variant: setupType,
+              provider: activeProvider.id,
+              updatedAt: payload.updatedAt,
+            },
+            payload
+          );
+        }
+        return payload;
+      })
+      .finally(() => {
+        swingAuditInFlight.delete(cacheKey);
+      });
+
+    job.catch(() => null);
+    swingAuditInFlight.set(cacheKey, job);
+    return job;
+  };
+
+  const bgJob = startJob();
+
+  // Stale-While-Revalidate: return last persisted or cached 30-day audit IMMEDIATELY while recomputing in background
+  const fallbackPayload = cached?.payload ?? (persisted ? sanitizePersisted(persisted.payload) : null);
+  if (fallbackPayload) {
+    return fallbackPayload;
+  }
+
+  return bgJob;
+}
+
+export async function warmSwingAuditsInBackground(params?: {
+  watchlist?: WatchlistKey;
+  staleAfterMs?: number;
+}): Promise<void> {
+  const watchlist: WatchlistKey = params?.watchlist ?? 'fno';
+  const staleAfterMs = params?.staleAfterMs ?? SWING_AUDIT_TTL_MS;
+  const variants: SwingSetupFilter[] = ['REVERSAL', 'PULLBACK', 'ALL'];
+
+  for (const variant of variants) {
+    const auditKey = `swing|${watchlist}|${variant}`;
+    const age = getLatestSnapshotAgeMs({ kind: 'audit', key: auditKey });
+    if (age !== null && age < staleAfterMs) continue;
+    await getSwingAlertsAudit({ watchlist, setupType: variant, forceRefresh: false }).catch(
+      () => null
+    );
+  }
 }
 
 async function computeSwingAlertsAudit(params: {

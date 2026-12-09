@@ -398,7 +398,7 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'swing' && (
+        <div className={activeTab === 'swing' ? '' : 'hidden'}>
           <SwingTradesBoard
             activeProvider={dataFeedStatus?.activeProvider ?? 'yahoo'}
             onOpenChart={(symbol, tf, alertRiskOverlay) =>
@@ -410,9 +410,9 @@ export default function App() {
               })
             }
           />
-        )}
+        </div>
 
-        {activeTab === 'alerts' && (
+        <div className={activeTab === 'alerts' ? '' : 'hidden'}>
           <LiveAlertsBoard
             activeProvider={dataFeedStatus?.activeProvider ?? 'yahoo'}
             onOpenChart={(symbol, tf, alertRiskOverlay) =>
@@ -424,7 +424,7 @@ export default function App() {
               })
             }
           />
-        )}
+        </div>
 
         {activeTab === 'xtsi' && (
           <XtsiDashboardView
@@ -496,6 +496,7 @@ export default function App() {
         <ChartModal
           symbol={chartModal.symbol}
           initialTf={chartModal.tf}
+          activeProvider={dataFeedStatus?.activeProvider ?? 'yahoo'}
           tradeOverlay={chartModal.tradeOverlay}
           alertRiskOverlay={chartModal.alertRiskOverlay}
           onClose={() => setChartModal(null)}

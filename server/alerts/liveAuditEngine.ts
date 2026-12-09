@@ -48,9 +48,12 @@ import {
 } from '../indicators/layaReversalEngine.ts';
 import { computeAtrRiskLevels } from '../indicators/upstoxEnrichment.ts';
 import {
+  getAuditSnapshot,
+  getLatestSnapshotAgeMs,
   getPersistedBlueprints,
   getPersistedHtfBlueprints,
   getStoredCandles,
+  saveAuditSnapshot,
 } from '../storage/candleStore.ts';
 
 const AUDIT_TTL_MS = 15 * 60 * 1000; // 15 minutes per (provider, source, watchlist, setupFilter, auditTf)
@@ -583,45 +586,117 @@ export async function getLiveAlertsAudit(params: {
 
   const capKey = params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default';
   const cacheKey = `${activeProvider.id}|${source}|${params.watchlist}|${setupFilter}|${effectiveAuditTf}|${capKey}|${latestRunId}`;
+  const auditVariant = `${source}|${setupFilter}|${effectiveAuditTf}`;
+  const auditKey = `live|${source}|${params.watchlist}|${setupFilter}|${effectiveAuditTf}`;
 
-  if (!params.forceRefresh) {
-    const cached = auditCache.get(cacheKey);
-    if (cached && Date.now() - cached.computedAt < AUDIT_TTL_MS) {
-      return cached.payload;
-    }
-    const existing = auditInFlight.get(cacheKey);
-    if (existing) return existing;
+  const cached = auditCache.get(cacheKey);
+  if (!params.forceRefresh && cached && Date.now() - cached.computedAt < AUDIT_TTL_MS) {
+    return cached.payload;
   }
 
-  const job = (
-    isUpstox && effectiveAuditTf !== '1D'
-      ? computeIntradayUpstoxAudit({
-          source,
+  const persisted =
+    !params.maxSymbols
+      ? getAuditSnapshot<LiveAlertsAuditPayload>(auditKey, {
+          engine: 'live',
           watchlist: params.watchlist,
-          setupFilter,
-          auditTf: effectiveAuditTf,
-          forceRefresh: Boolean(params.forceRefresh),
-          maxSymbols: params.maxSymbols,
+          variant: auditVariant,
         })
-      : computeLiveAlertsAudit({
-          source,
-          watchlist: params.watchlist,
-          setupFilter,
-          forceRefresh: Boolean(params.forceRefresh),
-          maxSymbols: params.maxSymbols,
-          isUpstox,
-        })
-  )
-    .then((payload) => {
-      auditCache.set(cacheKey, { payload, computedAt: Date.now() });
-      return payload;
-    })
-    .finally(() => {
-      auditInFlight.delete(cacheKey);
-    });
+      : null;
 
-  auditInFlight.set(cacheKey, job);
-  return job;
+  const sanitizePersisted = (raw: LiveAlertsAuditPayload): LiveAlertsAuditPayload =>
+    !isUpstox && raw.providerUsed === 'upstox_readonly'
+      ? { ...raw, providerUsed: undefined, auditTf: undefined }
+      : raw;
+
+  if (!params.forceRefresh && persisted && persisted.provider === activeProvider.id) {
+    const ageMs = Date.now() - Date.parse(persisted.updatedAt);
+    if (Number.isFinite(ageMs) && ageMs < AUDIT_TTL_MS) {
+      const clean = sanitizePersisted(persisted.payload);
+      auditCache.set(cacheKey, { payload: clean, computedAt: Date.now() - Math.max(0, ageMs) });
+      return clean;
+    }
+  }
+
+  const startJob = () => {
+    const existing = auditInFlight.get(cacheKey);
+    if (existing) return existing;
+
+    const job = (
+      isUpstox && effectiveAuditTf !== '1D'
+        ? computeIntradayUpstoxAudit({
+            source,
+            watchlist: params.watchlist,
+            setupFilter,
+            auditTf: effectiveAuditTf,
+            forceRefresh: Boolean(params.forceRefresh),
+            maxSymbols: params.maxSymbols,
+          })
+        : computeLiveAlertsAudit({
+            source,
+            watchlist: params.watchlist,
+            setupFilter,
+            forceRefresh: Boolean(params.forceRefresh),
+            maxSymbols: params.maxSymbols,
+            isUpstox,
+          })
+    )
+      .then((payload) => {
+        auditCache.set(cacheKey, { payload, computedAt: Date.now() });
+        if (!params.maxSymbols) {
+          saveAuditSnapshot(
+            auditKey,
+            {
+              engine: 'live',
+              watchlist: params.watchlist,
+              variant: auditVariant,
+              provider: activeProvider.id,
+              updatedAt: payload.updatedAt,
+            },
+            payload
+          );
+        }
+        return payload;
+      })
+      .finally(() => {
+        auditInFlight.delete(cacheKey);
+      });
+
+    job.catch(() => null);
+    auditInFlight.set(cacheKey, job);
+    return job;
+  };
+
+  const bgJob = startJob();
+
+  // Stale-While-Revalidate: return last persisted or cached 30-day audit IMMEDIATELY while recomputing in background
+  const fallbackPayload = cached?.payload ?? (persisted ? sanitizePersisted(persisted.payload) : null);
+  if (fallbackPayload) {
+    return fallbackPayload;
+  }
+
+  return bgJob;
+}
+
+export async function warmLiveAuditsInBackground(params?: {
+  watchlist?: WatchlistKey;
+  staleAfterMs?: number;
+}): Promise<void> {
+  const watchlist: WatchlistKey = params?.watchlist ?? 'fno';
+  const staleAfterMs = params?.staleAfterMs ?? AUDIT_TTL_MS;
+  const engines: LiveAlertSource[] = ['explorer', 'htf', 'laya'];
+
+  for (const engine of engines) {
+    const auditKey = `live|${engine}|${watchlist}|ALL|1D`;
+    const age = getLatestSnapshotAgeMs({ kind: 'audit', key: auditKey });
+    if (age !== null && age < staleAfterMs) continue;
+    await getLiveAlertsAudit({
+      source: engine,
+      watchlist,
+      setupFilter: 'ALL',
+      auditTf: '1D',
+      forceRefresh: false,
+    }).catch(() => null);
+  }
 }
 
 async function computeLiveAlertsAudit(params: {

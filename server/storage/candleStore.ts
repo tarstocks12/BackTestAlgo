@@ -126,6 +126,19 @@ export function getCandleDb(): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS idx_swing_alert_snapshots_lookup
       ON swing_alert_snapshots(watchlist, timeframes, setup_type, updated_at);
+
+    CREATE TABLE IF NOT EXISTS audit_snapshots (
+      audit_key TEXT PRIMARY KEY,
+      engine TEXT NOT NULL,
+      watchlist TEXT NOT NULL,
+      variant TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_audit_snapshots_lookup
+      ON audit_snapshots(engine, watchlist, variant, updated_at);
   `);
 
   // Clear stale v1 (Pine-label/SMC) backtest runs while preserving all stored OHLCV candles!
@@ -663,6 +676,28 @@ export function getLiveAlertSnapshot(
       .get(fallbackMatch.source, fallbackMatch.watchlist, fallbackMatch.timeframes) as
       | { payload_json: string }
       | undefined;
+
+    if (!row) {
+      row = db
+        .prepare(
+          `SELECT payload_json FROM live_alert_snapshots
+           WHERE source = ? AND watchlist = ?
+           ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(fallbackMatch.source, fallbackMatch.watchlist) as
+        | { payload_json: string }
+        | undefined;
+    }
+
+    if (!row) {
+      row = db
+        .prepare(
+          `SELECT payload_json FROM live_alert_snapshots
+           WHERE source = ?
+           ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(fallbackMatch.source) as { payload_json: string } | undefined;
+    }
   }
 
   if (!row) return null;
@@ -720,6 +755,28 @@ export function getSwingAlertSnapshot(
       .get(fallbackMatch.watchlist, fallbackMatch.timeframes, fallbackMatch.setupType) as
       | { payload_json: string }
       | undefined;
+
+    if (!row) {
+      row = db
+        .prepare(
+          `SELECT payload_json FROM swing_alert_snapshots
+           WHERE watchlist = ? AND setup_type = ?
+           ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(fallbackMatch.watchlist, fallbackMatch.setupType) as
+        | { payload_json: string }
+        | undefined;
+    }
+
+    if (!row) {
+      row = db
+        .prepare(
+          `SELECT payload_json FROM swing_alert_snapshots
+           WHERE setup_type = ?
+           ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(fallbackMatch.setupType) as { payload_json: string } | undefined;
+    }
   }
 
   if (!row) return null;
@@ -728,4 +785,93 @@ export function getSwingAlertSnapshot(
   } catch {
     return null;
   }
+}
+
+export function saveAuditSnapshot(
+  auditKey: string,
+  meta: {
+    engine: string;
+    watchlist: WatchlistKey;
+    variant: string;
+    provider: string;
+    updatedAt: string;
+  },
+  payload: unknown
+): void {
+  const db = getCandleDb();
+  db.prepare(`
+    INSERT OR REPLACE INTO audit_snapshots (
+      audit_key, engine, watchlist, variant, provider, updated_at, payload_json
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    auditKey,
+    meta.engine,
+    meta.watchlist,
+    meta.variant,
+    meta.provider,
+    meta.updatedAt,
+    JSON.stringify(payload)
+  );
+}
+
+export function getAuditSnapshot<T>(
+  auditKey: string,
+  fallbackMatch?: {
+    engine: string;
+    watchlist: WatchlistKey;
+    variant: string;
+  }
+): { payload: T; updatedAt: string; provider: string } | null {
+  const db = getCandleDb();
+  let row = db
+    .prepare(`SELECT payload_json, updated_at, provider FROM audit_snapshots WHERE audit_key = ?`)
+    .get(auditKey) as { payload_json: string; updated_at: string; provider: string } | undefined;
+
+  if (!row && fallbackMatch) {
+    row = db
+      .prepare(
+        `SELECT payload_json, updated_at, provider FROM audit_snapshots
+         WHERE engine = ? AND watchlist = ? AND variant = ?
+         ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(fallbackMatch.engine, fallbackMatch.watchlist, fallbackMatch.variant) as
+      | { payload_json: string; updated_at: string; provider: string }
+      | undefined;
+  }
+
+  if (!row) return null;
+  try {
+    return {
+      payload: JSON.parse(row.payload_json) as T,
+      updatedAt: row.updated_at,
+      provider: row.provider,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function getLatestSnapshotAgeMs(params: {
+  kind: 'live' | 'swing' | 'audit';
+  key: string;
+}): number | null {
+  const db = getCandleDb();
+  let row: { updated_at: string } | undefined;
+  if (params.kind === 'live') {
+    row = db
+      .prepare(`SELECT updated_at FROM live_alert_snapshots WHERE snapshot_key = ?`)
+      .get(params.key) as { updated_at: string } | undefined;
+  } else if (params.kind === 'swing') {
+    row = db
+      .prepare(`SELECT updated_at FROM swing_alert_snapshots WHERE snapshot_key = ?`)
+      .get(params.key) as { updated_at: string } | undefined;
+  } else {
+    row = db
+      .prepare(`SELECT updated_at FROM audit_snapshots WHERE audit_key = ?`)
+      .get(params.key) as { updated_at: string } | undefined;
+  }
+  if (!row?.updated_at) return null;
+  const ts = Date.parse(row.updated_at);
+  return Number.isFinite(ts) ? Math.max(0, Date.now() - ts) : null;
 }

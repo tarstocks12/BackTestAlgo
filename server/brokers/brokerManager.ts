@@ -19,6 +19,7 @@ import {
   setRuntimeUpstoxToken,
   UpstoxReadOnlyProvider,
   type UpstoxFullMarketQuote,
+  type UpstoxOptionChainFetchResult,
 } from './upstoxAdapter.ts';
 import { YahooDefaultProvider } from './yahooFallbackAdapter.ts';
 
@@ -120,6 +121,7 @@ export async function configureProviderToken(params: {
     }
 
     setRuntimeUpstoxToken(token);
+    upstoxProvider.clearOptionCaches();
     if (params.activate !== false) {
       activeProviderId = 'upstox_readonly';
     }
@@ -154,6 +156,7 @@ export function clearProviderRuntimeToken(
 ): DataFeedStatusPayload {
   if (providerId === 'upstox_readonly') {
     setRuntimeUpstoxToken(null);
+    upstoxProvider.clearOptionCaches();
   } else {
     setRuntimeDhanConfig(null, null);
   }
@@ -168,6 +171,21 @@ export async function fetchUpstoxFullMarketQuote(
 ): Promise<UpstoxFullMarketQuote | null> {
   const quotes = await upstoxProvider.fetchFullMarketQuotes([symbolOrKey]);
   return Object.values(quotes)[0] ?? null;
+}
+
+/**
+ * Fetches Upstox Option Chain for a single symbol/key.
+ * Strictly gated to upstox_readonly active provider.
+ */
+export async function fetchUpstoxOptionChain(
+  symbolOrKey: string,
+  expiryDate?: string,
+  forceRefresh = false
+): Promise<UpstoxOptionChainFetchResult | null> {
+  if (getActiveDataProvider().id !== 'upstox_readonly') {
+    return null;
+  }
+  return upstoxProvider.fetchOptionChain(symbolOrKey, expiryDate, forceRefresh);
 }
 
 /**

@@ -24,7 +24,9 @@ import type {
 } from '../types/lab';
 import { LiveAlertsAuditSection } from './LiveAlertsAuditSection';
 import { MtfStackStrip } from './MtfStackStrip';
+import { OiProximityCarousel, type OiCarouselCandidate } from './OiProximityCarousel';
 import { TvLink } from './TvLink';
+import { useUpstoxOiBatch } from '../hooks/useUpstoxOiBatch';
 
 export interface AlertRiskOverlay {
   direction: SignalDirection;
@@ -92,6 +94,13 @@ function fmtSigned(n: number, digits = 1): string {
   return `${s}${n.toFixed(digits)}`;
 }
 
+function fmtInrCompact(val: number): string {
+  if (!Number.isFinite(val)) return '—';
+  return val >= 1000
+    ? val.toLocaleString('en-IN', { maximumFractionDigits: 0 })
+    : val.toFixed(val % 1 === 0 ? 0 : 1);
+}
+
 function scoreColor(score: number): string {
   if (score >= 70) return 'text-emerald-400';
   if (score >= 52) return 'text-sky-400';
@@ -128,6 +137,79 @@ function getSortValue(a: LiveReversalAlert, key: AlertSortKey): number {
   }
 }
 
+const LIVE_PAYLOAD_STORAGE_KEY = 'bta_live_payload_cache_v1';
+const LIVE_AUDIT_STORAGE_KEY = 'bta_live_audit_cache_v1';
+
+function formatIstDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return '';
+  const datePart = d.toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    timeZone: 'Asia/Kolkata',
+  });
+  const timePart = d.toLocaleTimeString('en-GB', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'Asia/Kolkata',
+  });
+  return `${datePart} ${timePart} IST`;
+}
+
+function readLocalLivePayloads(): Record<string, LiveAlertsPayload> {
+  try {
+    const raw = window.localStorage.getItem(LIVE_PAYLOAD_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, LiveAlertsPayload>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const clean: Record<string, LiveAlertsPayload> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && Array.isArray(v.bullAlerts) && Array.isArray(v.bearAlerts)) {
+        clean[k] = { ...v, scanning: false, scanProgress: null };
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalLivePayloads(cache: Record<string, LiveAlertsPayload>): void {
+  try {
+    const toSave: Record<string, LiveAlertsPayload> = {};
+    const entries = Object.entries(cache).slice(-12);
+    for (const [k, v] of entries) {
+      if (!v) continue;
+      if (v.bullAlerts.length === 0 && v.bearAlerts.length === 0 && v.scanning) continue;
+      toSave[k] = { ...v, scanning: false, scanProgress: null, isStaleSnapshot: false };
+    }
+    window.localStorage.setItem(LIVE_PAYLOAD_STORAGE_KEY, JSON.stringify(toSave));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readLocalLiveAudits(): Record<string, LiveAlertsAuditPayload> {
+  try {
+    const raw = window.localStorage.getItem(LIVE_AUDIT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, LiveAlertsAuditPayload>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalLiveAudits(cache: Record<string, LiveAlertsAuditPayload>): void {
+  try {
+    const entries = Object.entries(cache).slice(-9);
+    window.localStorage.setItem(LIVE_AUDIT_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function LiveAlertsBoard({
   activeProvider = 'yahoo',
   onOpenChart,
@@ -142,8 +224,12 @@ export function LiveAlertsBoard({
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [autoRefresh, setAutoRefresh] = useState(false);
 
-  const [payloadCache, setPayloadCache] = useState<Record<string, LiveAlertsPayload>>({});
-  const [auditCache, setAuditCache] = useState<Record<string, LiveAlertsAuditPayload>>({});
+  const [payloadCache, setPayloadCache] = useState<Record<string, LiveAlertsPayload>>(() =>
+    readLocalLivePayloads()
+  );
+  const [auditCache, setAuditCache] = useState<Record<string, LiveAlertsAuditPayload>>(() =>
+    readLocalLiveAudits()
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -164,9 +250,46 @@ export function LiveAlertsBoard({
   const inFlightAuditRef = useRef<Map<string, Promise<LiveAlertsAuditPayload | null>>>(new Map());
 
   const activeLiveKey = `${source}|${watchlist}|${timeframes.join(',')}`;
-  const payload = payloadCache[activeLiveKey] ?? null;
-  const isScanningActive = Boolean(payload?.scanning);
-  const activeScanProgress = payload?.scanProgress ?? null;
+  const exactPayload = payloadCache[activeLiveKey] ?? null;
+
+  // Never show a blank screen if any previous snapshot for this engine exists in memory/localStorage
+  const fallbackPayload = useMemo(() => {
+    if (
+      exactPayload &&
+      (exactPayload.bullAlerts.length > 0 || exactPayload.bearAlerts.length > 0 || !exactPayload.scanning)
+    ) {
+      return exactPayload;
+    }
+    const candidates = Object.values(payloadCache).filter(
+      (p) =>
+        p &&
+        p.source === source &&
+        (p.bullAlerts.length > 0 || p.bearAlerts.length > 0)
+    );
+    if (candidates.length === 0) return exactPayload;
+    const sameWl = candidates.find((p) => p.watchlist === watchlist);
+    const chosen = sameWl ?? candidates[0];
+    return exactPayload
+      ? {
+          ...chosen,
+          scanning: exactPayload.scanning,
+          scanProgress: exactPayload.scanProgress,
+          isStaleSnapshot: true,
+        }
+      : chosen;
+  }, [exactPayload, payloadCache, source, watchlist]);
+
+  const payload = fallbackPayload;
+  const isScanningActive = Boolean(exactPayload?.scanning || payload?.scanning);
+  const activeScanProgress = exactPayload?.scanProgress ?? payload?.scanProgress ?? null;
+
+  useEffect(() => {
+    writeLocalLivePayloads(payloadCache);
+  }, [payloadCache]);
+
+  useEffect(() => {
+    writeLocalLiveAudits(auditCache);
+  }, [auditCache]);
 
   function clearPollTimer(cacheKey: string) {
     const existingTimer = pollTimersRef.current.get(cacheKey);
@@ -451,7 +574,7 @@ export function LiveAlertsBoard({
       const auditPromise =
         !force && auditCache[auditKey]
           ? Promise.resolve(auditCache[auditKey])
-          : fetchAuditEngine(activeSource, wl, auditEff, false);
+          : fetchAuditEngine(activeSource, wl, auditEff, force);
 
       // Initial response returns immediately (<100ms) with last SQLite snapshot
       const { done: activeScanDone } = await liveCall;
@@ -459,12 +582,7 @@ export function LiveAlertsBoard({
         setLoading(false);
       }
 
-      // Wait for active engine's background scan + audit to complete before launching sequential follow-ups
-      await Promise.all([activeScanDone.catch(() => null), auditPromise]);
-
-      if (!runFollowUps || sequenceTokenRef.current !== token || !mountedRef.current) return;
-
-      // Strict sequential backend scan order: HTF Backtest first, then Laya Intel
+      // Immediately hydrate sibling engines' last SQLite snapshots (poll=1, 0 scan overhead) & audits
       const followUpOrder: LiveAlertSource[] =
         activeSource === 'explorer'
           ? ['htf', 'laya']
@@ -472,9 +590,44 @@ export function LiveAlertsBoard({
             ? ['laya', 'explorer']
             : ['htf', 'explorer'];
 
+      for (const sibling of followUpOrder) {
+        const sibKey = `${sibling}|${wl}|${tfs.join(',')}`;
+        if (!payloadCache[sibKey]) {
+          void fetch(
+            `/api/alerts/live?${new URLSearchParams({
+              source: sibling,
+              watchlist: wl,
+              timeframes: tfs.join(','),
+              poll: '1',
+            }).toString()}`
+          )
+            .then((r) => (r.ok ? r.json() : null))
+            .then((sibData: LiveAlertsPayload | null) => {
+              if (
+                mountedRef.current &&
+                sibData &&
+                (sibData.bullAlerts.length > 0 || sibData.bearAlerts.length > 0)
+              ) {
+                setPayloadCache((prev) => (prev[sibKey] ? prev : { ...prev, [sibKey]: sibData }));
+              }
+            })
+            .catch(() => null);
+        }
+        const sibAuditKey = `${sibling}|${wl}|ALL`;
+        if (!auditCache[sibAuditKey]) {
+          void fetchAuditEngine(sibling, wl, 'ALL', false);
+        }
+      }
+
+      // Wait for active engine's background scan + audit to complete
+      await Promise.all([activeScanDone.catch(() => null), auditPromise]);
+
+      if (!runFollowUps || sequenceTokenRef.current !== token || !mountedRef.current) return;
+
+      // Sync the remaining engines as the Node.js backend completes its sequential queue (explorer -> htf -> laya)
       for (const nextEngine of followUpOrder) {
         if (sequenceTokenRef.current !== token || !mountedRef.current) return;
-        const followUpRes = await fetchLiveEngine(nextEngine, wl, tfs, force).catch(() => null);
+        const followUpRes = await fetchLiveEngine(nextEngine, wl, tfs, false).catch(() => null);
         if (followUpRes) {
           await followUpRes.done.catch(() => null);
         }
@@ -585,6 +738,84 @@ export function LiveAlertsBoard({
     () => filterAndSort(payload?.bearAlerts ?? []),
     [payload, isHtfMode, setupTypeFilter, query, sortKey, sortDir]
   );
+
+  const effectiveProvider: DataProviderId =
+    activeProvider === 'upstox_readonly' ? 'upstox_readonly' : 'yahoo';
+
+  const oiBatchTargets = useMemo(() => {
+    if (effectiveProvider !== 'upstox_readonly') return [];
+    return [...bullAlerts.slice(0, 20), ...bearAlerts.slice(0, 20)].map((a) => ({
+      symbol: a.symbol,
+      atr14: a.atr14,
+    }));
+  }, [effectiveProvider, bullAlerts, bearAlerts]);
+
+  const {
+    profiles: oiProfiles,
+    loading: oiLoading,
+    hydratedCount: oiHydratedCount,
+    totalSymbols: oiTotalSymbols,
+  } = useUpstoxOiBatch(effectiveProvider, oiBatchTargets);
+
+  const oiCarouselItems = useMemo<OiCarouselCandidate[]>(() => {
+    if (effectiveProvider !== 'upstox_readonly') return [];
+    const items: OiCarouselCandidate[] = [];
+    for (const a of bullAlerts.slice(0, 20)) {
+      const oi = oiProfiles[a.symbol.toUpperCase()] ?? a.oiProfile;
+      if (oi && oi.nearSupport) {
+        items.push({
+          id: a.id,
+          symbol: a.symbol,
+          timeframe: a.timeframe,
+          direction: 'BULL',
+          score: a.setupScore,
+          ltp: a.ltp,
+          oi,
+          riskOverlay:
+            a.atr14 != null && a.stopLoss != null && a.targetPrice != null
+              ? {
+                  direction: a.direction,
+                  entryPrice: a.ltp,
+                  atr14: a.atr14,
+                  stopLoss: a.stopLoss,
+                  targetPrice: a.targetPrice,
+                  riskReward: a.riskReward ?? 1.83,
+                  volRatio: a.volRatio,
+                  vwapDistAtr: a.vwapDistAtr,
+                }
+              : null,
+        });
+      }
+    }
+    for (const a of bearAlerts.slice(0, 20)) {
+      const oi = oiProfiles[a.symbol.toUpperCase()] ?? a.oiProfile;
+      if (oi && oi.nearResistance) {
+        items.push({
+          id: a.id,
+          symbol: a.symbol,
+          timeframe: a.timeframe,
+          direction: 'BEAR',
+          score: a.setupScore,
+          ltp: a.ltp,
+          oi,
+          riskOverlay:
+            a.atr14 != null && a.stopLoss != null && a.targetPrice != null
+              ? {
+                  direction: a.direction,
+                  entryPrice: a.ltp,
+                  atr14: a.atr14,
+                  stopLoss: a.stopLoss,
+                  targetPrice: a.targetPrice,
+                  riskReward: a.riskReward ?? 1.83,
+                  volRatio: a.volRatio,
+                  vwapDistAtr: a.vwapDistAtr,
+                }
+              : null,
+        });
+      }
+    }
+    return items;
+  }, [effectiveProvider, bullAlerts, bearAlerts, oiProfiles]);
 
   function renderSortIcon(key: AlertSortKey) {
     if (sortKey !== key) return <ArrowUpDown className="w-3 h-3 text-slate-600" />;
@@ -797,6 +1028,42 @@ export function LiveAlertsBoard({
                       <div className="text-[11px] text-slate-400 mt-0.5 whitespace-nowrap">
                         TSI {fmtSigned(a.ctfTsi, 1)} · {a.ctfTsiBars}b {a.ctfTsiRegime}
                       </div>
+                      {effectiveProvider === 'upstox_readonly' &&
+                        (() => {
+                          const oi = oiProfiles[a.symbol.toUpperCase()] ?? a.oiProfile;
+                          if (!oi) return null;
+                          const isNearKey = isBull ? oi.nearSupport : oi.nearResistance;
+                          return (
+                            <div className="mt-1 pt-1 border-t border-slate-800/60 text-[10px] text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                              {isNearKey && (
+                                <span
+                                  className={`px-1 py-0.5 rounded font-bold ${
+                                    isBull
+                                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                      : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                  }`}
+                                >
+                                  {isBull ? 'Near Sup' : 'Near Res'}
+                                </span>
+                              )}
+                              <span className={isBull && oi.nearSupport ? 'text-emerald-300 font-semibold' : ''}>
+                                Sup ₹{fmtInrCompact(oi.supportStrike)}
+                              </span>
+                              <span className="text-slate-600">·</span>
+                              <span className={!isBull && oi.nearResistance ? 'text-rose-300 font-semibold' : ''}>
+                                Res ₹{fmtInrCompact(oi.resistanceStrike)}
+                              </span>
+                              <span className="text-slate-600">·</span>
+                              <span className="text-amber-300/90">
+                                MP ₹{fmtInrCompact(oi.maxPainStrike)}
+                              </span>
+                              <span className="text-slate-600">·</span>
+                              <span className="text-sky-300/90">PCR {oi.pcr.toFixed(2)}</span>
+                              <span className="text-slate-600">·</span>
+                              <span>EM ±{oi.expectedMovePct.toFixed(1)}%</span>
+                            </div>
+                          );
+                        })()}
                     </td>
 
                     <td className="px-3 py-2.5 whitespace-nowrap font-mono-num">
@@ -1052,7 +1319,7 @@ export function LiveAlertsBoard({
                     payload.source !== 'laya'
                       ? ` · ${payload.provenRuleCount ?? 0} proven rules`
                       : ''
-                  } · Updated ${new Date(payload.updatedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })} IST`
+                  } · Last updated: ${formatIstDateTime(payload.updatedAt)}`
                 : 'Ready to scan'}
             </span>
             {isScanningActive && (
@@ -1060,8 +1327,8 @@ export function LiveAlertsBoard({
                 <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
                 <span>
                   {activeScanProgress && activeScanProgress.total > 0
-                    ? `Updating in background: ${activeScanProgress.processed} / ${activeScanProgress.total} symbols...`
-                    : 'Updating in background...'}
+                    ? `Background scan: ${activeScanProgress.processed} / ${activeScanProgress.total} symbols...`
+                    : 'Refreshing in background...'}
                 </span>
               </span>
             )}
@@ -1196,6 +1463,16 @@ export function LiveAlertsBoard({
           {error}
         </div>
       )}
+
+      {/* Upstox-Only OI Support / Resistance Proximity Alert Carousel */}
+      <OiProximityCarousel
+        activeProvider={effectiveProvider}
+        items={oiCarouselItems}
+        loading={oiLoading}
+        hydratedCount={oiHydratedCount}
+        totalCandidateSymbols={oiTotalSymbols}
+        onOpenChart={onOpenChart}
+      />
 
       {/* Side-by-Side Bull & Bear Alert Boards */}
       <div
