@@ -344,7 +344,7 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
       const auditPromise =
         !force && auditCache[auditKey]
           ? Promise.resolve(auditCache[auditKey])
-          : fetchSwingAudit(wl, activeSetup, false);
+          : fetchSwingAudit(wl, activeSetup, force);
 
       const { done } = await liveCall;
       if (mountedRef.current) setLoading(false);
@@ -682,7 +682,7 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
                       <td className="px-3 py-2.5 font-mono-num">
                         {a.mtfStack.length > 0 && (
                           <div className="mb-1">
-                            <MtfStackStrip stack={a.mtfStack} />
+                            <MtfStackStrip stack={a.mtfStack} showMonthly />
                           </div>
                         )}
                         <div className="text-slate-200 whitespace-nowrap">
@@ -787,7 +787,7 @@ export function SwingTradesBoard({ onOpenChart }: SwingTradesBoardProps) {
               {setupType === 'PULLBACK'
                 ? 'Tracking trend-aligned 1W/1D Swing Pullbacks (cooled 1D/1H dips turning in direction of non-exhausted 1W tide) weighted by 50/200-SMA structure, Vol ≥ 1.25×, and 20D RS vs NIFTY 50.'
                 : setupType === 'REVERSAL'
-                  ? 'Tracking deeply oversold/overbought 1D Swing Reversals turning freshly (1–4b) against narrowing 1W extremes with hard exhaustion guards and 1.5×/3.0× ATR (2.0R) swing levels.'
+                  ? 'Tracking macro-weighted Swing Reversals dominated by Weekly (1W) & Monthly (1M) trends plus 200-SMA structure, strictly filtering out 1D-only counter-trend bounces with hard exhaustion guards and 2.0R ATR levels.'
                   : 'Tracking both Swing Pullbacks and Swing Reversals across 1D, 1W, and 1H with exact Recommendation Dates (Day 1–4), 50/200-SMA structure, Volume Ratio, 20D RS vs NIFTY 50, and 2.0R ATR levels.'}
             </div>
           </div>

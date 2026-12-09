@@ -25,6 +25,7 @@ import {
   computeReturnPct,
   computeSma,
   computeVolumeRatio,
+  deriveMonthlyFromCandles,
   evaluateSwingSetupOnSnapshots,
 } from './swingAlertEngine.ts';
 
@@ -310,6 +311,12 @@ async function computeSwingAlertsAudit(params: {
           if (monthly.length < 36 && !params.isUpstox) {
             await fetchAndPersistCandles(sym, '1M', false).catch(() => null);
             monthly = readCandles(sym, '1M');
+          }
+          if (monthly.length < 36) {
+            const fromW = deriveMonthlyFromCandles(weekly);
+            const fromD = deriveMonthlyFromCandles(daily);
+            const derivedM = fromW.length >= fromD.length ? fromW : fromD;
+            if (derivedM.length > monthly.length) monthly = derivedM;
           }
           const built = buildSymbolSwingSeries(sym, daily, weekly, monthly);
           if (built) seriesList.push(built);

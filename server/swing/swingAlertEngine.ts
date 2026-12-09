@@ -19,7 +19,11 @@ import {
   getActiveDataProvider,
   getProviderStoredCandles,
 } from '../brokers/brokerManager.ts';
-import { ensureAllNseSymbols, getWatchlistSymbols } from '../brokers/nseSession.ts';
+import {
+  ensureAllNseSymbols,
+  getBucketStartTime,
+  getWatchlistSymbols,
+} from '../brokers/nseSession.ts';
 import type { UpstoxFullMarketQuote } from '../brokers/upstoxAdapter.ts';
 import {
   CausalHtfTracker,
@@ -141,16 +145,49 @@ export function computeSwingAtrRiskLevels(
   };
 }
 
-function isSpreadNarrowing(snap: OscSnapshot): boolean {
-  const tsiNarrow =
-    Number.isFinite(snap.tsiSpread) &&
-    Number.isFinite(snap.prevTsiSpread1) &&
-    Math.abs(snap.tsiSpread) < Math.abs(snap.prevTsiSpread1);
-  const wtNarrow =
+function isWtSpreadNarrowing(snap: OscSnapshot): boolean {
+  return (
     Number.isFinite(snap.wtSpread) &&
     Number.isFinite(snap.prevWtSpread1) &&
-    Math.abs(snap.wtSpread) < Math.abs(snap.prevWtSpread1);
-  return tsiNarrow || wtNarrow;
+    Math.abs(snap.wtSpread) < Math.abs(snap.prevWtSpread1)
+  );
+}
+
+function isTsiSpreadNarrowing(snap: OscSnapshot): boolean {
+  return (
+    Number.isFinite(snap.tsiSpread) &&
+    Number.isFinite(snap.prevTsiSpread1) &&
+    Math.abs(snap.tsiSpread) < Math.abs(snap.prevTsiSpread1)
+  );
+}
+
+function isSpreadNarrowing(snap: OscSnapshot): boolean {
+  return isTsiSpreadNarrowing(snap) || isWtSpreadNarrowing(snap);
+}
+
+export function deriveMonthlyFromCandles(candles: Candle[]): Candle[] {
+  if (candles.length === 0) return [];
+  const buckets = new Map<number, Candle>();
+  for (const c of candles) {
+    const t = getBucketStartTime(c.time, '1M');
+    const existing = buckets.get(t);
+    if (!existing) {
+      buckets.set(t, {
+        time: t,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume,
+      });
+    } else {
+      if (c.high > existing.high) existing.high = c.high;
+      if (c.low < existing.low) existing.low = c.low;
+      existing.close = c.close;
+      existing.volume += c.volume;
+    }
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
 }
 
 function buildMtfSlot(tf: CandleTf, snap: OscSnapshot | null | undefined): MtfTfSlot {
@@ -460,7 +497,12 @@ export function evaluateSwingSetupOnSnapshots(input: SwingEvalInput): {
     return { ok: false, triggerBarsAgo: 0, summary: '' };
   };
 
-  const checkBullReversal = (): { ok: boolean; triggerBarsAgo: number; summary: string } => {
+  const checkBullReversal = (): {
+    ok: boolean;
+    triggerBarsAgo: number;
+    summary: string;
+    tier: 'A' | 'B' | null;
+  } => {
     // Hard exhaustion block for Bullish Swing Reversal
     if (
       snap1D.wt1 > 25 ||
@@ -471,7 +513,7 @@ export function evaluateSwingSetupOnSnapshots(input: SwingEvalInput): {
       if (snapCtf.wtRegime === 'BULL' && snapCtf.wtBars <= 4) {
         blockedByExhaustion = true;
       }
-      return { ok: false, triggerBarsAgo: 0, summary: '' };
+      return { ok: false, triggerBarsAgo: 0, summary: '', tier: null };
     }
 
     const deeplyOversold =
@@ -481,26 +523,80 @@ export function evaluateSwingSetupOnSnapshots(input: SwingEvalInput): {
     const wtFresh = snapCtf.wtRegime === 'BULL' && snapCtf.wtBars >= 1 && snapCtf.wtBars <= 4;
     const tsiFresh = snapCtf.tsiRegime === 'BULL' && snapCtf.tsiBars >= 1 && snapCtf.tsiBars <= 4;
     if (!deeplyOversold || (!wtFresh && !tsiFresh)) {
-      return { ok: false, triggerBarsAgo: 0, summary: '' };
+      return { ok: false, triggerBarsAgo: 0, summary: '', tier: null };
     }
 
-    const weeklySupport =
-      (snap1W.wt1 < -15 &&
-        (isSpreadNarrowing(snap1W) || snap1W.wtSlope === 'RISING' || snap1W.tsiSlope === 'RISING')) ||
-      ((snap1W.wtRegime === 'BULL' || snap1W.tsiRegime === 'BULL') && snap1W.wt1 <= 25);
+    // Strict 1W + 1M Macro Support (Tier A or Tier B)
+    const w1TsiImprovingUp =
+      snap1W.tsiRegime === 'BULL' ||
+      isTsiSpreadNarrowing(snap1W) ||
+      snap1W.tsiSlope === 'RISING';
 
-    if (!weeklySupport) return { ok: false, triggerBarsAgo: 0, summary: '' };
+    // Tier A: Macro-Confirmed Reversal (Strongest)
+    const tierA =
+      (snap1W.tsiRegime === 'BULL' && snap1W.scaledTsi <= 25) ||
+      (snap1W.wtRegime === 'BULL' &&
+        snap1W.wtBars >= 1 &&
+        snap1W.wtBars <= 6 &&
+        snap1W.wt1 <= 20 &&
+        w1TsiImprovingUp);
+
+    // Tier B: Deep Weekly Bottom Inflection (Strictly Gated)
+    const w1WtBothNarrowingUp =
+      snap1W.wtRegime === 'BULL'
+        ? snap1W.wtSlope === 'RISING'
+        : isWtSpreadNarrowing(snap1W);
+    const w1TsiBothNarrowingUp =
+      snap1W.tsiRegime === 'BULL'
+        ? snap1W.tsiSlope === 'RISING'
+        : isTsiSpreadNarrowing(snap1W);
+    const d1DualBull =
+      snap1D.wtRegime === 'BULL' &&
+      snap1D.wtBars >= 1 &&
+      snap1D.wtBars <= 4 &&
+      (snap1D.tsiRegime === 'BULL' ||
+        isTsiSpreadNarrowing(snap1D) ||
+        snap1D.tsiSlope === 'RISING');
+    const monthlyNotStronglyBear =
+      !has1M ||
+      !snap1M ||
+      !(snap1M.tsiRegime === 'BEAR' && !isSpreadNarrowing(snap1M) && snap1M.wt1 > -25);
+
+    const tierB =
+      !tierA &&
+      snap1W.wt1 <= -25 &&
+      snap1W.scaledTsi <= -20 &&
+      w1WtBothNarrowingUp &&
+      w1TsiBothNarrowingUp &&
+      d1DualBull &&
+      monthlyNotStronglyBear;
+
+    if (!tierA && !tierB) {
+      return { ok: false, triggerBarsAgo: 0, summary: '', tier: null };
+    }
+
     const barsAgo = wtFresh ? snapCtf.wtBars - 1 : snapCtf.tsiBars - 1;
+    const macroTag = tierA
+      ? snap1W.wtRegime === 'BULL' && snap1W.tsiRegime === 'BULL'
+        ? '1W WT+TSI Bull'
+        : snap1W.tsiRegime === 'BULL'
+          ? '1W TSI Bull'
+          : '1W fresh WT Bull'
+      : '1W Deep-OS inflection';
     return {
       ok: true,
       triggerBarsAgo: barsAgo,
-      summary: `Deep oversold ${tf === '60m' ? '1H' : tf} ${wtFresh ? 'WT' : 'TSI'} reversal · 1W ${
-        snap1W.wt1 < -15 ? 'narrowing OS' : 'early Bull'
-      }`,
+      tier: tierA ? 'A' : 'B',
+      summary: `Deep oversold ${tf === '60m' ? '1H' : tf} ${wtFresh ? 'WT' : 'TSI'} reversal · ${macroTag}`,
     };
   };
 
-  const checkBearReversal = (): { ok: boolean; triggerBarsAgo: number; summary: string } => {
+  const checkBearReversal = (): {
+    ok: boolean;
+    triggerBarsAgo: number;
+    summary: string;
+    tier: 'A' | 'B' | null;
+  } => {
     // Hard exhaustion block for Bearish Swing Reversal
     if (
       snap1D.wt1 < -25 ||
@@ -511,7 +607,7 @@ export function evaluateSwingSetupOnSnapshots(input: SwingEvalInput): {
       if (snapCtf.wtRegime === 'BEAR' && snapCtf.wtBars <= 4) {
         blockedByExhaustion = true;
       }
-      return { ok: false, triggerBarsAgo: 0, summary: '' };
+      return { ok: false, triggerBarsAgo: 0, summary: '', tier: null };
     }
 
     const deeplyOverbought =
@@ -521,22 +617,71 @@ export function evaluateSwingSetupOnSnapshots(input: SwingEvalInput): {
     const wtFresh = snapCtf.wtRegime === 'BEAR' && snapCtf.wtBars >= 1 && snapCtf.wtBars <= 4;
     const tsiFresh = snapCtf.tsiRegime === 'BEAR' && snapCtf.tsiBars >= 1 && snapCtf.tsiBars <= 4;
     if (!deeplyOverbought || (!wtFresh && !tsiFresh)) {
-      return { ok: false, triggerBarsAgo: 0, summary: '' };
+      return { ok: false, triggerBarsAgo: 0, summary: '', tier: null };
     }
 
-    const weeklyResistance =
-      (snap1W.wt1 > 15 &&
-        (isSpreadNarrowing(snap1W) || snap1W.wtSlope === 'FALLING' || snap1W.tsiSlope === 'FALLING')) ||
-      ((snap1W.wtRegime === 'BEAR' || snap1W.tsiRegime === 'BEAR') && snap1W.wt1 >= -25);
+    // Strict 1W + 1M Macro Resistance (Tier A or Tier B)
+    const w1TsiImprovingDown =
+      snap1W.tsiRegime === 'BEAR' ||
+      isTsiSpreadNarrowing(snap1W) ||
+      snap1W.tsiSlope === 'FALLING';
 
-    if (!weeklyResistance) return { ok: false, triggerBarsAgo: 0, summary: '' };
+    // Tier A: Macro-Confirmed Bearish Reversal (Strongest)
+    const tierA =
+      (snap1W.tsiRegime === 'BEAR' && snap1W.scaledTsi >= -25) ||
+      (snap1W.wtRegime === 'BEAR' &&
+        snap1W.wtBars >= 1 &&
+        snap1W.wtBars <= 6 &&
+        snap1W.wt1 >= -20 &&
+        w1TsiImprovingDown);
+
+    // Tier B: Deep Weekly Top Inflection (Strictly Gated)
+    const w1WtBothNarrowingDown =
+      snap1W.wtRegime === 'BEAR'
+        ? snap1W.wtSlope === 'FALLING'
+        : isWtSpreadNarrowing(snap1W);
+    const w1TsiBothNarrowingDown =
+      snap1W.tsiRegime === 'BEAR'
+        ? snap1W.tsiSlope === 'FALLING'
+        : isTsiSpreadNarrowing(snap1W);
+    const d1DualBear =
+      snap1D.wtRegime === 'BEAR' &&
+      snap1D.wtBars >= 1 &&
+      snap1D.wtBars <= 4 &&
+      (snap1D.tsiRegime === 'BEAR' ||
+        isTsiSpreadNarrowing(snap1D) ||
+        snap1D.tsiSlope === 'FALLING');
+    const monthlyNotStronglyBull =
+      !has1M ||
+      !snap1M ||
+      !(snap1M.tsiRegime === 'BULL' && !isSpreadNarrowing(snap1M) && snap1M.wt1 < 25);
+
+    const tierB =
+      !tierA &&
+      snap1W.wt1 >= 25 &&
+      snap1W.scaledTsi >= 20 &&
+      w1WtBothNarrowingDown &&
+      w1TsiBothNarrowingDown &&
+      d1DualBear &&
+      monthlyNotStronglyBull;
+
+    if (!tierA && !tierB) {
+      return { ok: false, triggerBarsAgo: 0, summary: '', tier: null };
+    }
+
     const barsAgo = wtFresh ? snapCtf.wtBars - 1 : snapCtf.tsiBars - 1;
+    const macroTag = tierA
+      ? snap1W.wtRegime === 'BEAR' && snap1W.tsiRegime === 'BEAR'
+        ? '1W WT+TSI Bear'
+        : snap1W.tsiRegime === 'BEAR'
+          ? '1W TSI Bear'
+          : '1W fresh WT Bear'
+      : '1W Deep-OB inflection';
     return {
       ok: true,
       triggerBarsAgo: barsAgo,
-      summary: `Deep overbought ${tf === '60m' ? '1H' : tf} ${wtFresh ? 'WT' : 'TSI'} roll · 1W ${
-        snap1W.wt1 > 15 ? 'narrowing OB' : 'early Bear'
-      }`,
+      tier: tierA ? 'A' : 'B',
+      summary: `Deep overbought ${tf === '60m' ? '1H' : tf} ${wtFresh ? 'WT' : 'TSI'} roll · ${macroTag}`,
     };
   };
 
@@ -545,14 +690,19 @@ export function evaluateSwingSetupOnSnapshots(input: SwingEvalInput): {
   let setupType: SwingSetupType | null = null;
   let triggerBarsAgo = 0;
   let setupSummary = '';
+  let reversalTier: 'A' | 'B' | null = null;
 
   const allowPullback = setupFilter === 'ALL' || setupFilter === 'PULLBACK';
   const allowReversal = setupFilter === 'ALL' || setupFilter === 'REVERSAL';
 
   const bullPb = allowPullback ? checkBullPullback() : { ok: false, triggerBarsAgo: 0, summary: '' };
   const bearPb = allowPullback ? checkBearPullback() : { ok: false, triggerBarsAgo: 0, summary: '' };
-  const bullRev = allowReversal ? checkBullReversal() : { ok: false, triggerBarsAgo: 0, summary: '' };
-  const bearRev = allowReversal ? checkBearReversal() : { ok: false, triggerBarsAgo: 0, summary: '' };
+  const bullRev = allowReversal
+    ? checkBullReversal()
+    : { ok: false, triggerBarsAgo: 0, summary: '', tier: null };
+  const bearRev = allowReversal
+    ? checkBearReversal()
+    : { ok: false, triggerBarsAgo: 0, summary: '', tier: null };
 
   if (bullPb.ok) {
     direction = 'BULL';
@@ -569,11 +719,13 @@ export function evaluateSwingSetupOnSnapshots(input: SwingEvalInput): {
     setupType = 'REVERSAL';
     triggerBarsAgo = bullRev.triggerBarsAgo;
     setupSummary = bullRev.summary;
+    reversalTier = bullRev.tier;
   } else if (bearRev.ok) {
     direction = 'BEAR';
     setupType = 'REVERSAL';
     triggerBarsAgo = bearRev.triggerBarsAgo;
     setupSummary = bearRev.summary;
+    reversalTier = bearRev.tier;
   }
 
   if (!direction || !setupType) {
@@ -583,81 +735,179 @@ export function evaluateSwingSetupOnSnapshots(input: SwingEvalInput): {
   const isBull = direction === 'BULL';
 
   // Compute Cascading Macro-to-Entry MTF Score (0-100)
-  let mtfScore = 36;
-  if (snap1W.wtRegime === direction) mtfScore += 18;
-  else if (isSpreadNarrowing(snap1W)) mtfScore += 10;
-  if (snap1W.tsiRegime === direction) mtfScore += 14;
-  if (snap1D.wtRegime === direction) mtfScore += 12;
-  if (snap1D.tsiRegime === direction) mtfScore += 10;
-  if (snap1H && snap1H.wtRegime === direction) mtfScore += 6;
-  if (has1M && snap1M) {
-    if (snap1M.tsiRegime === direction || snap1M.wtRegime === direction) mtfScore += 8;
-    else if (isSpreadNarrowing(snap1M)) mtfScore += 4;
+  let mtfScore: number;
+  if (setupType === 'REVERSAL') {
+    // Macro-dominant MTF Score: boosted 1W (+24 WT, +20 TSI) and 1M (+12)
+    mtfScore = 20;
+    if (snap1W.wtRegime === direction) mtfScore += 24;
+    else if (isWtSpreadNarrowing(snap1W)) mtfScore += 8;
+    if (snap1W.tsiRegime === direction) mtfScore += 20;
+    else if (isTsiSpreadNarrowing(snap1W)) mtfScore += 6;
+    if (has1M && snap1M) {
+      if (snap1M.tsiRegime === direction || snap1M.wtRegime === direction) mtfScore += 12;
+      else if (isSpreadNarrowing(snap1M)) mtfScore += 5;
+      else mtfScore -= 6;
+    }
+    if (snap1D.wtRegime === direction) mtfScore += 10;
+    if (snap1D.tsiRegime === direction) mtfScore += 8;
+    if (snap1H && snap1H.wtRegime === direction) mtfScore += 5;
+    mtfScore = Math.round(clamp(mtfScore, 15, 99));
+  } else {
+    mtfScore = 36;
+    if (snap1W.wtRegime === direction) mtfScore += 18;
+    else if (isSpreadNarrowing(snap1W)) mtfScore += 10;
+    if (snap1W.tsiRegime === direction) mtfScore += 14;
+    if (snap1D.wtRegime === direction) mtfScore += 12;
+    if (snap1D.tsiRegime === direction) mtfScore += 10;
+    if (snap1H && snap1H.wtRegime === direction) mtfScore += 6;
+    if (has1M && snap1M) {
+      if (snap1M.tsiRegime === direction || snap1M.wtRegime === direction) mtfScore += 8;
+      else if (isSpreadNarrowing(snap1M)) mtfScore += 4;
+    }
+    mtfScore = Math.round(clamp(mtfScore, 15, 99));
   }
-  mtfScore = Math.round(clamp(mtfScore, 15, 99));
 
   // Compute Composite Swing Score (0-100)
-  let score = 42;
+  let score: number;
 
-  // 1. Trigger freshness (Day 1 highest conviction, smooth decay up to Day 4)
-  if (triggerBarsAgo === 0) score += 16;
-  else if (triggerBarsAgo === 1) score += 12;
-  else if (triggerBarsAgo === 2) score += 8;
-  else score += 4;
+  if (setupType === 'REVERSAL') {
+    // Macro-Weighted SWING REVERSAL Scoring (~58% Macro: 1W 36 + 1M 14 + 200-SMA 8; 1D Entry 24; Vol/1H/RS 18)
+    score = 0;
 
-  // 2. Oscillator zone depth / sweet-spot room to run
-  const crossLvl = Number.isFinite(snapCtf.wt1AtCross) ? snapCtf.wt1AtCross : snapCtf.wt1;
-  if (isBull) {
-    if (crossLvl <= -40) score += 14;
-    else if (crossLvl <= -25) score += 11;
-    else if (crossLvl <= -5) score += 7;
-    else score += 3;
-  } else {
-    if (crossLvl >= 40) score += 14;
-    else if (crossLvl >= 25) score += 11;
-    else if (crossLvl >= 5) score += 7;
-    else score += 3;
-  }
-
-  // 3. MTF Alignment weight
-  score += Math.round((mtfScore - 50) * 0.25);
-
-  // 4. Dual CTF WT + TSI confluence
-  if (snapCtf.wtRegime === direction && snapCtf.tsiRegime === direction) {
-    score += 6;
-  }
-
-  // 5. 50-SMA & 200-SMA Trend Structure Bonus (strongest for Swing Pullbacks)
-  if (aboveSma200 !== undefined) {
-    const aligned200 = isBull ? aboveSma200 : !aboveSma200;
-    if (setupType === 'PULLBACK') {
-      score += aligned200 ? 8 : -4;
+    // 1A. 1W Macro Alignment (36 pts max)
+    const w1WtAligned = snap1W.wtRegime === direction;
+    const w1TsiAligned = snap1W.tsiRegime === direction;
+    if (w1WtAligned && w1TsiAligned) {
+      score += Math.abs(snap1W.wt1) <= 20 ? 36 : 30;
+    } else if (
+      w1TsiAligned ||
+      (w1WtAligned && snap1W.wtBars >= 1 && snap1W.wtBars <= 4)
+    ) {
+      score += 24;
+    } else if (reversalTier === 'A' && w1WtAligned) {
+      score += 20;
     } else {
-      score += aligned200 ? 4 : 0;
+      // Tier B (1W uncrossed deep-OS/OB narrowing inflection — capped low)
+      score += 10;
     }
-  }
-  if (aboveSma50 !== undefined) {
-    const aligned50 = isBull ? aboveSma50 : !aboveSma50;
-    if (setupType === 'PULLBACK' && aligned50) score += 4;
-  }
 
-  // 6. Relative Swing Volume Surge (volRatio >= 1.25x)
-  if (volRatio != null && Number.isFinite(volRatio)) {
-    if (volRatio >= 1.8) score += 7;
-    else if (volRatio >= 1.25) score += 5;
-    else if (volRatio < 0.5) score -= 4;
-  }
+    // 1B. 1M Monthly Macro Tide (14 pts max / -12 penalty)
+    if (has1M && snap1M) {
+      const m1TsiAligned = snap1M.tsiRegime === direction;
+      const m1WtAligned = snap1M.wtRegime === direction;
+      if (m1TsiAligned && m1WtAligned) {
+        score += 14;
+      } else if (m1TsiAligned || m1WtAligned) {
+        score += 10;
+      } else {
+        const m1DeepExtreme = isBull ? snap1M.wt1 <= -20 : snap1M.wt1 >= 20;
+        const m1Narrowing = isSpreadNarrowing(snap1M);
+        if (m1DeepExtreme && m1Narrowing) {
+          score += 6;
+        } else if (!m1Narrowing) {
+          score -= 12;
+        }
+      }
+    }
 
-  // 7. 20-Day Relative Strength vs NIFTY 50 (conviction bonus for Swing Pullbacks)
-  if (rs20dPct != null && Number.isFinite(rs20dPct)) {
-    const alignedRs = isBull ? rs20dPct : -rs20dPct;
-    if (setupType === 'PULLBACK') {
+    // 1C. 200-SMA Long-Term Structure (+8 / -8 penalty)
+    if (aboveSma200 !== undefined) {
+      const aligned200 = isBull ? aboveSma200 : !aboveSma200;
+      score += aligned200 ? 8 : -8;
+    }
+
+    // 2. Daily (1D) Entry Quality (24 pts max)
+    // Freshness (10 pts max)
+    if (triggerBarsAgo === 0) score += 10;
+    else if (triggerBarsAgo === 1) score += 7;
+    else if (triggerBarsAgo === 2) score += 4;
+    else score += 2;
+
+    // Deep OS/OB zone (8 pts max)
+    const crossLvl = Number.isFinite(snapCtf.wt1AtCross) ? snapCtf.wt1AtCross : snapCtf.wt1;
+    const extremeDepth = Math.max(
+      isBull ? -crossLvl : crossLvl,
+      isBull ? -snapCtf.wt1 : snapCtf.wt1
+    );
+    if (extremeDepth >= 35) score += 8;
+    else if (extremeDepth >= 25) score += 5;
+    else score += 2;
+
+    // Dual 1D WT + 1D TSI aligned (6 pts max)
+    if (snap1D.wtRegime === direction && snap1D.tsiRegime === direction) {
+      score += 6;
+    }
+
+    // 3. Volume, 1H & Relative Strength Confirmation (18 pts max)
+    if (volRatio != null && Number.isFinite(volRatio)) {
+      if (volRatio >= 1.8) score += 8;
+      else if (volRatio >= 1.25) score += 5;
+      else if (volRatio < 0.5) score -= 5;
+    }
+    if (snap1H && snap1H.wtRegime === direction) {
+      score += 5;
+    }
+    if (rs20dPct != null && Number.isFinite(rs20dPct)) {
+      const alignedRs = isBull ? rs20dPct : -rs20dPct;
+      if (alignedRs >= 2) score += 5;
+      else if (alignedRs > 0) score += 3;
+    }
+  } else {
+    // SWING PULLBACK Scoring (100% preserved)
+    score = 42;
+
+    // 1. Trigger freshness (Day 1 highest conviction, smooth decay up to Day 4)
+    if (triggerBarsAgo === 0) score += 16;
+    else if (triggerBarsAgo === 1) score += 12;
+    else if (triggerBarsAgo === 2) score += 8;
+    else score += 4;
+
+    // 2. Oscillator zone depth / sweet-spot room to run
+    const crossLvl = Number.isFinite(snapCtf.wt1AtCross) ? snapCtf.wt1AtCross : snapCtf.wt1;
+    if (isBull) {
+      if (crossLvl <= -40) score += 14;
+      else if (crossLvl <= -25) score += 11;
+      else if (crossLvl <= -5) score += 7;
+      else score += 3;
+    } else {
+      if (crossLvl >= 40) score += 14;
+      else if (crossLvl >= 25) score += 11;
+      else if (crossLvl >= 5) score += 7;
+      else score += 3;
+    }
+
+    // 3. MTF Alignment weight
+    score += Math.round((mtfScore - 50) * 0.25);
+
+    // 4. Dual CTF WT + TSI confluence
+    if (snapCtf.wtRegime === direction && snapCtf.tsiRegime === direction) {
+      score += 6;
+    }
+
+    // 5. 50-SMA & 200-SMA Trend Structure Bonus
+    if (aboveSma200 !== undefined) {
+      const aligned200 = isBull ? aboveSma200 : !aboveSma200;
+      score += aligned200 ? 8 : -4;
+    }
+    if (aboveSma50 !== undefined) {
+      const aligned50 = isBull ? aboveSma50 : !aboveSma50;
+      if (aligned50) score += 4;
+    }
+
+    // 6. Relative Swing Volume Surge (volRatio >= 1.25x)
+    if (volRatio != null && Number.isFinite(volRatio)) {
+      if (volRatio >= 1.8) score += 7;
+      else if (volRatio >= 1.25) score += 5;
+      else if (volRatio < 0.5) score -= 4;
+    }
+
+    // 7. 20-Day Relative Strength vs NIFTY 50
+    if (rs20dPct != null && Number.isFinite(rs20dPct)) {
+      const alignedRs = isBull ? rs20dPct : -rs20dPct;
       if (alignedRs >= 4) score += 7;
       else if (alignedRs >= 1.5) score += 5;
       else if (alignedRs > 0) score += 2;
       else if (alignedRs < -4) score -= 4;
-    } else if (alignedRs >= 2) {
-      score += 3;
     }
   }
 
@@ -1127,7 +1377,13 @@ async function executeSwingScan(params: {
         const c1D = candlesByTf['1D'] ?? [];
         const c1W = candlesByTf['1W'] ?? [];
         const c1H = candlesByTf['60m'] ?? [];
-        const c1M = candlesByTf['1M'] ?? [];
+        let c1M = candlesByTf['1M'] ?? [];
+        if (c1M.length < 36) {
+          const fromW = deriveMonthlyFromCandles(c1W);
+          const fromD = deriveMonthlyFromCandles(c1D);
+          const derivedM = fromW.length >= fromD.length ? fromW : fromD;
+          if (derivedM.length > c1M.length) c1M = derivedM;
+        }
 
         if (c1D.length < 60 || c1W.length < 30) continue;
 
@@ -1136,7 +1392,9 @@ async function executeSwingScan(params: {
         if (!snap1D || !snap1W) continue;
 
         const has1M = c1M.length >= 36;
-        const snap1M = has1M ? computeCausalLastSnapshot(c1D, '1M', c1M) : null;
+        const snap1M = has1M
+          ? (computeCausalLastSnapshot(c1D, '1M', c1M) ?? computeLastSnapshot(c1M))
+          : null;
         const snap1H = c1H.length >= 45 ? computeLastSnapshot(c1H) : null;
 
         const quote = isUpstoxMode ? quoteMap?.get(sym) : undefined;
@@ -1159,6 +1417,7 @@ async function executeSwingScan(params: {
         const latest1DDateKey = getIstDateStr(c1D[c1D.length - 1].time);
 
         const mtfStack: MtfTfSlot[] = [
+          ...(has1M && snap1M ? [buildMtfSlot('1M', snap1M)] : []),
           buildMtfSlot('1W', snap1W),
           buildMtfSlot('1D', snap1D),
           ...(snap1H ? [buildMtfSlot('60m', snap1H)] : []),

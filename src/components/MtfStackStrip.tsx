@@ -2,6 +2,7 @@ import type { CandleTf, MtfTfSlot } from '../types/lab';
 
 interface MtfStackStripProps {
   stack?: MtfTfSlot[];
+  showMonthly?: boolean;
 }
 
 function fmtTf(tf: CandleTf): string {
@@ -12,9 +13,9 @@ function fmtSigned(n: number): string {
   return `${n > 0 ? '+' : ''}${n.toFixed(1)}`;
 }
 
-export function MtfStackStrip({ stack }: MtfStackStripProps) {
+export function MtfStackStrip({ stack, showMonthly = false }: MtfStackStripProps) {
   if (!stack || stack.length === 0) return null;
-  const visible = stack.filter((s) => s.available && s.tf !== '1M');
+  const visible = stack.filter((s) => s.available && (showMonthly || s.tf !== '1M'));
   if (visible.length === 0) return null;
 
   return (
