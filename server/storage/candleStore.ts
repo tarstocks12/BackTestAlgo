@@ -204,6 +204,9 @@ export function getCandleDb(): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS idx_intraday_top3_alerts_dir_tf_time
       ON intraday_top3_alerts(direction, timeframe, bar_time DESC, score DESC, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_intraday_top3_alerts_sym_tf_dir_time
+      ON intraday_top3_alerts(symbol, timeframe, direction, bar_time DESC, score DESC, created_at DESC);
   `);
 
   // Clear stale v1 (Pine-label/SMC) backtest runs while preserving all stored OHLCV candles!
@@ -224,6 +227,9 @@ export function getCandleDb(): DatabaseSync {
     DELETE FROM htf_backtest_runs WHERE timeframe IN ('15m', '1M');
     DELETE FROM htf_setup_blueprints WHERE timeframe IN ('15m', '1M');
   `);
+
+  // Prune pre-existing duplicates beyond latest 2 per (symbol, timeframe, direction)
+  pruneIntradayTop3AlertsPerSymbolTf(db);
 
   dbInstance = db;
   return db;
@@ -1150,6 +1156,29 @@ export function getPersistedIntradayBlueprints(
   return { runId, blueprints };
 }
 
+export function pruneIntradayTop3AlertsPerSymbolTf(db: DatabaseSync = getCandleDb()): number {
+  const info = db
+    .prepare(
+      `
+      DELETE FROM intraday_top3_alerts
+      WHERE id IN (
+        SELECT id FROM (
+          SELECT
+            id,
+            ROW_NUMBER() OVER (
+              PARTITION BY symbol, timeframe, direction
+              ORDER BY bar_time DESC, score DESC, created_at DESC
+            ) AS rn
+          FROM intraday_top3_alerts
+        )
+        WHERE rn > 2
+      )
+    `
+    )
+    .run();
+  return Number(info.changes ?? 0);
+}
+
 export function saveIntradayTop3Alerts(alerts: IntradayTop3Alert[]): number {
   if (!alerts.length) return 0;
   const db = getCandleDb();
@@ -1185,6 +1214,7 @@ export function saveIntradayTop3Alerts(alerts: IntradayTop3Alert[]): number {
     db.exec('ROLLBACK');
     throw err;
   }
+  pruneIntradayTop3AlertsPerSymbolTf(db);
   return inserted;
 }
 
@@ -1218,26 +1248,55 @@ export function getRecentIntradayTop3Alerts(
     const rows = provider
       ? (db
           .prepare(
-            `SELECT payload_json FROM intraday_top3_alerts
-             WHERE direction = ? AND timeframe = ? AND provider = ?
+            `SELECT payload_json FROM (
+               SELECT
+                 payload_json,
+                 bar_time,
+                 score,
+                 created_at,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY symbol, timeframe, direction
+                   ORDER BY bar_time DESC, score DESC, created_at DESC
+                 ) AS rn
+               FROM intraday_top3_alerts
+               WHERE direction = ? AND timeframe = ? AND provider = ?
+             )
+             WHERE rn <= 2
              ORDER BY bar_time DESC, score DESC, created_at DESC
              LIMIT ?`
           )
           .all(dir, tf, provider, fetchLimit) as { payload_json: string }[])
       : (db
           .prepare(
-            `SELECT payload_json FROM intraday_top3_alerts
-             WHERE direction = ? AND timeframe = ?
+            `SELECT payload_json FROM (
+               SELECT
+                 payload_json,
+                 bar_time,
+                 score,
+                 created_at,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY symbol, timeframe, direction
+                   ORDER BY bar_time DESC, score DESC, created_at DESC
+                 ) AS rn
+               FROM intraday_top3_alerts
+               WHERE direction = ? AND timeframe = ?
+             )
+             WHERE rn <= 2
              ORDER BY bar_time DESC, score DESC, created_at DESC
              LIMIT ?`
           )
           .all(dir, tf, fetchLimit) as { payload_json: string }[]);
 
     const list: IntradayTop3Alert[] = [];
+    const seenPerSymTfDir = new Map<string, number>();
     for (const r of rows) {
       try {
         const parsed = JSON.parse(r.payload_json) as IntradayTop3Alert;
         if (parsed.direction !== dir || parsed.htfTsiRegime !== dir) continue;
+        const key = `${parsed.symbol}|${parsed.timeframe}|${parsed.direction}`;
+        const prevCount = seenPerSymTfDir.get(key) ?? 0;
+        if (prevCount >= 2) continue;
+        seenPerSymTfDir.set(key, prevCount + 1);
         list.push(parsed);
         if (list.length >= targetCount) break;
       } catch {
@@ -1305,12 +1364,37 @@ export function getRecentIntradayTop3Alerts(
   const countRows = (provider
     ? db
         .prepare(
-          `SELECT timeframe, direction, COUNT(*) as cnt FROM intraday_top3_alerts WHERE provider = ? GROUP BY timeframe, direction`
+          `SELECT timeframe, direction, COUNT(*) as cnt
+           FROM (
+             SELECT
+               timeframe,
+               direction,
+               ROW_NUMBER() OVER (
+                 PARTITION BY symbol, timeframe, direction
+                 ORDER BY bar_time DESC, score DESC, created_at DESC
+               ) AS rn
+             FROM intraday_top3_alerts
+             WHERE provider = ?
+           )
+           WHERE rn <= 2
+           GROUP BY timeframe, direction`
         )
         .all(provider)
     : db
         .prepare(
-          `SELECT timeframe, direction, COUNT(*) as cnt FROM intraday_top3_alerts GROUP BY timeframe, direction`
+          `SELECT timeframe, direction, COUNT(*) as cnt
+           FROM (
+             SELECT
+               timeframe,
+               direction,
+               ROW_NUMBER() OVER (
+                 PARTITION BY symbol, timeframe, direction
+                 ORDER BY bar_time DESC, score DESC, created_at DESC
+               ) AS rn
+             FROM intraday_top3_alerts
+           )
+           WHERE rn <= 2
+           GROUP BY timeframe, direction`
         )
         .all()) as Array<{ timeframe: string; direction: string; cnt: number }>;
 

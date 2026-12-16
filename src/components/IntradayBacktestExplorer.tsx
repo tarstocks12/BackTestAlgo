@@ -252,38 +252,55 @@ export function IntradayBacktestExplorer({
 
   const filteredTop3Alerts = useMemo(() => {
     const q = alertSymbolSearch.trim().toUpperCase();
-    return [...top3Alerts]
+    const newestFirst = [...top3Alerts]
       .filter((a) => {
         if (alertTfFilter !== 'ALL' && a.timeframe !== alertTfFilter) return false;
         if (q && !a.symbol.toUpperCase().includes(q)) return false;
         return true;
       })
-      .sort((a, b) => {
-        let cmp = 0;
-        switch (alertSortKey) {
-          case 'barTime':
-            cmp = a.barTime - b.barTime || a.blueprintScore - b.blueprintScore;
-            break;
-          case 'score':
-            cmp = a.blueprintScore - b.blueprintScore || a.signalScore - b.signalScore;
-            break;
-          case 'timeframe': {
-            const rank = (t: IntradayScanTf) => (t === '5m' ? 5 : t === '60m' ? 60 : 1440);
-            cmp = rank(a.timeframe) - rank(b.timeframe);
-            break;
-          }
-          case 'ctfWt1':
-            cmp = a.ctfWt1 - b.ctfWt1;
-            break;
-          case 'ctfTsi':
-            cmp = a.ctfTsi - b.ctfTsi;
-            break;
-          case 'htfWt1':
-            cmp = a.htfWt1 - b.htfWt1;
-            break;
+      .sort(
+        (a, b) =>
+          b.barTime - a.barTime ||
+          b.blueprintScore - a.blueprintScore ||
+          b.createdAt.localeCompare(a.createdAt)
+      );
+
+    const perSymTfDirCount = new Map<string, number>();
+    const capped: IntradayTop3Alert[] = [];
+    for (const a of newestFirst) {
+      const key = `${a.symbol}|${a.timeframe}|${a.direction}`;
+      const count = perSymTfDirCount.get(key) ?? 0;
+      if (count >= 2) continue;
+      perSymTfDirCount.set(key, count + 1);
+      capped.push(a);
+    }
+
+    return capped.sort((a, b) => {
+      let cmp = 0;
+      switch (alertSortKey) {
+        case 'barTime':
+          cmp = a.barTime - b.barTime || a.blueprintScore - b.blueprintScore;
+          break;
+        case 'score':
+          cmp = a.blueprintScore - b.blueprintScore || a.signalScore - b.signalScore;
+          break;
+        case 'timeframe': {
+          const rank = (t: IntradayScanTf) => (t === '5m' ? 5 : t === '60m' ? 60 : 1440);
+          cmp = rank(a.timeframe) - rank(b.timeframe);
+          break;
         }
-        return alertSortDir === 'asc' ? cmp : -cmp;
-      });
+        case 'ctfWt1':
+          cmp = a.ctfWt1 - b.ctfWt1;
+          break;
+        case 'ctfTsi':
+          cmp = a.ctfTsi - b.ctfTsi;
+          break;
+        case 'htfWt1':
+          cmp = a.htfWt1 - b.htfWt1;
+          break;
+      }
+      return alertSortDir === 'asc' ? cmp : -cmp;
+    });
   }, [top3Alerts, alertTfFilter, alertSymbolSearch, alertSortKey, alertSortDir]);
 
   const bullTop3Alerts = useMemo(
@@ -466,13 +483,14 @@ export function IntradayBacktestExplorer({
 
   async function copyAlertsForGoogleSheets(dir: SignalDirection, rows: IntradayTop3Alert[]) {
     if (rows.length === 0) return;
-    const header = 'TradingView Link\tSymbol\tDate & Time';
+    const header = 'TradingView Link\tSymbol\tTF\tDate & Time';
     const body = rows.map((a) => {
       const tvSym = getTradingViewSymbol(a.symbol);
       const tvLink = `https://www.tradingview.com/chart/?symbol=NSE:${encodeURIComponent(tvSym)}`;
+      const tfLabel = a.timeframe === '5m' ? '5M' : a.timeframe === '60m' ? '1H' : '1D';
       const rawTime = a.barTimeIst.trim();
       const dateAndTime = /\bIST$/i.test(rawTime) ? rawTime : `${rawTime} IST`;
-      return `${tvLink}\t${a.symbol}\t${dateAndTime}`;
+      return `${tvLink}\t${a.symbol}\t${tfLabel}\t${dateAndTime}`;
     });
     const tsv = [header, ...body].join('\n');
 
