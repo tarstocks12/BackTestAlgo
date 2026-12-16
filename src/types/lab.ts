@@ -1151,12 +1151,20 @@ export interface IntradayTop3Alert {
   createdAt: string;
 }
 
+export interface IntradayTop3AlertsCountsByTf {
+  '5m': { bull: number; bear: number };
+  '60m': { bull: number; bear: number };
+  '1D': { bull: number; bear: number };
+}
+
 export interface IntradayTop3AlertsPayload {
   alerts: IntradayTop3Alert[];
   bullAlerts: IntradayTop3Alert[];
   bearAlerts: IntradayTop3Alert[];
   totalCount: number;
   perSideLimit?: number;
+  timeframeFilter?: 'ALL' | IntradayScanTf;
+  countsByTf?: IntradayTop3AlertsCountsByTf;
   updatedAt: string;
 }
 

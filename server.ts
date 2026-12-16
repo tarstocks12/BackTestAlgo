@@ -755,7 +755,11 @@ async function createServer() {
       const limit = Number.isFinite(rawLimit)
         ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
         : 30;
-      const { alerts, bullAlerts, bearAlerts, totalCount } = getRecentIntradayTop3Alerts(limit);
+      const rawTf = String(req.query.timeframe ?? 'ALL').trim();
+      const timeframeFilter: 'ALL' | '5m' | '60m' | '1D' =
+        rawTf === '5m' || rawTf === '60m' || rawTf === '1D' ? rawTf : 'ALL';
+      const { alerts, bullAlerts, bearAlerts, totalCount, countsByTf } =
+        getRecentIntradayTop3Alerts(limit, undefined, timeframeFilter);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         alerts,
@@ -763,6 +767,8 @@ async function createServer() {
         bearAlerts,
         totalCount,
         perSideLimit: limit,
+        timeframeFilter,
+        countsByTf,
         updatedAt: new Date().toISOString(),
       });
     } catch (err) {

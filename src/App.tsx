@@ -30,6 +30,7 @@ import type {
   IntradayBacktestRunResult,
   IntradayScanTf,
   IntradayTop3Alert,
+  IntradayTop3AlertsCountsByTf,
   IntradayTop3AlertsPayload,
   IntradayTop3LevelsPayload,
   ScanTf,
@@ -164,8 +165,12 @@ export default function App() {
 
   const [top3Levels, setTop3Levels] = useState<IntradayTop3LevelsPayload | null>(null);
   const [top3Alerts, setTop3Alerts] = useState<IntradayTop3Alert[]>([]);
+  const [top3AlertCountsByTf, setTop3AlertCountsByTf] = useState<
+    IntradayTop3AlertsCountsByTf | undefined
+  >(undefined);
   const [top3Toasts, setTop3Toasts] = useState<IntradayTop3Alert[]>([]);
   const [alertLimit, setAlertLimit] = useState<Top3AlertLimit>(() => readAlertLimitPref());
+  const [alertTfFilter, setAlertTfFilter] = useState<'ALL' | IntradayScanTf>('ALL');
 
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readBoolPref(SOUND_PREF_KEY, true));
   const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(() =>
@@ -181,11 +186,15 @@ export default function App() {
 
   const seenAlertIdsRef = useRef<Set<string> | null>(null);
   const alertLimitRef = useRef<Top3AlertLimit>(alertLimit);
+  const alertTfFilterRef = useRef<'ALL' | IntradayScanTf>(alertTfFilter);
   const soundEnabledRef = useRef(soundEnabled);
   const desktopNotifyRef = useRef(desktopNotifyEnabled);
   useEffect(() => {
     alertLimitRef.current = alertLimit;
   }, [alertLimit]);
+  useEffect(() => {
+    alertTfFilterRef.current = alertTfFilter;
+  }, [alertTfFilter]);
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
@@ -307,14 +316,24 @@ export default function App() {
   }, []);
 
   const fetchTop3Alerts = useCallback(
-    async (options?: { limit?: Top3AlertLimit; suppressNotify?: boolean }) => {
+    async (options?: {
+      limit?: Top3AlertLimit;
+      timeframe?: 'ALL' | IntradayScanTf;
+      suppressNotify?: boolean;
+    }) => {
       try {
         const limitToUse = options?.limit ?? alertLimitRef.current;
-        const res = await fetch(`/api/intraday-backtest/alerts?limit=${limitToUse}`);
+        const tfToUse = options?.timeframe ?? alertTfFilterRef.current;
+        const res = await fetch(
+          `/api/intraday-backtest/alerts?limit=${limitToUse}&timeframe=${encodeURIComponent(tfToUse)}`
+        );
         if (!res.ok) return;
         const data = (await res.json()) as IntradayTop3AlertsPayload;
         const incoming = Array.isArray(data.alerts) ? data.alerts : [];
         setTop3Alerts(incoming);
+        if (data.countsByTf) {
+          setTop3AlertCountsByTf(data.countsByTf);
+        }
 
         if (seenAlertIdsRef.current === null) {
           // First load: seed memory + localStorage with existing IDs so page load never replays old alerts
@@ -331,7 +350,7 @@ export default function App() {
         for (const a of newlyArrived) seenAlertIdsRef.current.add(a.id);
         writeSeenAlertIds(seenAlertIdsRef.current);
 
-        // Do not chime or pop toasts on historical backfill, calibration completion, or history limit switches
+        // Do not chime or pop toasts on historical backfill, calibration completion, or filter/limit switches
         if (options?.suppressNotify) return;
 
         const liveHits = newlyArrived.filter(isLiveRecentAlert);
@@ -400,7 +419,24 @@ export default function App() {
       } catch {
         // ignore storage quota errors
       }
-      void fetchTop3Alerts({ limit: nextLimit, suppressNotify: true });
+      void fetchTop3Alerts({
+        limit: nextLimit,
+        timeframe: alertTfFilterRef.current,
+        suppressNotify: true,
+      });
+    },
+    [fetchTop3Alerts]
+  );
+
+  const handleAlertTfFilterChange = useCallback(
+    (nextTf: 'ALL' | IntradayScanTf) => {
+      alertTfFilterRef.current = nextTf;
+      setAlertTfFilter(nextTf);
+      void fetchTop3Alerts({
+        limit: alertLimitRef.current,
+        timeframe: nextTf,
+        suppressNotify: true,
+      });
     },
     [fetchTop3Alerts]
   );
@@ -887,8 +923,11 @@ export default function App() {
             }
             top3Levels={top3Levels}
             top3Alerts={top3Alerts}
+            top3AlertCountsByTf={top3AlertCountsByTf}
             alertLimit={alertLimit}
             onAlertLimitChange={handleAlertLimitChange}
+            alertTfFilter={alertTfFilter}
+            onAlertTfFilterChange={handleAlertTfFilterChange}
             soundEnabled={soundEnabled}
             onToggleSound={handleToggleSound}
             onTestSound={handleTestSound}

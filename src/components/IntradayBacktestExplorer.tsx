@@ -32,6 +32,7 @@ import type {
   IntradayScanTf,
   IntradaySessionWindow,
   IntradayTop3Alert,
+  IntradayTop3AlertsCountsByTf,
   IntradayTop3LevelItem,
   IntradayTop3LevelsPayload,
   IntradayTop20FingerprintCell,
@@ -67,8 +68,11 @@ interface IntradayBacktestExplorerProps {
   ) => void;
   top3Levels: IntradayTop3LevelsPayload | null;
   top3Alerts: IntradayTop3Alert[];
+  top3AlertCountsByTf?: IntradayTop3AlertsCountsByTf;
   alertLimit: 30 | 50 | 100;
   onAlertLimitChange: (next: 30 | 50 | 100) => void;
+  alertTfFilter: 'ALL' | IntradayScanTf;
+  onAlertTfFilterChange: (next: 'ALL' | IntradayScanTf) => void;
   soundEnabled: boolean;
   onToggleSound: () => void;
   onTestSound: () => void;
@@ -155,8 +159,11 @@ export function IntradayBacktestExplorer({
   onOpenChart,
   top3Levels,
   top3Alerts,
+  top3AlertCountsByTf,
   alertLimit,
   onAlertLimitChange,
+  alertTfFilter,
+  onAlertTfFilterChange,
   soundEnabled,
   onToggleSound,
   onTestSound,
@@ -174,7 +181,6 @@ export function IntradayBacktestExplorer({
   const [tradeSortKey, setTradeSortKey] = useState<TradeSortKey>('signalTime');
   const [tradeSortDir, setTradeSortDir] = useState<'asc' | 'desc'>('desc');
 
-  const [alertTfFilter, setAlertTfFilter] = useState<'ALL' | IntradayScanTf>('ALL');
   const [alertSymbolSearch, setAlertSymbolSearch] = useState('');
   const [alertSortKey, setAlertSortKey] = useState<Top3AlertSortKey>('barTime');
   const [alertSortDir, setAlertSortDir] = useState<'asc' | 'desc'>('desc');
@@ -1270,20 +1276,36 @@ export function IntradayBacktestExplorer({
                     { id: '60m' as const, label: '1H' },
                     { id: '1D' as const, label: '1D' },
                   ] as const
-                ).map((tfOpt) => (
-                  <button
-                    key={tfOpt.id}
-                    type="button"
-                    onClick={() => setAlertTfFilter(tfOpt.id)}
-                    className={`px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap ${
-                      alertTfFilter === tfOpt.id
-                        ? 'bg-slate-700 text-white'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {tfOpt.label}
-                  </button>
-                ))}
+                ).map((tfOpt) => {
+                  const tfTotal =
+                    !top3AlertCountsByTf
+                      ? null
+                      : tfOpt.id === 'ALL'
+                        ? top3AlertCountsByTf['5m'].bull +
+                          top3AlertCountsByTf['5m'].bear +
+                          top3AlertCountsByTf['60m'].bull +
+                          top3AlertCountsByTf['60m'].bear +
+                          top3AlertCountsByTf['1D'].bull +
+                          top3AlertCountsByTf['1D'].bear
+                        : top3AlertCountsByTf[tfOpt.id].bull + top3AlertCountsByTf[tfOpt.id].bear;
+                  return (
+                    <button
+                      key={tfOpt.id}
+                      type="button"
+                      onClick={() => onAlertTfFilterChange(tfOpt.id)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap ${
+                        alertTfFilter === tfOpt.id
+                          ? 'bg-slate-700 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <span>{tfOpt.label}</span>
+                      {tfTotal !== null && (
+                        <span className="font-mono-num text-[10px] opacity-75">({tfTotal})</span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">

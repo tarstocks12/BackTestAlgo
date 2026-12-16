@@ -87,6 +87,11 @@ let currentIntradayProgress: IntradayBacktestProgress = {
 
 const latestIntradayMemoryRuns = new Map<string, IntradayBacktestRunResult>();
 let intradayRunInFlight: Promise<IntradayBacktestRunResult> | null = null;
+let intradayRunStartedAt = 0;
+const INTRADAY_FETCH_FRESH_MS = 15 * 60 * 1000;
+const INTRADAY_REQ_TIMEOUT_MS = 10000;
+const INTRADAY_INFLIGHT_STALE_MS = 8 * 60 * 1000;
+const intradayHistoryFetchedAt = new Map<string, number>();
 
 function makeIntradayMemKey(
   timeframe: IntradayScanTf,
@@ -229,6 +234,73 @@ interface SymbolCandleBundle {
   candles1W: Candle[];
 }
 
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return fallback;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isNseClosedNow(nowSec: number): boolean {
+  const ist = new Date((nowSec + IST_OFFSET_SEC) * 1000);
+  const day = ist.getUTCDay();
+  if (day === 0 || day === 6) return true;
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  return mins < 9 * 60 + 15 || mins >= 15 * 60 + 30;
+}
+
+function shouldSkipNetworkFetch(params: {
+  existing: Candle[];
+  tf: CandleTf;
+  minNeeded: number;
+  lastFetchedMs?: number;
+  forceRefresh: boolean;
+}): boolean {
+  const { existing, tf, minNeeded, lastFetchedMs, forceRefresh } = params;
+  if (forceRefresh) return false;
+  if (existing.length < minNeeded) return false;
+
+  const nowMs = Date.now();
+  if (lastFetchedMs && nowMs - lastFetchedMs < INTRADAY_FETCH_FRESH_MS) {
+    return true;
+  }
+
+  const last = existing[existing.length - 1];
+  if (!last) return false;
+
+  const nowSec = Math.floor(nowMs / 1000);
+  const todayIst = getIstDateKey(nowSec);
+  const lastIst = getIstDateKey(last.time);
+
+  if (tf === '5m' || tf === '60m') {
+    if (lastIst === todayIst && getIstMinutesOfDay(last.time) >= 15 * 60 + 15) {
+      return true;
+    }
+    if (isNseClosedNow(nowSec) && nowSec - last.time <= 4 * 86400) {
+      return true;
+    }
+    return false;
+  }
+
+  if (tf === '1D') {
+    if (lastIst === todayIst) return true;
+    if (isNseClosedNow(nowSec) && nowSec - last.time <= 4 * 86400) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 async function loadSymbolIntradayHistory(params: {
   symbols: string[];
   isUpstox: boolean;
@@ -236,9 +308,11 @@ async function loadSymbolIntradayHistory(params: {
   include60m: boolean;
   include1W?: boolean;
   forceRefresh?: boolean;
+  onSymbolLoaded?: (doneCount: number, totalCount: number, symbol: string) => void;
 }): Promise<SymbolCandleBundle[]> {
   const out: SymbolCandleBundle[] = [];
   const rateLimit = params.isUpstox ? createRateLimiter(2.5) : null;
+  const providerTag = params.isUpstox ? 'upstox' : 'yahoo';
 
   const readCandles = (sym: string, tf: CandleTf): Candle[] =>
     params.isUpstox
@@ -246,7 +320,8 @@ async function loadSymbolIntradayHistory(params: {
       : getStoredCandles(sym, tf);
 
   let cursor = 0;
-  const workerCount = Math.min(params.isUpstox ? 3 : 6, Math.max(1, params.symbols.length));
+  let completedCount = 0;
+  const workerCount = Math.min(params.isUpstox ? 3 : 8, Math.max(1, params.symbols.length));
 
   const workers = Array.from({ length: workerCount }, async () => {
     while (cursor < params.symbols.length) {
@@ -255,25 +330,49 @@ async function loadSymbolIntradayHistory(params: {
       const sym = params.symbols[idx];
 
       try {
+        // Never fetch 1W remotely here; derive locally from 1D (saves 225 network calls)
         const needed: CandleTf[] = ['1D'];
         if (params.include60m || params.include5m) needed.push('60m');
         if (params.include5m) needed.push('5m');
-        if (params.include1W) needed.push('1W');
 
         for (const tf of needed) {
-          const minNeeded =
-            tf === '5m' ? 350 : tf === '60m' ? 120 : tf === '1D' ? 180 : 52;
+          const minNeeded = tf === '5m' ? 350 : tf === '60m' ? 120 : 180;
           const existing = readCandles(sym, tf);
+          const fetchKey = `${providerTag}:${sym}:${tf}`;
+          const lastFetchedMs = intradayHistoryFetchedAt.get(fetchKey);
+
+          if (
+            shouldSkipNetworkFetch({
+              existing,
+              tf,
+              minNeeded,
+              lastFetchedMs,
+              forceRefresh: Boolean(params.forceRefresh),
+            })
+          ) {
+            continue;
+          }
+
           if (existing.length < minNeeded || params.forceRefresh) {
             if (rateLimit) await rateLimit();
-            await fetchAndPersistCandles(sym, tf, Boolean(params.forceRefresh)).catch(() => null);
+            await withTimeout(
+              fetchAndPersistCandles(sym, tf, Boolean(params.forceRefresh)).catch(() => null),
+              INTRADAY_REQ_TIMEOUT_MS,
+              null
+            );
+            intradayHistoryFetchedAt.set(fetchKey, Date.now());
           } else if (
             params.isUpstox &&
             (tf === '5m' || tf === '60m') &&
             isMissingTodayIntradayBars(existing, tf)
           ) {
             if (rateLimit) await rateLimit();
-            await fetchUpstoxIntradayToday(sym, tf).catch(() => null);
+            await withTimeout(
+              fetchUpstoxIntradayToday(sym, tf).catch(() => null),
+              INTRADAY_REQ_TIMEOUT_MS,
+              null
+            );
+            intradayHistoryFetchedAt.set(fetchKey, Date.now());
           }
         }
 
@@ -296,6 +395,9 @@ async function loadSymbolIntradayHistory(params: {
         }
       } catch {
         // skip faulty symbol
+      } finally {
+        completedCount++;
+        params.onSymbolLoaded?.(completedCount, params.symbols.length, sym);
       }
     }
   });
@@ -316,7 +418,8 @@ function buildCausalSeries(
   htfTf: CandleTf,
   htfCandles: Candle[]
 ): BarOscPair[] {
-  if (ctfCandles.length < 40 || htfCandles.length < 25) return [];
+  const minHtfBars = htfTf === '1W' ? 20 : 25;
+  if (ctfCandles.length < 40 || htfCandles.length < minHtfBars) return [];
   const state = new IncrementalTsiWtState();
   const tracker = new CausalHtfTracker(htfTf, htfCandles);
   const pairs: BarOscPair[] = [];
@@ -439,11 +542,16 @@ function extractCheckpointsForDate(
   };
 }
 
-function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
+const yieldToEventLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+async function buildTop20DaysFromBundles(
+  bundles: SymbolCandleBundle[],
+  onCaptureProgress?: (done: number, total: number, symbol: string) => void
+): Promise<{
   days: Top20DaySummary[];
   top20BullSetByDate: Map<string, Set<string>>;
   top20BearSetByDate: Map<string, Set<string>>;
-} {
+}> {
   // Build daily close-to-close (or open-to-close) returns per symbol & date
   const dateCoverage = new Map<string, number>();
   const returnsByDate = new Map<
@@ -502,6 +610,16 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
   >();
   const involvedSymbols = new Set<string>();
 
+  const targetsBySymbol = new Map<string, Array<{ date: string; direction: SignalDirection }>>();
+  const addTarget = (sym: string, date: string, direction: SignalDirection) => {
+    let list = targetsBySymbol.get(sym);
+    if (!list) {
+      list = [];
+      targetsBySymbol.set(sym, list);
+    }
+    list.push({ date, direction });
+  };
+
   for (const d of validDates) {
     const list = returnsByDate.get(d) ?? [];
     const bulls = list
@@ -514,32 +632,70 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
       .slice(0, 20);
     bullLeadersByDate.set(d, bulls);
     bearLeadersByDate.set(d, bears);
-    for (const item of bulls) involvedSymbols.add(item.bundle.symbol);
-    for (const item of bears) involvedSymbols.add(item.bundle.symbol);
+    for (const item of bulls) {
+      involvedSymbols.add(item.bundle.symbol);
+      addTarget(item.bundle.symbol, d, 'BULL');
+    }
+    for (const item of bears) {
+      involvedSymbols.add(item.bundle.symbol);
+      addTarget(item.bundle.symbol, d, 'BEAR');
+    }
   }
 
-  const series5mBySym = new Map<string, BarOscPair[]>();
-  const series60mBySym = new Map<string, BarOscPair[]>();
-  const series1DBySym = new Map<string, BarOscPair[]>();
+  type ExtractedDayCapture = {
+    res5: ReturnType<typeof extractCheckpointsForDate>;
+    res60: ReturnType<typeof extractCheckpointsForDate>;
+    res1D: ReturnType<typeof extractCheckpointsForDate>;
+  };
+  const extractedByTarget = new Map<string, ExtractedDayCapture>();
 
+  const involvedCount = involvedSymbols.size;
+  let involvedProcessed = 0;
+
+  // Stream causal series ONE symbol at a time and keep only the lightweight checkpoint summaries
   for (const b of bundles) {
     if (!involvedSymbols.has(b.symbol)) continue;
-    if (b.candles5m.length >= 60 && b.candles60m.length >= 25) {
-      series5mBySym.set(b.symbol, buildCausalSeries(b.candles5m, '60m', b.candles60m));
-    }
-    if (b.candles60m.length >= 40 && b.candles1D.length >= 25) {
-      series60mBySym.set(b.symbol, buildCausalSeries(b.candles60m, '1D', b.candles1D));
-    }
+    involvedProcessed += 1;
+    onCaptureProgress?.(involvedProcessed, involvedCount, b.symbol);
+
+    const s5 =
+      b.candles5m.length >= 60 && b.candles60m.length >= 25
+        ? buildCausalSeries(b.candles5m, '60m', b.candles60m)
+        : [];
+    const s60 =
+      b.candles60m.length >= 40 && b.candles1D.length >= 25
+        ? buildCausalSeries(b.candles60m, '1D', b.candles1D)
+        : [];
     const w1 =
-      b.candles1W.length >= 25
+      b.candles1W.length >= 20
         ? b.candles1W
         : b.candles1D.length >= 60
           ? buildWeeklyFromDaily(b.candles1D)
           : [];
-    if (b.candles1D.length >= 60 && w1.length >= 25) {
-      series1DBySym.set(b.symbol, buildCausalSeries(b.candles1D, '1W', w1));
+    const s1D =
+      b.candles1D.length >= 60 && w1.length >= 20
+        ? buildCausalSeries(b.candles1D, '1W', w1)
+        : [];
+
+    const symTargets = targetsBySymbol.get(b.symbol) ?? [];
+    for (const tgt of symTargets) {
+      extractedByTarget.set(`${tgt.date}|${tgt.direction}|${b.symbol}`, {
+        res5: extractCheckpointsForDate(s5, tgt.date, tgt.direction),
+        res60: extractCheckpointsForDate(s60, tgt.date, tgt.direction),
+        res1D: extractCheckpointsForDate(s1D, tgt.date, tgt.direction),
+      });
+    }
+
+    if (involvedProcessed % 2 === 0) {
+      await yieldToEventLoop();
     }
   }
+
+  const emptyCapture = (): ExtractedDayCapture => ({
+    res5: extractCheckpointsForDate([], '', 'BULL'),
+    res60: extractCheckpointsForDate([], '', 'BULL'),
+    res1D: extractCheckpointsForDate([], '', 'BULL'),
+  });
 
   const days: Top20DaySummary[] = [];
   const top20BullSetByDate = new Map<string, Set<string>>();
@@ -547,6 +703,9 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
 
   // Newest date first
   for (let i = validDates.length - 1; i >= 0; i--) {
+    if ((validDates.length - 1 - i) % 5 === 0) {
+      await yieldToEventLoop();
+    }
     const d = validDates[i];
     if (!selectedDateSet.has(d)) continue;
     const bulls = bullLeadersByDate.get(d) ?? [];
@@ -557,16 +716,12 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
 
     const bullTop20: Top20PerformerCapture[] = bulls.map((item, idx) => {
       bullSet.add(item.bundle.symbol);
-      const s5 = series5mBySym.get(item.bundle.symbol) ?? [];
-      const s60 = series60mBySym.get(item.bundle.symbol) ?? [];
-      const s1D = series1DBySym.get(item.bundle.symbol) ?? [];
-      const res5 = extractCheckpointsForDate(s5, d, 'BULL');
-      const res60 = extractCheckpointsForDate(s60, d, 'BULL');
-      const res1D = extractCheckpointsForDate(s1D, d, 'BULL');
+      const ext =
+        extractedByTarget.get(`${d}|BULL|${item.bundle.symbol}`) ?? emptyCapture();
       const peakMovePct = Math.max(
-        res5.peakMovePct,
-        res60.peakMovePct,
-        res1D.peakMovePct,
+        ext.res5.peakMovePct,
+        ext.res60.peakMovePct,
+        ext.res1D.peakMovePct,
         r2(item.dayReturnPct)
       );
       return {
@@ -578,24 +733,20 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
         peakMovePct: r2(peakMovePct),
         openPrice: r2(item.openPrice),
         closePrice: r2(item.closePrice),
-        checkpoints5m: res5.bundle,
-        checkpoints60m: res60.bundle,
-        checkpoints1D: res1D.bundle,
+        checkpoints5m: ext.res5.bundle,
+        checkpoints60m: ext.res60.bundle,
+        checkpoints1D: ext.res1D.bundle,
       };
     });
 
     const bearTop20: Top20PerformerCapture[] = bears.map((item, idx) => {
       bearSet.add(item.bundle.symbol);
-      const s5 = series5mBySym.get(item.bundle.symbol) ?? [];
-      const s60 = series60mBySym.get(item.bundle.symbol) ?? [];
-      const s1D = series1DBySym.get(item.bundle.symbol) ?? [];
-      const res5 = extractCheckpointsForDate(s5, d, 'BEAR');
-      const res60 = extractCheckpointsForDate(s60, d, 'BEAR');
-      const res1D = extractCheckpointsForDate(s1D, d, 'BEAR');
+      const ext =
+        extractedByTarget.get(`${d}|BEAR|${item.bundle.symbol}`) ?? emptyCapture();
       const peakMovePct = Math.max(
-        res5.peakMovePct,
-        res60.peakMovePct,
-        res1D.peakMovePct,
+        ext.res5.peakMovePct,
+        ext.res60.peakMovePct,
+        ext.res1D.peakMovePct,
         r2(Math.abs(item.dayReturnPct))
       );
       return {
@@ -607,9 +758,9 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
         peakMovePct: r2(peakMovePct),
         openPrice: r2(item.openPrice),
         closePrice: r2(item.closePrice),
-        checkpoints5m: res5.bundle,
-        checkpoints60m: res60.bundle,
-        checkpoints1D: res1D.bundle,
+        checkpoints5m: ext.res5.bundle,
+        checkpoints60m: ext.res60.bundle,
+        checkpoints1D: ext.res1D.bundle,
       };
     });
 
@@ -675,7 +826,7 @@ export async function getIntradayTop20Capture(params?: {
       forceRefresh: Boolean(params?.forceRefresh),
     });
 
-    const { days } = buildTop20DaysFromBundles(bundles);
+    const { days } = await buildTop20DaysFromBundles(bundles);
 
     const payload: IntradayTop20CapturePayload = {
       watchlist,
@@ -892,11 +1043,12 @@ export function evaluateLiveIntradayForSymbol(params: {
   const ctfCandles = candlesByTf[ctf] ?? [];
   const htfTf: CandleTf = ctf === '5m' ? '60m' : ctf === '60m' ? '1D' : '1W';
   let htfCandles = candlesByTf[htfTf] ?? [];
-  if (ctf === '1D' && htfCandles.length < 30 && ctfCandles.length >= 60) {
+  if (ctf === '1D' && htfCandles.length < 25 && ctfCandles.length >= 60) {
     htfCandles = buildWeeklyFromDaily(ctfCandles);
   }
 
-  if (ctfCandles.length < 60 || htfCandles.length < 25) {
+  const minHtfBars = htfTf === '1W' ? 20 : 25;
+  if (ctfCandles.length < 60 || htfCandles.length < minHtfBars) {
     return { pick: null, blockedByExhaustion: false };
   }
 
@@ -1121,8 +1273,8 @@ async function simulateIntradayForTimeframe(params: {
             : 75;
 
   for (let bIdx = 0; bIdx < bundles.length; bIdx++) {
-    if (bIdx > 0 && bIdx % 6 === 0) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
+    if (bIdx > 0 && bIdx % 2 === 0) {
+      await yieldToEventLoop();
     }
     const b = bundles[bIdx];
     currentIntradayProgress.processedSymbols = progressOffset + bIdx + 1;
@@ -1135,7 +1287,7 @@ async function simulateIntradayForTimeframe(params: {
         ? b.candles60m
         : timeframe === '60m'
           ? b.candles1D
-          : b.candles1W.length >= 25
+          : b.candles1W.length >= 20
             ? b.candles1W
             : buildWeeklyFromDaily(b.candles1D);
     const series = buildCausalSeries(ctfCandles, htfTf, htfCandles);
@@ -1410,17 +1562,23 @@ async function simulateIntradayForTimeframe(params: {
     });
   }
 
-  const rankBlueprints = (dir: SignalDirection) =>
-    allBlueprints
-      .filter((bp) => bp.direction === dir)
-      .sort((a, b) => {
-        if (a.meetsMinSamples !== b.meetsMinSamples) {
-          return a.meetsMinSamples ? -1 : 1;
-        }
-        return b.score - a.score || b.oosWinRate - a.oosWinRate || b.totalSamples - a.totalSamples;
-      })
+  const rankBlueprints = (dir: SignalDirection) => {
+    const sortBp = (a: IntradayBlueprint, b: IntradayBlueprint) => {
+      if (a.meetsMinSamples !== b.meetsMinSamples) {
+        return a.meetsMinSamples ? -1 : 1;
+      }
+      return b.score - a.score || b.oosWinRate - a.oosWinRate || b.totalSamples - a.totalSamples;
+    };
+    const pool = allBlueprints.filter((bp) => bp.direction === dir).sort(sortBp);
+    // Guarantee HTF-TSI-aligned setups are ALWAYS retained for Top-3 Alerts & Levels across 5m, 1H & 1D
+    const aligned = pool.filter((bp) => bp.htfTsiRegime === dir).slice(0, 10);
+    const alignedIds = new Set(aligned.map((bp) => bp.id));
+    const rest = pool.filter((bp) => !alignedIds.has(bp.id));
+    return [...aligned, ...rest]
       .slice(0, 20)
+      .sort(sortBp)
       .map((bp, idx) => ({ ...bp, rank: idx + 1 }));
+  };
 
   const top20BullBlueprints = rankBlueprints('BULL');
   const top20BearBlueprints = rankBlueprints('BEAR');
@@ -1432,13 +1590,13 @@ async function simulateIntradayForTimeframe(params: {
   let oosEq = 0;
   const equityCurve: EquityPoint[] = [];
   const equityStride = Math.max(1, Math.floor(rawTrades.length / 180));
+  const tailStartIdx = Math.max(0, rawTrades.length - 400);
 
   for (let i = 0; i < rawTrades.length; i++) {
     const t = rawTrades[i];
     const split: 'IS' | 'OOS' = i < splitIdx ? 'IS' : 'OOS';
     cumEq += t.netPct;
     if (split === 'OOS') oosEq += t.netPct;
-    const bpId = `${timeframe}_${t.direction}_${t.ctfWtZone}_${t.ctfWtFreshness}_${t.ctfTsiRegime}_${t.htfWtZone}_${t.htfTsiRegime}`;
 
     if (i % equityStride === 0 || i === rawTrades.length - 1) {
       equityCurve.push({
@@ -1451,35 +1609,38 @@ async function simulateIntradayForTimeframe(params: {
       });
     }
 
-    finalizedTrades.push({
-      id: `it_${timeframe}_${i}_${t.symbol}_${t.signalTime}`,
-      symbol: t.symbol,
-      date: t.date,
-      timeframe,
-      direction: t.direction,
-      sessionBucket: t.sessionBucket,
-      setupId: bpId,
-      setupScore: scoreMap.get(bpId) ?? 55,
-      split,
-      signalTime: t.signalTime,
-      signalTimeIst: formatIstTimestamp(t.signalTime),
-      entryTime: t.entryTime,
-      entryPrice: r2(t.entryPrice),
-      exitTime: t.exitTime,
-      exitPrice: r2(t.exitPrice),
-      netPct: r2(t.netPct),
-      mfePct: r2(t.mfePct),
-      maePct: r2(t.maePct),
-      becameTop20: t.becameTop20,
-      spreadVelocity: t.spreadVelocity,
-      wtTsiSyncGap: t.wtTsiSyncGap,
-      ctfWt1: r2(t.ctfWt1),
-      ctfWtBars: t.ctfWtBars,
-      ctfTsi: r2(t.ctfTsi),
-      ctfTsiBars: t.ctfTsiBars,
-      htfWt1: r2(t.htfWt1),
-      htfTsi: r2(t.htfTsi),
-    });
+    if (i >= tailStartIdx) {
+      const bpId = `${timeframe}_${t.direction}_${t.ctfWtZone}_${t.ctfWtFreshness}_${t.ctfTsiRegime}_${t.htfWtZone}_${t.htfTsiRegime}`;
+      finalizedTrades.push({
+        id: `it_${timeframe}_${i}_${t.symbol}_${t.signalTime}`,
+        symbol: t.symbol,
+        date: t.date,
+        timeframe,
+        direction: t.direction,
+        sessionBucket: t.sessionBucket,
+        setupId: bpId,
+        setupScore: scoreMap.get(bpId) ?? 55,
+        split,
+        signalTime: t.signalTime,
+        signalTimeIst: formatIstTimestamp(t.signalTime),
+        entryTime: t.entryTime,
+        entryPrice: r2(t.entryPrice),
+        exitTime: t.exitTime,
+        exitPrice: r2(t.exitPrice),
+        netPct: r2(t.netPct),
+        mfePct: r2(t.mfePct),
+        maePct: r2(t.maePct),
+        becameTop20: t.becameTop20,
+        spreadVelocity: t.spreadVelocity,
+        wtTsiSyncGap: t.wtTsiSyncGap,
+        ctfWt1: r2(t.ctfWt1),
+        ctfWtBars: t.ctfWtBars,
+        ctfTsi: r2(t.ctfTsi),
+        ctfTsiBars: t.ctfTsiBars,
+        htfWt1: r2(t.htfWt1),
+        htfTsi: r2(t.htfTsi),
+      });
+    }
   }
 
   const oosPool = rawTrades.slice(splitIdx);
@@ -1625,9 +1786,10 @@ export async function runIntradayBacktest(
         : defaultCap;
     const symbols = allSymbols.slice(0, scanLimit);
 
-    currentIntradayProgress.totalSymbols = symbols.length * 3;
+    currentIntradayProgress.totalSymbols = symbols.length;
+    currentIntradayProgress.processedSymbols = 0;
 
-    // Load 5m, 60m, 1D, and 1W bundles ONCE per symbol for simultaneous calibration
+    // Load 5m, 60m, and 1D bundles ONCE per symbol (1W derived locally from 1D) with immediate progress updates
     const bundles = await loadSymbolIntradayHistory({
       symbols,
       isUpstox,
@@ -1635,10 +1797,25 @@ export async function runIntradayBacktest(
       include60m: true,
       include1W: true,
       forceRefresh: false,
+      onSymbolLoaded: (doneCount, totalCount, sym) => {
+        currentIntradayProgress.totalSymbols = totalCount;
+        currentIntradayProgress.processedSymbols = doneCount;
+        currentIntradayProgress.currentSymbol = sym;
+        currentIntradayProgress.message = `Loading market candles (${doneCount}/${totalCount}): ${sym}...`;
+      },
     });
 
     // Segment 1: 30-day Top-20 Daily Performers Capture across 5m, 60m & 1D checkpoints
-    const { days, top20BullSetByDate, top20BearSetByDate } = buildTop20DaysFromBundles(bundles);
+    currentIntradayProgress.message = 'Capturing 30-day Top-20 performers across 5m, 1H & 1D...';
+    const { days, top20BullSetByDate, top20BearSetByDate } = await buildTop20DaysFromBundles(
+      bundles,
+      (done, total, sym) => {
+        currentIntradayProgress.totalSymbols = Math.max(1, total);
+        currentIntradayProgress.processedSymbols = done;
+        currentIntradayProgress.currentSymbol = sym;
+        currentIntradayProgress.message = `Capturing 30-day Top-20 performers (${done}/${total}): ${sym}...`;
+      }
+    );
     const allCaptures: Top20PerformerCapture[] = [];
     for (const d of days) {
       allCaptures.push(...d.bullTop20, ...d.bearTop20);
@@ -1669,6 +1846,9 @@ export async function runIntradayBacktest(
     let totalTradesAcrossTfs = 0;
     let totalProvenRulesAcrossTfs = 0;
 
+    currentIntradayProgress.totalSymbols = Math.max(1, bundles.length) * 3;
+    currentIntradayProgress.processedSymbols = 0;
+
     for (let tfIdx = 0; tfIdx < tfs.length; tfIdx++) {
       const { tf, label } = tfs[tfIdx];
       const tfRes = await simulateIntradayForTimeframe({
@@ -1696,8 +1876,8 @@ export async function runIntradayBacktest(
     const backfillHits: IntradayTop3Alert[] = [];
 
     for (let bIdx = 0; bIdx < bundles.length; bIdx++) {
-      if (bIdx > 0 && bIdx % 8 === 0) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
+      if (bIdx > 0 && bIdx % 2 === 0) {
+        await yieldToEventLoop();
       }
       const b = bundles[bIdx];
       const candlesByTf = {
@@ -1730,7 +1910,8 @@ export async function runIntradayBacktest(
       running: false,
       timeframe: config.timeframe,
       stage: 'completed',
-      processedSymbols: symbols.length * 3,
+      totalSymbols: Math.max(1, bundles.length) * 3,
+      processedSymbols: Math.max(1, bundles.length) * 3,
       currentSymbol: null,
       tradesFound: totalTradesAcrossTfs,
       message: `Completed simultaneous 5M+1H, 1H+1D & 1D+1W calibration across ${bundles.length} stocks (${totalTradesAcrossTfs} signals, ${totalProvenRulesAcrossTfs} proven rules, ${backfillHits.length} Top-3 session hits).`,
@@ -1753,11 +1934,18 @@ export async function runIntradayBacktest(
 export function startIntradayBacktestAsync(
   config: IntradayBacktestConfig
 ): IntradayBacktestProgress {
-  if (intradayRunInFlight) {
+  if (
+    intradayRunInFlight &&
+    intradayRunStartedAt > 0 &&
+    Date.now() - intradayRunStartedAt < INTRADAY_INFLIGHT_STALE_MS
+  ) {
     return currentIntradayProgress;
   }
+  intradayRunInFlight = null;
+  intradayRunStartedAt = Date.now();
   const job = runIntradayBacktest(config).finally(() => {
     intradayRunInFlight = null;
+    intradayRunStartedAt = 0;
   });
   job.catch(() => null);
   intradayRunInFlight = job;
@@ -2078,17 +2266,18 @@ export function evaluateTop3IntradayBackfillForSymbol(params: {
   const htfTf: CandleTf =
     params.ctf === '5m' ? '60m' : params.ctf === '60m' ? '1D' : '1W';
   let htfCandles = params.candlesByTf[htfTf] ?? [];
-  if (params.ctf === '1D' && htfCandles.length < 30 && ctfCandles.length >= 60) {
+  if (params.ctf === '1D' && htfCandles.length < 25 && ctfCandles.length >= 60) {
     htfCandles = buildWeeklyFromDaily(ctfCandles);
   }
-  if (ctfCandles.length < 60 || htfCandles.length < 25) return [];
+  const minHtfBars = htfTf === '1W' ? 20 : 25;
+  if (ctfCandles.length < 60 || htfCandles.length < minHtfBars) return [];
 
   const series = buildCausalSeries(ctfCandles, htfTf, htfCandles);
   if (series.length < 50) return [];
 
   // Backfill recent bars across session & recent days:
-  // 5m: up to last 150 bars (today + prior NSE session), 60m: up to last 30 bars, 1D: up to last 10 bars
-  const lookbackBars = params.ctf === '5m' ? 150 : params.ctf === '60m' ? 30 : 10;
+  // 5m: up to last 150 bars (today + prior NSE session), 60m: up to last 45 bars (~6 trading days), 1D: up to last 20 bars (~1 month)
+  const lookbackBars = params.ctf === '5m' ? 150 : params.ctf === '60m' ? 45 : 20;
   const startIdx = Math.max(49, series.length - lookbackBars);
   const hits: IntradayTop3Alert[] = [];
 
@@ -2121,10 +2310,11 @@ export function evaluateTop3IntradayMatchForSymbol(params: {
   const htfTf: CandleTf =
     params.ctf === '5m' ? '60m' : params.ctf === '60m' ? '1D' : '1W';
   let htfCandles = params.candlesByTf[htfTf] ?? [];
-  if (params.ctf === '1D' && htfCandles.length < 30 && ctfCandles.length >= 60) {
+  if (params.ctf === '1D' && htfCandles.length < 25 && ctfCandles.length >= 60) {
     htfCandles = buildWeeklyFromDaily(ctfCandles);
   }
-  if (ctfCandles.length < 60 || htfCandles.length < 25) return null;
+  const minHtfBars = htfTf === '1W' ? 20 : 25;
+  if (ctfCandles.length < 60 || htfCandles.length < minHtfBars) return null;
 
   const series = buildCausalSeries(ctfCandles, htfTf, htfCandles);
   if (series.length < 50) return null;

@@ -201,6 +201,9 @@ export function getCandleDb(): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS idx_intraday_top3_alerts_dir_time
       ON intraday_top3_alerts(direction, bar_time DESC, score DESC, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_intraday_top3_alerts_dir_tf_time
+      ON intraday_top3_alerts(direction, timeframe, bar_time DESC, score DESC, created_at DESC);
   `);
 
   // Clear stale v1 (Pine-label/SMC) backtest runs while preserving all stored OHLCV candles!
@@ -1187,35 +1190,48 @@ export function saveIntradayTop3Alerts(alerts: IntradayTop3Alert[]): number {
 
 export function getRecentIntradayTop3Alerts(
   perSideLimit = 30,
-  provider?: DataProviderId
+  provider?: DataProviderId,
+  timeframe: 'ALL' | IntradayScanTf = 'ALL'
 ): {
   alerts: IntradayTop3Alert[];
   bullAlerts: IntradayTop3Alert[];
   bearAlerts: IntradayTop3Alert[];
   totalCount: number;
+  countsByTf: {
+    '5m': { bull: number; bear: number };
+    '60m': { bull: number; bear: number };
+    '1D': { bull: number; bear: number };
+  };
 } {
   const db = getCandleDb();
   const safeLimit = Math.max(1, Math.min(100, Math.floor(perSideLimit)));
-  const fetchLimit = safeLimit * 3;
+  const validTfs: IntradayScanTf[] = ['1D', '60m', '5m'];
+  const tfFilter: 'ALL' | IntradayScanTf =
+    timeframe === '5m' || timeframe === '60m' || timeframe === '1D' ? timeframe : 'ALL';
 
-  const queryDirection = (dir: SignalDirection): IntradayTop3Alert[] => {
+  const queryDirAndTf = (
+    dir: SignalDirection,
+    tf: IntradayScanTf,
+    targetCount: number
+  ): IntradayTop3Alert[] => {
+    const fetchLimit = Math.max(targetCount * 2, targetCount + 20);
     const rows = provider
       ? (db
           .prepare(
             `SELECT payload_json FROM intraday_top3_alerts
-             WHERE direction = ? AND provider = ?
+             WHERE direction = ? AND timeframe = ? AND provider = ?
              ORDER BY bar_time DESC, score DESC, created_at DESC
              LIMIT ?`
           )
-          .all(dir, provider, fetchLimit) as { payload_json: string }[])
+          .all(dir, tf, provider, fetchLimit) as { payload_json: string }[])
       : (db
           .prepare(
             `SELECT payload_json FROM intraday_top3_alerts
-             WHERE direction = ?
+             WHERE direction = ? AND timeframe = ?
              ORDER BY bar_time DESC, score DESC, created_at DESC
              LIMIT ?`
           )
-          .all(dir, fetchLimit) as { payload_json: string }[]);
+          .all(dir, tf, fetchLimit) as { payload_json: string }[]);
 
     const list: IntradayTop3Alert[] = [];
     for (const r of rows) {
@@ -1223,7 +1239,7 @@ export function getRecentIntradayTop3Alerts(
         const parsed = JSON.parse(r.payload_json) as IntradayTop3Alert;
         if (parsed.direction !== dir || parsed.htfTsiRegime !== dir) continue;
         list.push(parsed);
-        if (list.length >= safeLimit) break;
+        if (list.length >= targetCount) break;
       } catch {
         // skip malformed payload
       }
@@ -1231,25 +1247,95 @@ export function getRecentIntradayTop3Alerts(
     return list;
   };
 
-  const bullAlerts = queryDirection('BULL');
-  const bearAlerts = queryDirection('BEAR');
+  const queryBalancedAll = (dir: SignalDirection): IntradayTop3Alert[] => {
+    const byTf: Record<IntradayScanTf, IntradayTop3Alert[]> = {
+      '1D': queryDirAndTf(dir, '1D', safeLimit),
+      '60m': queryDirAndTf(dir, '60m', safeLimit),
+      '5m': queryDirAndTf(dir, '5m', safeLimit),
+    };
+
+    const baseQuota = Math.floor(safeLimit / 3);
+    const rem = safeLimit - baseQuota * 3;
+    const quotaByTf: Record<IntradayScanTf, number> = {
+      '1D': baseQuota + (rem >= 1 ? 1 : 0),
+      '60m': baseQuota + (rem >= 2 ? 1 : 0),
+      '5m': baseQuota,
+    };
+
+    const selected: IntradayTop3Alert[] = [];
+    const selectedIds = new Set<string>();
+    const leftovers: IntradayTop3Alert[] = [];
+
+    for (const tf of validTfs) {
+      const items = byTf[tf];
+      const take = Math.min(quotaByTf[tf], items.length);
+      for (let i = 0; i < items.length; i++) {
+        if (i < take) {
+          selected.push(items[i]);
+          selectedIds.add(items[i].id);
+        } else {
+          leftovers.push(items[i]);
+        }
+      }
+    }
+
+    if (selected.length < safeLimit && leftovers.length > 0) {
+      leftovers.sort((a, b) => b.barTime - a.barTime || b.blueprintScore - a.blueprintScore);
+      for (const item of leftovers) {
+        if (selected.length >= safeLimit) break;
+        if (selectedIds.has(item.id)) continue;
+        selected.push(item);
+        selectedIds.add(item.id);
+      }
+    }
+
+    return selected
+      .slice(0, safeLimit)
+      .sort((a, b) => b.barTime - a.barTime || b.blueprintScore - a.blueprintScore);
+  };
+
+  const bullAlerts =
+    tfFilter === 'ALL' ? queryBalancedAll('BULL') : queryDirAndTf('BULL', tfFilter, safeLimit);
+  const bearAlerts =
+    tfFilter === 'ALL' ? queryBalancedAll('BEAR') : queryDirAndTf('BEAR', tfFilter, safeLimit);
   const alerts = [...bullAlerts, ...bearAlerts].sort(
     (a, b) => b.barTime - a.barTime || b.blueprintScore - a.blueprintScore
   );
 
-  const countRow = (provider
+  const countRows = (provider
     ? db
-        .prepare(`SELECT COUNT(*) as cnt FROM intraday_top3_alerts WHERE provider = ?`)
-        .get(provider)
-    : db.prepare(`SELECT COUNT(*) as cnt FROM intraday_top3_alerts`).get()) as
-    | { cnt: number }
-    | undefined;
+        .prepare(
+          `SELECT timeframe, direction, COUNT(*) as cnt FROM intraday_top3_alerts WHERE provider = ? GROUP BY timeframe, direction`
+        )
+        .all(provider)
+    : db
+        .prepare(
+          `SELECT timeframe, direction, COUNT(*) as cnt FROM intraday_top3_alerts GROUP BY timeframe, direction`
+        )
+        .all()) as Array<{ timeframe: string; direction: string; cnt: number }>;
+
+  const countsByTf = {
+    '5m': { bull: 0, bear: 0 },
+    '60m': { bull: 0, bear: 0 },
+    '1D': { bull: 0, bear: 0 },
+  };
+  let totalCount = 0;
+  for (const r of countRows) {
+    const cnt = Number(r.cnt ?? 0);
+    totalCount += cnt;
+    if (r.timeframe === '5m' || r.timeframe === '60m' || r.timeframe === '1D') {
+      if (r.direction === 'BULL') countsByTf[r.timeframe].bull += cnt;
+      else if (r.direction === 'BEAR') countsByTf[r.timeframe].bear += cnt;
+    }
+  }
 
   return {
     alerts,
     bullAlerts,
     bearAlerts,
-    totalCount: Number(countRow?.cnt ?? alerts.length),
+    totalCount,
+    countsByTf,
   };
 }
+
 
