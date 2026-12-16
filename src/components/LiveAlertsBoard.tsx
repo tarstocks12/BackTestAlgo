@@ -1170,7 +1170,7 @@ export function LiveAlertsBoard({
             }`}
           />
           <div>
-            <div className="text-xs font-medium text-slate-400">Alert Engine Mode</div>
+            <div className="text-xs font-medium text-slate-400">Algo Alerts · Engine Mode</div>
             <div className="text-xs text-slate-300 mt-0.5">
               {isIntradayMode
                 ? '30-Day Top-20 Performer calibrated intraday screener (5m → 1H & 1H → 1D) with Spread Velocity, WT–TSI Sync Gap, ±35 exhaustion guards, and proven Segment 2 blueprints.'
@@ -1524,8 +1524,8 @@ export function LiveAlertsBoard({
               : isLayaMode
                 ? 'Top 20 Bullish Laya Intel Setups'
                 : isHtfMode
-                  ? 'Top 20 Bullish HTF Live Alerts'
-                  : 'Live Bullish Reversal Alerts',
+                  ? 'Top 20 Bullish HTF Algo Alerts'
+                  : 'Algo Bullish Reversal Alerts',
             'BULL',
             bullAlerts
           )}
@@ -1536,8 +1536,8 @@ export function LiveAlertsBoard({
               : isLayaMode
                 ? 'Top 20 Bearish Laya Intel Setups'
                 : isHtfMode
-                  ? 'Top 20 Bearish HTF Live Alerts'
-                  : 'Live Bearish Reversal Alerts',
+                  ? 'Top 20 Bearish HTF Algo Alerts'
+                  : 'Algo Bearish Reversal Alerts',
             'BEAR',
             bearAlerts
           )}

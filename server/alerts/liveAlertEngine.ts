@@ -3,6 +3,7 @@ import type {
   CandleTf,
   HtfSetupBlueprint,
   HtfSetupFilter,
+  IntradayScanTf,
   IntradayTop3Alert,
   LayaCalibrationSummary,
   LiveAlertScanProgress,
@@ -52,7 +53,7 @@ import {
 } from '../indicators/upstoxEnrichment.ts';
 import {
   evaluateLiveIntradayForSymbol,
-  evaluateTop3IntradayMatchForSymbol,
+  evaluateTop3IntradayBackfillForSymbol,
   getIntradayRequiredTfs,
   getProvenIntradayBlueprintsForLive,
   getTop3IntradayBlueprintsForAlerts,
@@ -99,20 +100,11 @@ async function ensureProvenBlueprintsReady(source: LiveAlertSource): Promise<voi
     if (source === 'intraday') {
       const bp5 = getPersistedIntradayBlueprints('5m').blueprints;
       const bp60 = getPersistedIntradayBlueprints('60m').blueprints;
-      if (bp5.length === 0) {
+      const bp1D = getPersistedIntradayBlueprints('1D').blueprints;
+      if (bp5.length === 0 || bp60.length === 0 || bp1D.length === 0) {
         await runIntradayBacktest({
           watchlist: 'fno',
           timeframe: '5m',
-          sessionWindow: 'ALL',
-          holdExitMode: '12b',
-          costBps: 6.5,
-          maxSymbols: 45,
-        });
-      }
-      if (bp60.length === 0) {
-        await runIntradayBacktest({
-          watchlist: 'fno',
-          timeframe: '60m',
           sessionWindow: 'ALL',
           holdExitMode: '12b',
           costBps: 6.5,
@@ -225,7 +217,8 @@ function computeBlueprintRunSig(
   if (source === 'intraday') {
     const r5 = getPersistedIntradayBlueprints('5m', watchlist).runId ?? getPersistedIntradayBlueprints('5m').runId ?? 'none';
     const r60 = getPersistedIntradayBlueprints('60m', watchlist).runId ?? getPersistedIntradayBlueprints('60m').runId ?? 'none';
-    return `${r5},${r60}`;
+    const r1d = getPersistedIntradayBlueprints('1D', watchlist).runId ?? getPersistedIntradayBlueprints('1D').runId ?? 'none';
+    return `${r5},${r60},${r1d}`;
   }
   return tfs
     .map((tf) =>
@@ -806,17 +799,19 @@ async function executeLiveReversalScan(params: {
 
   if (source === 'intraday') {
     const selectedIntradayTfs = tfs.filter(
-      (tf): tf is '5m' | '60m' => tf === '5m' || tf === '60m'
+      (tf): tf is IntradayScanTf => tf === '5m' || tf === '60m' || tf === '1D'
     );
-    const intradayTfs: ('5m' | '60m')[] =
-      selectedIntradayTfs.length > 0 ? selectedIntradayTfs : ['5m', '60m'];
+    const intradayTfs: IntradayScanTf[] =
+      selectedIntradayTfs.length > 0 ? selectedIntradayTfs : ['5m', '60m', '1D'];
 
     const bp5 = getProvenIntradayBlueprintsForLive('5m', params.watchlist);
     const bp60 = getProvenIntradayBlueprintsForLive('60m', params.watchlist);
-    blueprintSourceRunId = bp5.runId ?? bp60.runId;
+    const bp1D = getProvenIntradayBlueprintsForLive('1D', params.watchlist);
+    blueprintSourceRunId = bp5.runId ?? bp60.runId ?? bp1D.runId;
     const totalProvenRules =
       (intradayTfs.includes('5m') ? bp5.blueprints.length : 0) +
-      (intradayTfs.includes('60m') ? bp60.blueprints.length : 0);
+      (intradayTfs.includes('60m') ? bp60.blueprints.length : 0) +
+      (intradayTfs.includes('1D') ? bp1D.blueprints.length : 0);
 
     const top3Config = getTop3IntradayBlueprintsForAlerts(params.watchlist);
     const top3AlertsToSave: IntradayTop3Alert[] = [];
@@ -837,7 +832,12 @@ async function executeLiveReversalScan(params: {
           const quote = isUpstoxMode ? quoteMap?.get(sym) : undefined;
 
           for (const itf of intradayTfs) {
-            const pool = itf === '5m' ? bp5.blueprints : bp60.blueprints;
+            const pool =
+              itf === '5m'
+                ? bp5.blueprints
+                : itf === '60m'
+                  ? bp60.blueprints
+                  : bp1D.blueprints;
             const evalRes = evaluateLiveIntradayForSymbol({
               symbol: sym,
               ctf: itf,
@@ -856,8 +856,8 @@ async function executeLiveReversalScan(params: {
               else bearAlerts.push(finalPick);
             }
 
-            // Evaluate strictly against Top-3 optimal 5m & 1H entry levels for notification alerts
-            const top3Hit = evaluateTop3IntradayMatchForSymbol({
+            // Backfill recent bars across session & recent days for Top-3 5m, 1H & 1D entry levels (strict HTF TSI gate)
+            const top3Hits = evaluateTop3IntradayBackfillForSymbol({
               symbol: sym,
               ctf: itf,
               candlesByTf,
@@ -865,8 +865,8 @@ async function executeLiveReversalScan(params: {
               top3RankLookup: top3Config.rankLookupByTf[itf],
               providerUsed: effectiveProviderId,
             });
-            if (top3Hit) {
-              top3AlertsToSave.push(top3Hit);
+            if (top3Hits.length > 0) {
+              top3AlertsToSave.push(...top3Hits);
             }
           }
         } catch {

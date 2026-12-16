@@ -120,7 +120,8 @@ export function Top20IntradayLevelsSection({
   }, [payload, selectedDate]);
 
   function getSnap(cap: Top20PerformerCapture): OscCheckpointSnapshot | null {
-    const bundle = tf === '5m' ? cap.checkpoints5m : cap.checkpoints60m;
+    const bundle =
+      tf === '5m' ? cap.checkpoints5m : tf === '60m' ? cap.checkpoints60m : cap.checkpoints1D;
     return bundle ? bundle[checkpoint] : null;
   }
 
@@ -194,7 +195,9 @@ export function Top20IntradayLevelsSection({
 
     for (const d of days) {
       for (const item of d.bullTop20) {
-        const s = (tf === '5m' ? item.checkpoints5m : item.checkpoints60m)?.[checkpoint];
+        const s = (
+          tf === '5m' ? item.checkpoints5m : tf === '60m' ? item.checkpoints60m : item.checkpoints1D
+        )?.[checkpoint];
         if (!s) continue;
         bullCount++;
         bullOscSum += isXtsi ? s.scaledTsi : s.wt1;
@@ -202,7 +205,9 @@ export function Top20IntradayLevelsSection({
         if ((isXtsi ? s.tsiSpreadVelocity : s.wtSpreadVelocity) === 'EXPANDING') bullExp++;
       }
       for (const item of d.bearTop20) {
-        const s = (tf === '5m' ? item.checkpoints5m : item.checkpoints60m)?.[checkpoint];
+        const s = (
+          tf === '5m' ? item.checkpoints5m : tf === '60m' ? item.checkpoints60m : item.checkpoints1D
+        )?.[checkpoint];
         if (!s) continue;
         bearCount++;
         bearOscSum += isXtsi ? s.scaledTsi : s.wt1;
@@ -234,8 +239,8 @@ export function Top20IntradayLevelsSection({
 
   function renderTop20Table(title: string, dir: SignalDirection, rows: Top20PerformerCapture[]) {
     const isBull = dir === 'BULL';
-    const htfLabel = tf === '5m' ? '1H' : '1D';
-    const ctfLabel = tf === '5m' ? '5m' : '1H';
+    const htfLabel = tf === '5m' ? '1H' : tf === '60m' ? '1D' : '1W';
+    const ctfLabel = tf === '60m' ? '1H' : tf;
     return (
       <div className="rounded-xl border border-slate-800 bg-[#0d131f] overflow-hidden flex flex-col">
         <div className="px-4 py-3 border-b border-slate-800 bg-[#0a0f18] flex items-center justify-between gap-2">
@@ -550,12 +555,13 @@ export function Top20IntradayLevelsSection({
             </select>
           </div>
 
-          {/* 5m | 1H Toggle */}
+          {/* 5m | 1H | 1D Toggle */}
           <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
             {(
               [
                 { id: '5m' as const, label: '5m · HTF 1H' },
                 { id: '60m' as const, label: '1H · HTF 1D' },
+                { id: '1D' as const, label: '1D · HTF 1W' },
               ] as const
             ).map((opt) => (
               <button

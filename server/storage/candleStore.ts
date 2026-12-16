@@ -198,6 +198,9 @@ export function getCandleDb(): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS idx_intraday_top3_alerts_time
       ON intraday_top3_alerts(bar_time DESC, score DESC, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_intraday_top3_alerts_dir_time
+      ON intraday_top3_alerts(direction, bar_time DESC, score DESC, created_at DESC);
   `);
 
   // Clear stale v1 (Pine-label/SMC) backtest runs while preserving all stored OHLCV candles!
@@ -1183,28 +1186,56 @@ export function saveIntradayTop3Alerts(alerts: IntradayTop3Alert[]): number {
 }
 
 export function getRecentIntradayTop3Alerts(
-  limit = 30,
+  perSideLimit = 30,
   provider?: DataProviderId
-): { alerts: IntradayTop3Alert[]; totalCount: number } {
+): {
+  alerts: IntradayTop3Alert[];
+  bullAlerts: IntradayTop3Alert[];
+  bearAlerts: IntradayTop3Alert[];
+  totalCount: number;
+} {
   const db = getCandleDb();
-  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(perSideLimit)));
+  const fetchLimit = safeLimit * 3;
 
-  const rows = provider
-    ? (db
-        .prepare(
-          `SELECT payload_json FROM intraday_top3_alerts
-           WHERE provider = ?
-           ORDER BY bar_time DESC, score DESC, created_at DESC
-           LIMIT ?`
-        )
-        .all(provider, safeLimit) as { payload_json: string }[])
-    : (db
-        .prepare(
-          `SELECT payload_json FROM intraday_top3_alerts
-           ORDER BY bar_time DESC, score DESC, created_at DESC
-           LIMIT ?`
-        )
-        .all(safeLimit) as { payload_json: string }[]);
+  const queryDirection = (dir: SignalDirection): IntradayTop3Alert[] => {
+    const rows = provider
+      ? (db
+          .prepare(
+            `SELECT payload_json FROM intraday_top3_alerts
+             WHERE direction = ? AND provider = ?
+             ORDER BY bar_time DESC, score DESC, created_at DESC
+             LIMIT ?`
+          )
+          .all(dir, provider, fetchLimit) as { payload_json: string }[])
+      : (db
+          .prepare(
+            `SELECT payload_json FROM intraday_top3_alerts
+             WHERE direction = ?
+             ORDER BY bar_time DESC, score DESC, created_at DESC
+             LIMIT ?`
+          )
+          .all(dir, fetchLimit) as { payload_json: string }[]);
+
+    const list: IntradayTop3Alert[] = [];
+    for (const r of rows) {
+      try {
+        const parsed = JSON.parse(r.payload_json) as IntradayTop3Alert;
+        if (parsed.direction !== dir || parsed.htfTsiRegime !== dir) continue;
+        list.push(parsed);
+        if (list.length >= safeLimit) break;
+      } catch {
+        // skip malformed payload
+      }
+    }
+    return list;
+  };
+
+  const bullAlerts = queryDirection('BULL');
+  const bearAlerts = queryDirection('BEAR');
+  const alerts = [...bullAlerts, ...bearAlerts].sort(
+    (a, b) => b.barTime - a.barTime || b.blueprintScore - a.blueprintScore
+  );
 
   const countRow = (provider
     ? db
@@ -1214,17 +1245,10 @@ export function getRecentIntradayTop3Alerts(
     | { cnt: number }
     | undefined;
 
-  const alerts: IntradayTop3Alert[] = [];
-  for (const r of rows) {
-    try {
-      alerts.push(JSON.parse(r.payload_json) as IntradayTop3Alert);
-    } catch {
-      // skip malformed payload
-    }
-  }
-
   return {
     alerts,
+    bullAlerts,
+    bearAlerts,
     totalCount: Number(countRow?.cnt ?? alerts.length),
   };
 }

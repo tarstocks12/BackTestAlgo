@@ -157,6 +157,7 @@ function parseAlertSource(val: unknown): LiveAlertSource {
 function parseIntradayTf(val: unknown, fallback: IntradayScanTf = '5m'): IntradayScanTf {
   const raw = String(val ?? '').trim();
   if (raw === '1H' || raw === '1h' || raw === '60m') return '60m';
+  if (raw === '1D' || raw === '1d') return '1D';
   if (raw === '5m' || raw === '5M') return '5m';
   return fallback;
 }
@@ -708,11 +709,21 @@ async function createServer() {
       getCachedOrPersistedIntradayBacktest(tf, wl) ||
       getCachedOrPersistedIntradayBacktest();
 
+    const resultsByTimeframe: Record<string, unknown> = {};
+    for (const scanTf of ['5m', '60m', '1D'] as const) {
+      const r =
+        getCachedOrPersistedIntradayBacktest(scanTf, wl, sw, hm) ||
+        getCachedOrPersistedIntradayBacktest(scanTf, wl) ||
+        getCachedOrPersistedIntradayBacktest(scanTf);
+      if (r) resultsByTimeframe[scanTf] = r;
+    }
+
     if (!latest) {
       res.json({
         hasResult: false,
         progress: getIntradayBacktestProgress(),
         result: null,
+        resultsByTimeframe,
       });
       return;
     }
@@ -721,6 +732,7 @@ async function createServer() {
       hasResult: true,
       progress: getIntradayBacktestProgress(),
       result: latest,
+      resultsByTimeframe,
     });
   });
 
@@ -743,13 +755,14 @@ async function createServer() {
       const limit = Number.isFinite(rawLimit)
         ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
         : 30;
-      const { alerts, totalCount } = getRecentIntradayTop3Alerts(limit);
+      const { alerts, bullAlerts, bearAlerts, totalCount } = getRecentIntradayTop3Alerts(limit);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         alerts,
-        bullAlerts: alerts.filter((a) => a.direction === 'BULL'),
-        bearAlerts: alerts.filter((a) => a.direction === 'BEAR'),
+        bullAlerts,
+        bearAlerts,
         totalCount,
+        perSideLimit: limit,
         updatedAt: new Date().toISOString(),
       });
     } catch (err) {
@@ -1184,20 +1197,14 @@ async function createServer() {
     setTimeout(() => {
       void (async () => {
         try {
-          if (getPersistedIntradayBlueprints('5m', 'fno').blueprints.length === 0) {
+          if (
+            getPersistedIntradayBlueprints('5m', 'fno').blueprints.length === 0 ||
+            getPersistedIntradayBlueprints('60m', 'fno').blueprints.length === 0 ||
+            getPersistedIntradayBlueprints('1D', 'fno').blueprints.length === 0
+          ) {
             await runIntradayBacktest({
               watchlist: 'fno',
               timeframe: '5m',
-              sessionWindow: 'ALL',
-              holdExitMode: '12b',
-              costBps: 6.5,
-              maxSymbols: 45,
-            }).catch(() => null);
-          }
-          if (getPersistedIntradayBlueprints('60m', 'fno').blueprints.length === 0) {
-            await runIntradayBacktest({
-              watchlist: 'fno',
-              timeframe: '60m',
               sessionWindow: 'ALL',
               holdExitMode: '12b',
               costBps: 6.5,

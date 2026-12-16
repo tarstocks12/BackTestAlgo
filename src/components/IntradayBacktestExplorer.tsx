@@ -6,7 +6,9 @@ import {
   BarChart3,
   Bell,
   BellOff,
+  Check,
   Clock,
+  Copy,
   Flame,
   Play,
   RefreshCw,
@@ -40,12 +42,14 @@ import type {
   Top20PerformerCapture,
   WatchlistKey,
 } from '../types/lab';
+import { getTradingViewSymbol } from '../utils/tradingView';
 import { TvLink } from './TvLink';
 
 interface IntradayBacktestExplorerProps {
   config: IntradayBacktestConfig;
   onConfigChange: (next: IntradayBacktestConfig) => void;
   result: IntradayBacktestRunResult | null;
+  resultsByTimeframe?: Partial<Record<IntradayScanTf, IntradayBacktestRunResult>>;
   progress: IntradayBacktestProgress | null;
   onRunBacktest: () => void;
   onOpenChart: (
@@ -63,6 +67,8 @@ interface IntradayBacktestExplorerProps {
   ) => void;
   top3Levels: IntradayTop3LevelsPayload | null;
   top3Alerts: IntradayTop3Alert[];
+  alertLimit: 30 | 50 | 100;
+  onAlertLimitChange: (next: 30 | 50 | 100) => void;
   soundEnabled: boolean;
   onToggleSound: () => void;
   onTestSound: () => void;
@@ -72,10 +78,10 @@ interface IntradayBacktestExplorerProps {
   onRefreshAlerts: () => void;
 }
 
-type SegmentTab = 'seg1' | 'seg2' | 'seg3' | 'alerts';
+type SegmentTab = 'alerts' | 'seg1' | 'seg2' | 'seg3';
 type TradeSortKey = 'signalTime' | 'netPct' | 'mfePct' | 'setupScore' | 'wtTsiSyncGap';
 type Top3AlertSortKey = 'barTime' | 'score' | 'timeframe' | 'ctfWt1' | 'ctfTsi' | 'htfWt1';
-type Top3BannerTf = 'ALL' | '5m' | '60m';
+type Top3BannerTf = 'ALL' | '5m' | '60m' | '1D';
 
 const ZONES: OscZone[] = ['DEEP_OS', 'OS', 'NEUTRAL', 'OB', 'DEEP_OB'];
 
@@ -143,11 +149,14 @@ export function IntradayBacktestExplorer({
   config,
   onConfigChange,
   result,
+  resultsByTimeframe,
   progress,
   onRunBacktest,
   onOpenChart,
   top3Levels,
   top3Alerts,
+  alertLimit,
+  onAlertLimitChange,
   soundEnabled,
   onToggleSound,
   onTestSound,
@@ -156,7 +165,7 @@ export function IntradayBacktestExplorer({
   onToggleDesktopNotify,
   onRefreshAlerts,
 }: IntradayBacktestExplorerProps) {
-  const [segment, setSegment] = useState<SegmentTab>('seg2');
+  const [segment, setSegment] = useState<SegmentTab>('alerts');
   const [top3BannerTf, setTop3BannerTf] = useState<Top3BannerTf>('ALL');
   const [captureCp, setCaptureCp] = useState<IntradayCheckpointKey>('launch');
   const [symbolFilter, setSymbolFilter] = useState('');
@@ -169,6 +178,8 @@ export function IntradayBacktestExplorer({
   const [alertSymbolSearch, setAlertSymbolSearch] = useState('');
   const [alertSortKey, setAlertSortKey] = useState<Top3AlertSortKey>('barTime');
   const [alertSortDir, setAlertSortDir] = useState<'asc' | 'desc'>('desc');
+  const [copiedBullSheets, setCopiedBullSheets] = useState(false);
+  const [copiedBearSheets, setCopiedBearSheets] = useState(false);
 
   const isRunning = Boolean(progress?.running);
   const pct =
@@ -176,10 +187,14 @@ export function IntradayBacktestExplorer({
       ? Math.round((progress.processedSymbols / progress.totalSymbols) * 100)
       : 0;
 
-  const eqSvg = useMemo(() => buildEquitySvg(result?.equityCurve ?? []), [result]);
+  const activeResult =
+    resultsByTimeframe?.[config.timeframe] ??
+    (result?.config.timeframe === config.timeframe ? result : result);
+
+  const eqSvg = useMemo(() => buildEquitySvg(activeResult?.equityCurve ?? []), [activeResult]);
 
   const filteredTrades = useMemo(() => {
-    const raw = result?.trades ?? [];
+    const raw = activeResult?.trades ?? [];
     const q = symbolFilter.trim().toUpperCase();
     return raw
       .filter((t) => {
@@ -209,7 +224,7 @@ export function IntradayBacktestExplorer({
         }
         return tradeSortDir === 'asc' ? cmp : -cmp;
       });
-  }, [result, symbolFilter, tradeDirFilter, tradeTop20Only, tradeSortKey, tradeSortDir]);
+  }, [activeResult, symbolFilter, tradeDirFilter, tradeTop20Only, tradeSortKey, tradeSortDir]);
 
   function toggleTradeSort(k: TradeSortKey) {
     if (tradeSortKey === k) {
@@ -246,9 +261,11 @@ export function IntradayBacktestExplorer({
           case 'score':
             cmp = a.blueprintScore - b.blueprintScore || a.signalScore - b.signalScore;
             break;
-          case 'timeframe':
-            cmp = (a.timeframe === '5m' ? 5 : 60) - (b.timeframe === '5m' ? 5 : 60);
+          case 'timeframe': {
+            const rank = (t: IntradayScanTf) => (t === '5m' ? 5 : t === '60m' ? 60 : 1440);
+            cmp = rank(a.timeframe) - rank(b.timeframe);
             break;
+          }
           case 'ctfWt1':
             cmp = a.ctfWt1 - b.ctfWt1;
             break;
@@ -294,6 +311,7 @@ export function IntradayBacktestExplorer({
     if (!top3Levels) return [];
     if (top3BannerTf === '5m') return top3Levels.byTimeframe['5m'].bull;
     if (top3BannerTf === '60m') return top3Levels.byTimeframe['60m'].bull;
+    if (top3BannerTf === '1D') return top3Levels.byTimeframe['1D']?.bull ?? [];
     return top3Levels.combined.bull;
   }, [top3Levels, top3BannerTf]);
 
@@ -301,6 +319,7 @@ export function IntradayBacktestExplorer({
     if (!top3Levels) return [];
     if (top3BannerTf === '5m') return top3Levels.byTimeframe['5m'].bear;
     if (top3BannerTf === '60m') return top3Levels.byTimeframe['60m'].bear;
+    if (top3BannerTf === '1D') return top3Levels.byTimeframe['1D']?.bear ?? [];
     return top3Levels.combined.bear;
   }, [top3Levels, top3BannerTf]);
 
@@ -310,6 +329,8 @@ export function IntradayBacktestExplorer({
     items: IntradayTop3LevelItem[]
   ) {
     const isBull = dir === 'BULL';
+    const scopeLabel =
+      top3BannerTf === 'ALL' ? '5m + 1H + 1D' : top3BannerTf === '60m' ? '1H' : top3BannerTf;
     return (
       <div className="rounded-xl border border-slate-800 bg-[#0b101b] overflow-hidden flex flex-col">
         <div className="px-3.5 py-2.5 border-b border-slate-800 bg-[#090d14] flex items-center justify-between gap-2">
@@ -322,19 +343,20 @@ export function IntradayBacktestExplorer({
             <h3 className="text-xs sm:text-sm font-semibold text-slate-100 truncate">{title}</h3>
           </div>
           <span className="font-mono-num text-[11px] text-slate-400 whitespace-nowrap shrink-0">
-            Top {items.length || 3} · {top3BannerTf === 'ALL' ? '5m + 1H' : top3BannerTf === '60m' ? '1H' : '5m'}
+            Top {items.length || 3} · {scopeLabel}
           </span>
         </div>
 
         <div className="divide-y divide-slate-800/80">
           {items.length === 0 ? (
             <div className="px-4 py-6 text-center text-xs text-slate-500 font-mono-num">
-              Waiting for {top3BannerTf === '60m' ? '1H' : top3BannerTf === '5m' ? '5m' : '5m / 1H'} intraday blueprints to finish backtesting.
+              Waiting for {top3BannerTf === 'ALL' ? '5m / 1H / 1D' : scopeLabel} calibrated blueprints with strict {dir} HTF TSI alignment.
             </div>
           ) : (
             items.map((item) => {
-              const tfLabel = item.timeframe === '60m' ? '1H' : '5m';
-              const htfLabel = item.timeframe === '5m' ? '1H' : '1D';
+              const tfLabel = item.timeframe === '60m' ? '1H' : item.timeframe;
+              const htfLabel =
+                item.timeframe === '5m' ? '1H' : item.timeframe === '60m' ? '1D' : '1W';
               return (
                 <div
                   key={`${item.direction}_${item.timeframe}_${item.blueprintId}_${item.rank}`}
@@ -436,15 +458,54 @@ export function IntradayBacktestExplorer({
     );
   }
 
+  async function copyAlertsForGoogleSheets(dir: SignalDirection, rows: IntradayTop3Alert[]) {
+    if (rows.length === 0) return;
+    const header = 'TradingView Link\tSymbol\tDate & Time';
+    const body = rows.map((a) => {
+      const tvSym = getTradingViewSymbol(a.symbol);
+      const tvLink = `https://www.tradingview.com/chart/?symbol=NSE:${encodeURIComponent(tvSym)}`;
+      const rawTime = a.barTimeIst.trim();
+      const dateAndTime = /\bIST$/i.test(rawTime) ? rawTime : `${rawTime} IST`;
+      return `${tvLink}\t${a.symbol}\t${dateAndTime}`;
+    });
+    const tsv = [header, ...body].join('\n');
+
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(tsv);
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = tsv;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+
+    if (dir === 'BULL') {
+      setCopiedBullSheets(true);
+      window.setTimeout(() => setCopiedBullSheets(false), 2000);
+    } else {
+      setCopiedBearSheets(true);
+      window.setTimeout(() => setCopiedBearSheets(false), 2000);
+    }
+  }
+
   function renderParallelAlertsTable(
     title: string,
     dir: SignalDirection,
     rows: IntradayTop3Alert[]
   ) {
     const isBull = dir === 'BULL';
+    const isCopied = isBull ? copiedBullSheets : copiedBearSheets;
     return (
       <div className="rounded-xl border border-slate-800 bg-[#0d131f] overflow-hidden flex flex-col">
-        <div className="px-4 py-3 border-b border-slate-800 bg-[#0a0f18] flex items-center justify-between gap-2">
+        <div className="px-4 py-3 border-b border-slate-800 bg-[#0a0f18] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             {isBull ? (
               <TrendingUp className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -453,7 +514,29 @@ export function IntradayBacktestExplorer({
             )}
             <h4 className="text-sm font-semibold text-slate-100">{title}</h4>
           </div>
-          <span className="font-mono-num text-xs text-slate-400">{rows.length} hits</span>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              disabled={rows.length === 0}
+              onClick={() => void copyAlertsForGoogleSheets(dir, rows)}
+              aria-label={`Copy ${isBull ? 'Bullish' : 'Bearish'} alerts for Google Sheets`}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                isCopied
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                  : 'border-slate-700 bg-[#090d14] hover:border-sky-500/50 text-slate-200'
+              }`}
+            >
+              {isCopied ? (
+                <Check className="w-3 h-3 text-emerald-400 shrink-0" />
+              ) : (
+                <Copy className="w-3 h-3 shrink-0" />
+              )}
+              <span>{isCopied ? 'Copied!' : 'Copy for Google Sheets'}</span>
+            </button>
+            <span className="font-mono-num text-xs text-slate-400 whitespace-nowrap">
+              {rows.length} hits
+            </span>
+          </div>
         </div>
 
         <div className="overflow-x-auto max-h-[560px]">
@@ -512,7 +595,8 @@ export function IntradayBacktestExplorer({
                 </tr>
               ) : (
                 rows.map((a) => {
-                  const tfLabel = a.timeframe === '60m' ? '1H' : '5m';
+                  const tfLabel = a.timeframe === '60m' ? '1H' : a.timeframe;
+                  const htfLabel = a.timeframe === '5m' ? '1H' : a.timeframe === '60m' ? '1D' : '1W';
                   const { time, date } = formatAlertDateAndTime(a.barTimeIst);
                   return (
                     <tr
@@ -530,7 +614,7 @@ export function IntradayBacktestExplorer({
                           <TvLink symbol={a.symbol} compact />
                         </div>
                         <div className="text-[10px] text-slate-400 mt-0.5">
-                          ₹{a.ltp.toFixed(2)} · {a.sessionBucket}
+                          ₹{a.ltp.toFixed(2)} · {a.timeframe === '1D' ? 'DAILY' : a.sessionBucket}
                         </div>
                       </td>
                       <td className="px-3 py-2.5 whitespace-nowrap">
@@ -561,7 +645,7 @@ export function IntradayBacktestExplorer({
                       </td>
                       <td className="px-3 py-2.5 whitespace-nowrap">
                         <div className="text-slate-200">
-                          WT {fmtSigned(a.htfWt1, 1)}{' '}
+                          <span className="text-slate-500">{htfLabel}</span> WT {fmtSigned(a.htfWt1, 1)}{' '}
                           <span
                             className={
                               a.htfWtRegime === 'BULL' ? 'text-emerald-400' : 'text-rose-400'
@@ -572,7 +656,14 @@ export function IntradayBacktestExplorer({
                           <span className="text-slate-400">{a.htfWtBars}b</span>
                         </div>
                         <div className="text-[10px] text-slate-400 mt-0.5">
-                          TSI {fmtSigned(a.htfTsi, 1)} {a.htfTsiRegime} {a.htfTsiBars}b
+                          TSI {fmtSigned(a.htfTsi, 1)} {a.htfTsiBars}b{' '}
+                          <span
+                            className={
+                              isBull ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'
+                            }
+                          >
+                            {a.htfTsiRegime} HTF TSI ✓
+                          </span>
                         </div>
                       </td>
                     </tr>
@@ -922,43 +1013,22 @@ export function IntradayBacktestExplorer({
 
   return (
     <div className="space-y-6">
-      {/* Top 3 Most Suitable Entry Levels Banner (Visible across ALL segments) */}
+      {/* Top Control & 30-Day Calibration Banner */}
       <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
-          <div>
-            <h2 className="text-base font-display font-semibold text-slate-100">
-              Top 3 Most Suitable Entry Levels
-            </h2>
-            <p className="text-xs text-slate-400 mt-0.5 font-mono-num">
-              Highest-ranked proven intraday blueprints across 5m &amp; 1H ({top3Levels?.watchlist?.toUpperCase() ?? config.watchlist.toUpperCase()} · N≥20, OOS≥6 prioritized)
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-4 pb-3 border-b border-slate-800/80">
+          <div className="flex items-center gap-3">
+            <Flame className="w-5 h-5 text-amber-400 shrink-0" />
+            <div>
+              <h2 className="text-base font-display font-semibold text-slate-100">
+                30-Day Top-20 Performer Calibration
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Empirical level discovery across 5M + HTF, 1H + HTF, and 1D + HTF on 30d Top-20 movers, causal walk-forward validation (70% IS / 30% OOS), and HTF TSI aligned Top-3 alerts.
+              </p>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Timeframe Toggle */}
-            <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
-              {(
-                [
-                  { id: 'ALL' as const, label: '5m + 1H' },
-                  { id: '5m' as const, label: '5m' },
-                  { id: '60m' as const, label: '1H' },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setTop3BannerTf(opt.id)}
-                  className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
-                    top3BannerTf === opt.id
-                      ? 'bg-sky-500/20 text-sky-300'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
             {/* Sound Mute Toggle */}
             <button
               type="button"
@@ -1011,42 +1081,20 @@ export function IntradayBacktestExplorer({
                 </span>
               </button>
             )}
+
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={onRunBacktest}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>{isRunning ? 'Calibrating...' : 'Run 30d Calibration'}</span>
+            </button>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-          {renderTop3LevelColumn('Top 3 Most Suitable Bullish Levels', 'BULL', displayedTop3Bull)}
-          {renderTop3LevelColumn('Top 3 Most Suitable Bearish Levels', 'BEAR', displayedTop3Bear)}
-        </div>
-      </div>
-
-      {/* Top Control & Configuration Banner */}
-      <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-4 pb-3 border-b border-slate-800/80">
-          <div className="flex items-center gap-3">
-            <Flame className="w-5 h-5 text-amber-400 shrink-0" />
-            <div>
-              <h2 className="text-base font-display font-semibold text-slate-100">
-                Intraday Backtest · 30-Day Top-20 Performer Calibration
-              </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Empirical intraday level discovery on 30d Top-20 daily movers, full-universe causal walk-forward validation (70% IS / 30% OOS, 6.5 bps), and next-day screener.
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={isRunning}
-            onClick={onRunBacktest}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors whitespace-nowrap"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" />
-            <span>{isRunning ? 'Running Intraday Backtest...' : 'Run Intraday Backtest'}</span>
-          </button>
-        </div>
-
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_1.45fr_1fr_1fr] gap-3">
           <div>
             <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1">
               Watchlist
@@ -1068,18 +1116,11 @@ export function IntradayBacktestExplorer({
 
           <div>
             <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1">
-              Entry Timeframe
+              Calibration Scope
             </label>
-            <select
-              value={config.timeframe}
-              onChange={(e) =>
-                onConfigChange({ ...config, timeframe: e.target.value as IntradayScanTf })
-              }
-              className="w-full rounded-lg border border-slate-700 bg-[#090d14] px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
-            >
-              <option value="5m">5m (Causal HTF 1H)</option>
-              <option value="60m">1H (Causal HTF 1D)</option>
-            </select>
+            <div className="w-full rounded-lg border border-slate-700/80 bg-[#090d14] px-3 py-2 font-mono-num text-xs text-sky-300 whitespace-nowrap truncate">
+              Scope: 5M+1H · 1H+1D · 1D+1W Simultaneous
+            </div>
           </div>
 
           <div>
@@ -1144,10 +1185,17 @@ export function IntradayBacktestExplorer({
         )}
       </div>
 
-      {/* 4-Segment Navigation Switcher */}
+      {/* 4-Segment Navigation Switcher (Alerts First & Default) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 rounded-xl border border-slate-800 bg-[#090d14] p-1.5">
         {(
           [
+            {
+              id: 'alerts' as const,
+              title: 'Alerts',
+              sub: `Latest ${alertLimit} Top-3 Entry Level Hits`,
+              icon: Bell,
+              count: top3Alerts.length,
+            },
             {
               id: 'seg1' as const,
               title: 'Segment 1 · Top-20 Movers Discovery',
@@ -1168,13 +1216,6 @@ export function IntradayBacktestExplorer({
               sub: 'Top 20 Bull & Bear Favorable Setups',
               icon: Activity,
               count: null,
-            },
-            {
-              id: 'alerts' as const,
-              title: 'Alerts',
-              sub: 'Latest 30 Top-3 Entry Level Hits',
-              icon: Bell,
-              count: top3Alerts.length,
             },
           ] as const
         ).map((tab) => {
@@ -1227,6 +1268,7 @@ export function IntradayBacktestExplorer({
                     { id: 'ALL' as const, label: 'All' },
                     { id: '5m' as const, label: '5m' },
                     { id: '60m' as const, label: '1H' },
+                    { id: '1D' as const, label: '1D' },
                   ] as const
                 ).map((tfOpt) => (
                   <button
@@ -1281,6 +1323,19 @@ export function IntradayBacktestExplorer({
                 />
               </div>
 
+              <select
+                value={alertLimit}
+                onChange={(e) =>
+                  onAlertLimitChange(Number(e.target.value) as 30 | 50 | 100)
+                }
+                aria-label="History Limit"
+                className="rounded-lg border border-slate-700 bg-[#090d14] px-2.5 py-1 text-xs font-mono-num text-slate-100 focus:outline-none focus:border-sky-500"
+              >
+                <option value={30}>Last 30</option>
+                <option value={50}>Last 50</option>
+                <option value={100}>Last 100</option>
+              </select>
+
               <button
                 type="button"
                 onClick={onRefreshAlerts}
@@ -1297,16 +1352,54 @@ export function IntradayBacktestExplorer({
             {renderParallelAlertsTable('Bearish Level Alerts', 'BEAR', bearTop3Alerts)}
           </div>
         </div>
-      ) : !result ? (
-        <div className="rounded-xl border border-slate-800 bg-[#0d131f] px-6 py-12 text-center space-y-3">
-          <div className="text-sm font-semibold text-slate-200">
-            No Intraday Backtest Run Stored Yet for Selected Configuration
+      ) : (
+        <div className="space-y-5">
+          {/* View Filter Bar for Simultaneously Calibrated Timeframes inside Segments 1–3 */}
+          <div className="rounded-xl border border-slate-800 bg-[#0d131f] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <span className="text-[11px] uppercase tracking-wider text-slate-400">
+                Inspect Timeframe:
+              </span>
+              <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
+                {(
+                  [
+                    { id: '5m' as const, label: '5m + 1H' },
+                    { id: '60m' as const, label: '1H + 1D' },
+                    { id: '1D' as const, label: '1D + 1W' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onConfigChange({ ...config, timeframe: opt.id })}
+                    className={`px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap transition-colors ${
+                      config.timeframe === opt.id
+                        ? 'bg-sky-500/20 text-sky-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="font-mono-num text-[11px] text-slate-400">
+              {activeResult
+                ? `${activeResult.config.watchlist.toUpperCase()} · ${activeResult.daysCaptured}d · ${activeResult.symbolsEvaluated} symbols · Run ${activeResult.runId}`
+                : 'Click Run 30d Calibration to calibrate 5M+1H, 1H+1D, and 1D+1W simultaneously'}
+            </div>
           </div>
-          <p className="text-xs text-slate-400 max-w-xl mx-auto">
-            Click &ldquo;Run Intraday Backtest&rdquo; above to capture the last 30 NSE sessions&apos; Top-20 performers, discover optimal WT &amp; TSI launch levels, validate them out-of-sample across the full watchlist, and generate Top-20 screener setups.
-          </p>
-        </div>
-      ) : segment === 'seg1' ? (
+
+          {!activeResult ? (
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] px-6 py-12 text-center space-y-3">
+              <div className="text-sm font-semibold text-slate-200">
+                No Calibration Run Stored Yet for Selected Configuration
+              </div>
+              <p className="text-xs text-slate-400 max-w-xl mx-auto">
+                Click &ldquo;Run 30d Calibration&rdquo; above to capture the last 30 NSE sessions&apos; Top-20 performers across 5M+1H, 1H+1D, and 1D+1W simultaneously, validate them out-of-sample across the full watchlist, and populate Top-3 alerts &amp; screener setups.
+              </p>
+            </div>
+          ) : segment === 'seg1' ? (
         /* =====================================================================
            SEGMENT 1: TOP-20 MOVERS PURE LEVEL DISCOVERY & HTF1 HEATMAPS
         ===================================================================== */
@@ -1317,11 +1410,11 @@ export function IntradayBacktestExplorer({
                 30d Top-20 Bull Samples
               </div>
               <div className="font-mono-num text-xl font-semibold text-emerald-400 mt-1">
-                {result.segment1Summary.top20BullSamples}
+                {activeResult.segment1Summary.top20BullSamples}
               </div>
               <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
-                Avg Day +{result.segment1Summary.avgBullDayPct.toFixed(2)}% · Peak +
-                {result.segment1Summary.avgBullPeakPct.toFixed(2)}%
+                Avg Day +{activeResult.segment1Summary.avgBullDayPct.toFixed(2)}% · Peak +
+                {activeResult.segment1Summary.avgBullPeakPct.toFixed(2)}%
               </div>
             </div>
 
@@ -1330,11 +1423,11 @@ export function IntradayBacktestExplorer({
                 30d Top-20 Bear Samples
               </div>
               <div className="font-mono-num text-xl font-semibold text-rose-400 mt-1">
-                {result.segment1Summary.top20BearSamples}
+                {activeResult.segment1Summary.top20BearSamples}
               </div>
               <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
-                Avg Day {result.segment1Summary.avgBearDayPct.toFixed(2)}% · Peak -
-                {result.segment1Summary.avgBearPeakPct.toFixed(2)}%
+                Avg Day {activeResult.segment1Summary.avgBearDayPct.toFixed(2)}% · Peak -
+                {activeResult.segment1Summary.avgBearPeakPct.toFixed(2)}%
               </div>
             </div>
 
@@ -1343,8 +1436,8 @@ export function IntradayBacktestExplorer({
                 Launch Spread Expanding
               </div>
               <div className="font-mono-num text-xl font-semibold text-sky-300 mt-1">
-                {result.segment1Summary.bullExpandingLaunchPct.toFixed(0)}% /{' '}
-                {result.segment1Summary.bearExpandingLaunchPct.toFixed(0)}%
+                {activeResult.segment1Summary.bullExpandingLaunchPct.toFixed(0)}% /{' '}
+                {activeResult.segment1Summary.bearExpandingLaunchPct.toFixed(0)}%
               </div>
               <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
                 Bull vs Bear at Launch Bar
@@ -1356,8 +1449,8 @@ export function IntradayBacktestExplorer({
                 Launch WT–TSI Sync Gap
               </div>
               <div className="font-mono-num text-xl font-semibold text-slate-100 mt-1">
-                {result.segment1Summary.avgBullSyncGap.toFixed(1)}b /{' '}
-                {result.segment1Summary.avgBearSyncGap.toFixed(1)}b
+                {activeResult.segment1Summary.avgBullSyncGap.toFixed(1)}b /{' '}
+                {activeResult.segment1Summary.avgBearSyncGap.toFixed(1)}b
               </div>
               <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
                 Avg |WT bars - TSI bars|
@@ -1367,14 +1460,26 @@ export function IntradayBacktestExplorer({
 
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
             {renderHeatmapGrid(
-              `Top-20 Bull Launch Heatmap (${result.config.timeframe === '5m' ? '1H' : '1D'} HTF1)`,
+              `Top-20 Bull Launch Heatmap (${
+                activeResult.config.timeframe === '5m'
+                  ? '1H'
+                  : activeResult.config.timeframe === '60m'
+                    ? '1D'
+                    : '1W'
+              } HTF1)`,
               'BULL',
-              result.segment1HeatmapBull
+              activeResult.segment1HeatmapBull
             )}
             {renderHeatmapGrid(
-              `Top-20 Bear Launch Heatmap (${result.config.timeframe === '5m' ? '1H' : '1D'} HTF1)`,
+              `Top-20 Bear Launch Heatmap (${
+                activeResult.config.timeframe === '5m'
+                  ? '1H'
+                  : activeResult.config.timeframe === '60m'
+                    ? '1D'
+                    : '1W'
+              } HTF1)`,
               'BEAR',
-              result.segment1HeatmapBear
+              activeResult.segment1HeatmapBear
             )}
           </div>
 
@@ -1382,7 +1487,7 @@ export function IntradayBacktestExplorer({
           <div className="rounded-xl border border-slate-800 bg-[#0d131f] overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-800 bg-[#0a0f18] flex flex-wrap items-center justify-between gap-2">
               <h4 className="text-sm font-semibold text-slate-100">
-                Recent 30-Day Top-20 Performer Checkpoints ({result.daysCaptured} trading days)
+                Recent 30-Day Top-20 Performer Checkpoints ({activeResult.daysCaptured} trading days)
               </h4>
               <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
                 {(['launch', 'open', 'close'] as const).map((cp) => (
@@ -1418,14 +1523,18 @@ export function IntradayBacktestExplorer({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 text-xs font-mono-num">
-                  {result.segment1RecentCaptures.slice(0, 60).map((cap: Top20PerformerCapture) => {
+                  {activeResult.segment1RecentCaptures.slice(0, 60).map((cap: Top20PerformerCapture) => {
                     const snap = (
-                      result.config.timeframe === '5m' ? cap.checkpoints5m : cap.checkpoints60m
+                      activeResult.config.timeframe === '5m'
+                        ? cap.checkpoints5m
+                        : activeResult.config.timeframe === '60m'
+                          ? cap.checkpoints60m
+                          : cap.checkpoints1D
                     )?.[captureCp];
                     return (
                       <tr
                         key={`${cap.date}_${cap.symbol}_${cap.direction}`}
-                        onClick={() => onOpenChart(cap.symbol, result.config.timeframe, null)}
+                        onClick={() => onOpenChart(cap.symbol, activeResult.config.timeframe, null)}
                         className="hover:bg-slate-800/35 cursor-pointer"
                       >
                         <td className="px-3 py-2 whitespace-nowrap text-slate-400">
@@ -1490,10 +1599,10 @@ export function IntradayBacktestExplorer({
                 Full-Universe OOS Win %
               </div>
               <div className="font-mono-num text-xl font-semibold text-emerald-400 mt-1">
-                {result.segment2Summary.oosWinRate.toFixed(1)}%
+                {activeResult.segment2Summary.oosWinRate.toFixed(1)}%
               </div>
               <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
-                All Signals: {result.segment2Summary.universeWinRate.toFixed(1)}% ({result.totalSignalsTested})
+                All Signals: {activeResult.segment2Summary.universeWinRate.toFixed(1)}% ({activeResult.totalSignalsTested})
               </div>
             </div>
 
@@ -1502,7 +1611,7 @@ export function IntradayBacktestExplorer({
                 Top-20 Mover Hit Rate %
               </div>
               <div className="font-mono-num text-xl font-semibold text-sky-300 mt-1">
-                {result.segment2Summary.top20HitRatePct.toFixed(1)}%
+                {activeResult.segment2Summary.top20HitRatePct.toFixed(1)}%
               </div>
               <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
                 Ended in Day Top-20 Gainers/Losers
@@ -1515,14 +1624,14 @@ export function IntradayBacktestExplorer({
               </div>
               <div
                 className={`font-mono-num text-xl font-semibold mt-1 ${
-                  result.segment2Summary.oosAvgMovePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  activeResult.segment2Summary.oosAvgMovePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
                 }`}
               >
-                {fmtSigned(result.segment2Summary.oosAvgMovePct, 2)}%
+                {fmtSigned(activeResult.segment2Summary.oosAvgMovePct, 2)}%
               </div>
               <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
-                +{result.segment2Summary.oosAvgMfePct.toFixed(2)}% /{' '}
-                {result.segment2Summary.oosAvgMaePct.toFixed(2)}%
+                +{activeResult.segment2Summary.oosAvgMfePct.toFixed(2)}% /{' '}
+                {activeResult.segment2Summary.oosAvgMaePct.toFixed(2)}%
               </div>
             </div>
 
@@ -1531,10 +1640,10 @@ export function IntradayBacktestExplorer({
                 OOS Profit Factor · Proven
               </div>
               <div className="font-mono-num text-xl font-semibold text-slate-100 mt-1">
-                {result.segment2Summary.oosProfitFactor.toFixed(2)}
+                {activeResult.segment2Summary.oosProfitFactor.toFixed(2)}
               </div>
               <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
-                {result.segment2Summary.provenRulesCount} proven rules (N≥20, OOS≥6)
+                {activeResult.segment2Summary.provenRulesCount} proven rules (N≥20, OOS≥6)
               </div>
             </div>
           </div>
@@ -1549,7 +1658,7 @@ export function IntradayBacktestExplorer({
                 <div className="font-mono-num flex items-center gap-4 text-[11px]">
                   <span className="text-sky-400">― In-Sample (70%)</span>
                   <span className="text-emerald-400">― Out-of-Sample (30%)</span>
-                  <span className="text-slate-400">Split: {result.isSplitCutoffIst}</span>
+                  <span className="text-slate-400">Split: {activeResult.isSplitCutoffIst}</span>
                 </div>
               </div>
               <svg viewBox={`0 0 ${eqSvg.w} ${eqSvg.h}`} className="w-full h-48 overflow-visible">
@@ -1584,12 +1693,12 @@ export function IntradayBacktestExplorer({
             {renderBlueprintsTable(
               'Top 20 Proven Bullish Intraday Setups',
               'BULL',
-              result.top20BullBlueprints
+              activeResult.top20BullBlueprints
             )}
             {renderBlueprintsTable(
               'Top 20 Proven Bearish Intraday Setups',
               'BEAR',
-              result.top20BearBlueprints
+              activeResult.top20BearBlueprints
             )}
           </div>
 
@@ -1747,15 +1856,63 @@ export function IntradayBacktestExplorer({
           {renderScreenerTable(
             'Top 20 Bullish Intraday Setups (Favorable)',
             'BULL',
-            result.segment3LiveBull
+            activeResult.segment3LiveBull
           )}
           {renderScreenerTable(
             'Top 20 Bearish Intraday Setups (Favorable)',
             'BEAR',
-            result.segment3LiveBear
+            activeResult.segment3LiveBear
           )}
         </div>
       )}
+        </div>
+      )}
+
+      {/* Top 3 Most Suitable Entry Levels Banner (Relocated to Bottom) */}
+      <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+          <div>
+            <h2 className="text-base font-display font-semibold text-slate-100">
+              Top 3 Most Suitable Entry Levels
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5 font-mono-num">
+              Highest-ranked proven setups across 5m, 1H &amp; 1D ({top3Levels?.watchlist?.toUpperCase() ?? config.watchlist.toUpperCase()} · N≥20, OOS≥6 prioritized · Strict HTF TSI aligned)
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Timeframe Toggle */}
+            <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
+              {(
+                [
+                  { id: 'ALL' as const, label: '5m + 1H + 1D' },
+                  { id: '5m' as const, label: '5m' },
+                  { id: '60m' as const, label: '1H' },
+                  { id: '1D' as const, label: '1D' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setTop3BannerTf(opt.id)}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                    top3BannerTf === opt.id
+                      ? 'bg-sky-500/20 text-sky-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          {renderTop3LevelColumn('Top 3 Most Suitable Bullish Levels', 'BULL', displayedTop3Bull)}
+          {renderTop3LevelColumn('Top 3 Most Suitable Bearish Levels', 'BEAR', displayedTop3Bear)}
+        </div>
+      </div>
     </div>
   );
 }

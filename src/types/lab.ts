@@ -826,7 +826,7 @@ export interface OiProfileSummary {
 // 30-DAY TOP-20 PERFORMERS LEVEL CAPTURE & INTRADAY BACKTEST ENGINE
 // =========================================================================
 
-export type IntradayScanTf = '5m' | '60m';
+export type IntradayScanTf = '5m' | '60m' | '1D';
 
 export type IntradaySessionWindow = 'ALL' | 'OPENING' | 'MIDDAY' | 'AFTERNOON';
 
@@ -887,6 +887,7 @@ export interface Top20PerformerCapture {
   closePrice: number;
   checkpoints5m: TfCheckpointBundle | null;
   checkpoints60m: TfCheckpointBundle | null;
+  checkpoints1D: TfCheckpointBundle | null;
 }
 
 export interface Top20DaySummary {
@@ -1092,6 +1093,7 @@ export interface IntradayTop3LevelsPayload {
   updatedAt: string;
   has5mBlueprints: boolean;
   has60mBlueprints: boolean;
+  has1dBlueprints: boolean;
   combined: {
     bull: IntradayTop3LevelItem[];
     bear: IntradayTop3LevelItem[];
@@ -1102,6 +1104,10 @@ export interface IntradayTop3LevelsPayload {
       bear: IntradayTop3LevelItem[];
     };
     '60m': {
+      bull: IntradayTop3LevelItem[];
+      bear: IntradayTop3LevelItem[];
+    };
+    '1D': {
       bull: IntradayTop3LevelItem[];
       bear: IntradayTop3LevelItem[];
     };
@@ -1150,6 +1156,7 @@ export interface IntradayTop3AlertsPayload {
   bullAlerts: IntradayTop3Alert[];
   bearAlerts: IntradayTop3Alert[];
   totalCount: number;
+  perSideLimit?: number;
   updatedAt: string;
 }
 

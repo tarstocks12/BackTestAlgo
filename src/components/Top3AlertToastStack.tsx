@@ -42,8 +42,8 @@ export function Top3AlertToastStack({
 
       {toasts.map((a) => {
         const isBull = a.direction === 'BULL';
-        const tfLabel = a.timeframe === '60m' ? '1H' : '5m';
-        const htfLabel = a.timeframe === '5m' ? '1H' : '1D';
+        const tfLabel = a.timeframe === '60m' ? '1H' : a.timeframe;
+        const htfLabel = a.timeframe === '5m' ? '1H' : a.timeframe === '60m' ? '1D' : '1W';
         return (
           <div
             key={a.id}
@@ -128,6 +128,9 @@ export function Top3AlertToastStack({
                 <span>
                   HTF1 ({htfLabel}): WT {fmtSigned(a.htfWt1)} ({a.htfWtBars}b) · TSI{' '}
                   {fmtSigned(a.htfTsi)} ({a.htfTsiBars}b)
+                </span>
+                <span className={isBull ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+                  {a.htfTsiRegime} HTF TSI ✓
                 </span>
               </div>
               <div className="flex items-center justify-between text-[10px] text-slate-500 pt-0.5">

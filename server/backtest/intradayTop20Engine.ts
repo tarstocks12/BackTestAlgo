@@ -36,6 +36,7 @@ import {
   getProviderStoredCandles,
 } from '../brokers/brokerManager.ts';
 import {
+  buildWeeklyFromDaily,
   ensureAllNseSymbols,
   formatIstTimestamp,
   getIstDateKey,
@@ -84,12 +85,21 @@ let currentIntradayProgress: IntradayBacktestProgress = {
   finishedAt: null,
 };
 
-let latestIntradayMemoryRun: IntradayBacktestRunResult | null = null;
+const latestIntradayMemoryRuns = new Map<string, IntradayBacktestRunResult>();
 let intradayRunInFlight: Promise<IntradayBacktestRunResult> | null = null;
+
+function makeIntradayMemKey(
+  timeframe: IntradayScanTf,
+  watchlist: WatchlistKey,
+  sessionWindow: IntradaySessionWindow,
+  holdExitMode: IntradayHoldExitMode
+): string {
+  return `${timeframe}|${watchlist}|${sessionWindow}|${holdExitMode}`;
+}
 
 export function clearIntradayTop20Cache(): void {
   top20MemoryCache.clear();
-  latestIntradayMemoryRun = null;
+  latestIntradayMemoryRuns.clear();
 }
 
 export function getIntradayBacktestProgress(): IntradayBacktestProgress {
@@ -102,18 +112,29 @@ export function getCachedOrPersistedIntradayBacktest(
   sessionWindow?: IntradaySessionWindow,
   holdExitMode?: IntradayHoldExitMode
 ): IntradayBacktestRunResult | null {
-  if (
-    latestIntradayMemoryRun &&
-    (!timeframe || latestIntradayMemoryRun.config.timeframe === timeframe) &&
-    (!watchlist || latestIntradayMemoryRun.config.watchlist === watchlist) &&
-    (!sessionWindow || latestIntradayMemoryRun.config.sessionWindow === sessionWindow) &&
-    (!holdExitMode || latestIntradayMemoryRun.config.holdExitMode === holdExitMode)
-  ) {
-    return latestIntradayMemoryRun;
+  let memMatch: IntradayBacktestRunResult | null = null;
+  for (const run of latestIntradayMemoryRuns.values()) {
+    if (timeframe && run.config.timeframe !== timeframe) continue;
+    if (watchlist && run.config.watchlist !== watchlist) continue;
+    if (sessionWindow && run.config.sessionWindow !== sessionWindow) continue;
+    if (holdExitMode && run.config.holdExitMode !== holdExitMode) continue;
+    if (!memMatch || run.createdAt > memMatch.createdAt) {
+      memMatch = run;
+    }
   }
+  if (memMatch) return memMatch;
+
   const persisted = getLatestIntradayBacktestRun(timeframe, watchlist, sessionWindow, holdExitMode);
   if (persisted) {
-    latestIntradayMemoryRun = persisted;
+    latestIntradayMemoryRuns.set(
+      makeIntradayMemKey(
+        persisted.config.timeframe,
+        persisted.config.watchlist,
+        persisted.config.sessionWindow,
+        persisted.config.holdExitMode
+      ),
+      persisted
+    );
     return persisted;
   }
   return null;
@@ -205,6 +226,7 @@ interface SymbolCandleBundle {
   candles5m: Candle[];
   candles60m: Candle[];
   candles1D: Candle[];
+  candles1W: Candle[];
 }
 
 async function loadSymbolIntradayHistory(params: {
@@ -212,6 +234,7 @@ async function loadSymbolIntradayHistory(params: {
   isUpstox: boolean;
   include5m: boolean;
   include60m: boolean;
+  include1W?: boolean;
   forceRefresh?: boolean;
 }): Promise<SymbolCandleBundle[]> {
   const out: SymbolCandleBundle[] = [];
@@ -235,9 +258,11 @@ async function loadSymbolIntradayHistory(params: {
         const needed: CandleTf[] = ['1D'];
         if (params.include60m || params.include5m) needed.push('60m');
         if (params.include5m) needed.push('5m');
+        if (params.include1W) needed.push('1W');
 
         for (const tf of needed) {
-          const minNeeded = tf === '5m' ? 350 : tf === '60m' ? 120 : 75;
+          const minNeeded =
+            tf === '5m' ? 350 : tf === '60m' ? 120 : tf === '1D' ? 180 : 52;
           const existing = readCandles(sym, tf);
           if (existing.length < minNeeded || params.forceRefresh) {
             if (rateLimit) await rateLimit();
@@ -253,8 +278,12 @@ async function loadSymbolIntradayHistory(params: {
         }
 
         const candles1D = readCandles(sym, '1D');
-        const candles60m = readCandles(sym, '60m');
+        const candles60m = params.include60m || params.include5m ? readCandles(sym, '60m') : [];
         const candles5m = params.include5m ? readCandles(sym, '5m') : [];
+        let candles1W = params.include1W ? readCandles(sym, '1W') : [];
+        if (params.include1W && candles1W.length < 30 && candles1D.length >= 60) {
+          candles1W = buildWeeklyFromDaily(candles1D);
+        }
 
         if (candles1D.length >= 30 || candles60m.length >= 60 || candles5m.length >= 120) {
           out.push({
@@ -262,6 +291,7 @@ async function loadSymbolIntradayHistory(params: {
             candles5m,
             candles60m,
             candles1D,
+            candles1W,
           });
         }
       } catch {
@@ -490,6 +520,7 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
 
   const series5mBySym = new Map<string, BarOscPair[]>();
   const series60mBySym = new Map<string, BarOscPair[]>();
+  const series1DBySym = new Map<string, BarOscPair[]>();
 
   for (const b of bundles) {
     if (!involvedSymbols.has(b.symbol)) continue;
@@ -498,6 +529,15 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
     }
     if (b.candles60m.length >= 40 && b.candles1D.length >= 25) {
       series60mBySym.set(b.symbol, buildCausalSeries(b.candles60m, '1D', b.candles1D));
+    }
+    const w1 =
+      b.candles1W.length >= 25
+        ? b.candles1W
+        : b.candles1D.length >= 60
+          ? buildWeeklyFromDaily(b.candles1D)
+          : [];
+    if (b.candles1D.length >= 60 && w1.length >= 25) {
+      series1DBySym.set(b.symbol, buildCausalSeries(b.candles1D, '1W', w1));
     }
   }
 
@@ -519,9 +559,16 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
       bullSet.add(item.bundle.symbol);
       const s5 = series5mBySym.get(item.bundle.symbol) ?? [];
       const s60 = series60mBySym.get(item.bundle.symbol) ?? [];
+      const s1D = series1DBySym.get(item.bundle.symbol) ?? [];
       const res5 = extractCheckpointsForDate(s5, d, 'BULL');
       const res60 = extractCheckpointsForDate(s60, d, 'BULL');
-      const peakMovePct = Math.max(res5.peakMovePct, res60.peakMovePct, r2(item.dayReturnPct));
+      const res1D = extractCheckpointsForDate(s1D, d, 'BULL');
+      const peakMovePct = Math.max(
+        res5.peakMovePct,
+        res60.peakMovePct,
+        res1D.peakMovePct,
+        r2(item.dayReturnPct)
+      );
       return {
         rank: idx + 1,
         symbol: item.bundle.symbol,
@@ -533,6 +580,7 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
         closePrice: r2(item.closePrice),
         checkpoints5m: res5.bundle,
         checkpoints60m: res60.bundle,
+        checkpoints1D: res1D.bundle,
       };
     });
 
@@ -540,11 +588,14 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
       bearSet.add(item.bundle.symbol);
       const s5 = series5mBySym.get(item.bundle.symbol) ?? [];
       const s60 = series60mBySym.get(item.bundle.symbol) ?? [];
+      const s1D = series1DBySym.get(item.bundle.symbol) ?? [];
       const res5 = extractCheckpointsForDate(s5, d, 'BEAR');
       const res60 = extractCheckpointsForDate(s60, d, 'BEAR');
+      const res1D = extractCheckpointsForDate(s1D, d, 'BEAR');
       const peakMovePct = Math.max(
         res5.peakMovePct,
         res60.peakMovePct,
+        res1D.peakMovePct,
         r2(Math.abs(item.dayReturnPct))
       );
       return {
@@ -558,6 +609,7 @@ function buildTop20DaysFromBundles(bundles: SymbolCandleBundle[]): {
         closePrice: r2(item.closePrice),
         checkpoints5m: res5.bundle,
         checkpoints60m: res60.bundle,
+        checkpoints1D: res1D.bundle,
       };
     });
 
@@ -619,6 +671,7 @@ export async function getIntradayTop20Capture(params?: {
       isUpstox,
       include5m: true,
       include60m: true,
+      include1W: true,
       forceRefresh: Boolean(params?.forceRefresh),
     });
 
@@ -690,26 +743,19 @@ export interface LiveIntradayEvaluationResult {
   blockedByExhaustion: boolean;
 }
 
-export function evaluateLiveIntradayForSymbol(params: {
+export function evaluateLiveIntradayAtIndex(params: {
   symbol: string;
   ctf: IntradayScanTf;
-  candlesByTf: Partial<Record<CandleTf, Candle[]>>;
+  series: BarOscPair[];
+  idx: number;
   provenBlueprints: IntradayBlueprint[];
 }): LiveIntradayEvaluationResult {
-  const { symbol, ctf, candlesByTf, provenBlueprints } = params;
-  const ctfCandles = candlesByTf[ctf] ?? [];
-  const htfTf: CandleTf = ctf === '5m' ? '60m' : '1D';
-  const htfCandles = candlesByTf[htfTf] ?? [];
-
-  if (ctfCandles.length < 60 || htfCandles.length < 30) {
+  const { symbol, ctf, series, idx, provenBlueprints } = params;
+  if (idx < 49 || idx >= series.length) {
     return { pick: null, blockedByExhaustion: false };
   }
 
-  const series = buildCausalSeries(ctfCandles, htfTf, htfCandles);
-  if (series.length < 50) return { pick: null, blockedByExhaustion: false };
-
-  const last = series[series.length - 1];
-  const { candle, ctf: snapCtf, htf: snapHtf } = last;
+  const { candle, ctf: snapCtf, htf: snapHtf } = series[idx];
 
   if (snapCtf.wtRegime === 'NEUTRAL') {
     return { pick: null, blockedByExhaustion: false };
@@ -836,6 +882,36 @@ export function evaluateLiveIntradayForSymbol(params: {
   return { pick, blockedByExhaustion: false };
 }
 
+export function evaluateLiveIntradayForSymbol(params: {
+  symbol: string;
+  ctf: IntradayScanTf;
+  candlesByTf: Partial<Record<CandleTf, Candle[]>>;
+  provenBlueprints: IntradayBlueprint[];
+}): LiveIntradayEvaluationResult {
+  const { symbol, ctf, candlesByTf, provenBlueprints } = params;
+  const ctfCandles = candlesByTf[ctf] ?? [];
+  const htfTf: CandleTf = ctf === '5m' ? '60m' : ctf === '60m' ? '1D' : '1W';
+  let htfCandles = candlesByTf[htfTf] ?? [];
+  if (ctf === '1D' && htfCandles.length < 30 && ctfCandles.length >= 60) {
+    htfCandles = buildWeeklyFromDaily(ctfCandles);
+  }
+
+  if (ctfCandles.length < 60 || htfCandles.length < 25) {
+    return { pick: null, blockedByExhaustion: false };
+  }
+
+  const series = buildCausalSeries(ctfCandles, htfTf, htfCandles);
+  if (series.length < 50) return { pick: null, blockedByExhaustion: false };
+
+  return evaluateLiveIntradayAtIndex({
+    symbol,
+    ctf,
+    series,
+    idx: series.length - 1,
+    provenBlueprints,
+  });
+}
+
 function buildHeatmapFromTop20(
   captures: Top20PerformerCapture[],
   timeframe: IntradayScanTf,
@@ -855,10 +931,17 @@ function buildHeatmapFromTop20(
 
   let matchedTotal = 0;
   for (const cap of dirCaps) {
-    const bundle = timeframe === '5m' ? cap.checkpoints5m : cap.checkpoints60m;
+    const bundle =
+      timeframe === '5m'
+        ? cap.checkpoints5m
+        : timeframe === '60m'
+          ? cap.checkpoints60m
+          : cap.checkpoints1D;
     const launch = bundle?.launch;
     if (!launch) continue;
-    if (sessionWindow !== 'ALL' && launch.sessionWindow !== sessionWindow) continue;
+    if (timeframe !== '1D' && sessionWindow !== 'ALL' && launch.sessionWindow !== sessionWindow) {
+      continue;
+    }
     matchedTotal++;
     const key = `${launch.htfWtZone}|${launch.htfTsiZone}`;
     let b = buckets.get(key);
@@ -928,6 +1011,581 @@ interface RawIntradaySimTrade {
   htfTsiZone: OscZone;
 }
 
+async function simulateIntradayForTimeframe(params: {
+  runId: string;
+  timeframe: IntradayScanTf;
+  config: IntradayBacktestConfig;
+  activeProviderId: DataProviderId;
+  bundles: SymbolCandleBundle[];
+  days: Top20DaySummary[];
+  allCaptures: Top20PerformerCapture[];
+  top20BullSetByDate: Map<string, Set<string>>;
+  top20BearSetByDate: Map<string, Set<string>>;
+  progressOffset: number;
+  baseTradesFound: number;
+  tfStepLabel: string;
+}): Promise<IntradayBacktestRunResult> {
+  const {
+    runId,
+    timeframe,
+    config,
+    activeProviderId,
+    bundles,
+    days,
+    allCaptures,
+    top20BullSetByDate,
+    top20BearSetByDate,
+    progressOffset,
+    baseTradesFound,
+    tfStepLabel,
+  } = params;
+
+  const tfConfig: IntradayBacktestConfig = {
+    ...config,
+    timeframe,
+  };
+
+  const bullCaps = allCaptures.filter((c) => c.direction === 'BULL');
+  const bearCaps = allCaptures.filter((c) => c.direction === 'BEAR');
+
+  const getLaunchSnap = (c: Top20PerformerCapture): OscCheckpointSnapshot | null =>
+    timeframe === '5m'
+      ? c.checkpoints5m?.launch ?? null
+      : timeframe === '60m'
+        ? c.checkpoints60m?.launch ?? null
+        : c.checkpoints1D?.launch ?? null;
+
+  const bullLaunches = bullCaps.map(getLaunchSnap).filter((x): x is OscCheckpointSnapshot => x !== null);
+  const bearLaunches = bearCaps.map(getLaunchSnap).filter((x): x is OscCheckpointSnapshot => x !== null);
+
+  const segment1Summary = {
+    top20BullSamples: bullCaps.length,
+    top20BearSamples: bearCaps.length,
+    avgBullDayPct: bullCaps.length ? r2(bullCaps.reduce((s, c) => s + c.dayReturnPct, 0) / bullCaps.length) : 0,
+    avgBearDayPct: bearCaps.length ? r2(bearCaps.reduce((s, c) => s + c.dayReturnPct, 0) / bearCaps.length) : 0,
+    avgBullPeakPct: bullCaps.length ? r2(bullCaps.reduce((s, c) => s + c.peakMovePct, 0) / bullCaps.length) : 0,
+    avgBearPeakPct: bearCaps.length ? r2(bearCaps.reduce((s, c) => s + c.peakMovePct, 0) / bearCaps.length) : 0,
+    bullExpandingLaunchPct: bullLaunches.length
+      ? r2(
+          (bullLaunches.filter((s) => s.wtSpreadVelocity === 'EXPANDING').length /
+            bullLaunches.length) *
+            100
+        )
+      : 0,
+    bearExpandingLaunchPct: bearLaunches.length
+      ? r2(
+          (bearLaunches.filter((s) => s.wtSpreadVelocity === 'EXPANDING').length /
+            bearLaunches.length) *
+            100
+        )
+      : 0,
+    avgBullSyncGap: bullLaunches.length
+      ? r2(bullLaunches.reduce((s, x) => s + x.wtTsiSyncGap, 0) / bullLaunches.length)
+      : 0,
+    avgBearSyncGap: bearLaunches.length
+      ? r2(bearLaunches.reduce((s, x) => s + x.wtTsiSyncGap, 0) / bearLaunches.length)
+      : 0,
+  };
+
+  const segment1HeatmapBull = buildHeatmapFromTop20(
+    allCaptures,
+    timeframe,
+    tfConfig.sessionWindow,
+    'BULL'
+  );
+  const segment1HeatmapBear = buildHeatmapFromTop20(
+    allCaptures,
+    timeframe,
+    tfConfig.sessionWindow,
+    'BEAR'
+  );
+
+  currentIntradayProgress.timeframe = timeframe;
+  currentIntradayProgress.stage = 'simulating';
+  currentIntradayProgress.message = `Simulating ${tfStepLabel} triggers across ${bundles.length} stocks...`;
+
+  const htfTf: CandleTf = timeframe === '5m' ? '60m' : timeframe === '60m' ? '1D' : '1W';
+  const rawTrades: RawIntradaySimTrade[] = [];
+  let exhaustionBlockedCount = 0;
+  const roundTripCostPct = (tfConfig.costBps * 2) / 100;
+  const cooldownBars = timeframe === '5m' ? 4 : 2;
+  const maxHoldBars =
+    tfConfig.holdExitMode === '6b'
+      ? 6
+      : tfConfig.holdExitMode === '12b'
+        ? 12
+        : tfConfig.holdExitMode === '24b'
+          ? 24
+          : timeframe === '1D'
+            ? 6
+            : 75;
+
+  for (let bIdx = 0; bIdx < bundles.length; bIdx++) {
+    if (bIdx > 0 && bIdx % 6 === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    const b = bundles[bIdx];
+    currentIntradayProgress.processedSymbols = progressOffset + bIdx + 1;
+    currentIntradayProgress.currentSymbol = b.symbol;
+
+    const ctfCandles =
+      timeframe === '5m' ? b.candles5m : timeframe === '60m' ? b.candles60m : b.candles1D;
+    const htfCandles =
+      timeframe === '5m'
+        ? b.candles60m
+        : timeframe === '60m'
+          ? b.candles1D
+          : b.candles1W.length >= 25
+            ? b.candles1W
+            : buildWeeklyFromDaily(b.candles1D);
+    const series = buildCausalSeries(ctfCandles, htfTf, htfCandles);
+    if (series.length < 75) continue;
+
+    let lastBullSignalIdx = -999;
+    let lastBearSignalIdx = -999;
+
+    for (let i = 55; i < series.length - 2; i++) {
+      const { candle, dateKey, ctf: snapCtf, htf: snapHtf } = series[i];
+      const mins = getIstMinutesOfDay(candle.time);
+      if (timeframe !== '1D' && mins > 915) continue;
+      const sessionBucket = classifySessionWindow(candle.time);
+      if (
+        timeframe !== '1D' &&
+        tfConfig.sessionWindow !== 'ALL' &&
+        sessionBucket !== tfConfig.sessionWindow
+      ) {
+        continue;
+      }
+      if (snapCtf.wtRegime === 'NEUTRAL') continue;
+      const dir: SignalDirection = snapCtf.wtRegime;
+      const isBull = dir === 'BULL';
+
+      if (i - (isBull ? lastBullSignalIdx : lastBearSignalIdx) < cooldownBars) {
+        continue;
+      }
+
+      if (isIntradayExhaustionBlocked(dir, snapCtf, snapHtf)) {
+        exhaustionBlockedCount++;
+        continue;
+      }
+
+      const freshWt = snapCtf.wtBars >= 1 && snapCtf.wtBars <= 3;
+      const freshTsi = snapCtf.tsiBars >= 1 && snapCtf.tsiBars <= 3 && snapCtf.tsiRegime === dir;
+      if (!freshWt && !freshTsi) continue;
+      if (isBull && snapCtf.wt1 > 22) continue;
+      if (!isBull && snapCtf.wt1 < -22) continue;
+
+      if (isBull) lastBullSignalIdx = i;
+      else lastBearSignalIdx = i;
+
+      const nextCandle = series[i + 1].candle;
+      const entryTime = nextCandle.time;
+      const entryPrice = nextCandle.open > 0 ? nextCandle.open : candle.close;
+      if (!(entryPrice > 0)) continue;
+
+      let exitIdx = Math.min(series.length - 1, i + 1 + maxHoldBars - 1);
+      if (timeframe !== '1D' && tfConfig.holdExitMode === 'eod_1520') {
+        let eodIdx = i + 1;
+        for (let j = i + 1; j < series.length; j++) {
+          const jDate = series[j].dateKey;
+          if (jDate !== dateKey) break;
+          eodIdx = j;
+          if (getIstMinutesOfDay(series[j].candle.time) >= 920) {
+            break;
+          }
+        }
+        exitIdx = eodIdx;
+      }
+
+      let maxFav = 0;
+      let maxAdv = 0;
+      for (let j = i + 1; j <= exitIdx; j++) {
+        const fc = series[j].candle;
+        const fav = isBull
+          ? ((fc.high - entryPrice) / entryPrice) * 100
+          : ((entryPrice - fc.low) / entryPrice) * 100;
+        const adv = isBull
+          ? ((fc.low - entryPrice) / entryPrice) * 100
+          : ((entryPrice - fc.high) / entryPrice) * 100;
+        if (fav > maxFav) maxFav = fav;
+        if (adv < maxAdv) maxAdv = adv;
+      }
+
+      const exitCandle = series[exitIdx].candle;
+      const exitPrice = exitCandle.close;
+      const rawPct = isBull
+        ? ((exitPrice - entryPrice) / entryPrice) * 100
+        : ((entryPrice - exitPrice) / entryPrice) * 100;
+      if (!Number.isFinite(rawPct) || Math.abs(rawPct) > 22) continue;
+
+      const netPct = rawPct - roundTripCostPct;
+      const becameTop20 = isBull
+        ? Boolean(top20BullSetByDate.get(dateKey)?.has(b.symbol))
+        : Boolean(top20BearSetByDate.get(dateKey)?.has(b.symbol));
+
+      rawTrades.push({
+        symbol: b.symbol,
+        date: dateKey,
+        direction: dir,
+        sessionBucket,
+        signalTime: candle.time,
+        entryTime,
+        entryPrice,
+        exitTime: exitCandle.time,
+        exitPrice,
+        netPct,
+        mfePct: Math.max(0, maxFav),
+        maePct: Math.min(0, maxAdv),
+        becameTop20,
+        spreadVelocity: computeSpreadVelocity(snapCtf.wtSpread, snapCtf.prevWtSpread1),
+        wtTsiSyncGap: Math.abs(snapCtf.wtBars - snapCtf.tsiBars),
+        ctfWt1: snapCtf.wt1,
+        ctfWtBars: snapCtf.wtBars,
+        ctfWtZone: classifyOscZone(snapCtf.wt1),
+        ctfWtFreshness: bucketFreshness(snapCtf.wtBars),
+        ctfTsi: snapCtf.scaledTsi,
+        ctfTsiBars: snapCtf.tsiBars,
+        ctfTsiZone: classifyOscZone(snapCtf.scaledTsi),
+        ctfTsiRegime: snapCtf.tsiRegime,
+        htfWt1: snapHtf.wt1,
+        htfWtRegime: snapHtf.wtRegime,
+        htfWtZone: classifyOscZone(snapHtf.wt1),
+        htfTsi: snapHtf.scaledTsi,
+        htfTsiRegime: snapHtf.tsiRegime,
+        htfTsiZone: classifyOscZone(snapHtf.scaledTsi),
+      });
+    }
+    currentIntradayProgress.tradesFound = baseTradesFound + rawTrades.length;
+  }
+
+  currentIntradayProgress.stage = 'ranking';
+  currentIntradayProgress.message = `Ranking 70% IS / 30% OOS ${tfStepLabel} blueprints...`;
+
+  rawTrades.sort((a, b) => a.signalTime - b.signalTime);
+  const splitIdx = Math.floor(rawTrades.length * 0.7);
+  const isSplitCutoffTime =
+    rawTrades.length > 0
+      ? rawTrades[Math.min(rawTrades.length - 1, splitIdx)].signalTime
+      : Math.floor(Date.now() / 1000);
+  const isSplitCutoffIst = formatIstTimestamp(isSplitCutoffTime);
+
+  interface BpGroup {
+    key: string;
+    direction: SignalDirection;
+    ctfWtZone: OscZone;
+    ctfWtFreshness: FreshnessBucket;
+    ctfTsiZone: OscZone;
+    ctfTsiRegime: OscRegime;
+    htfWtZone: OscZone;
+    htfWtRegime: OscRegime;
+    htfTsiZone: OscZone;
+    htfTsiRegime: OscRegime;
+    isTrades: RawIntradaySimTrade[];
+    oosTrades: RawIntradaySimTrade[];
+    allTrades: RawIntradaySimTrade[];
+  }
+
+  const groups = new Map<string, BpGroup>();
+  const finalizedTrades: IntradayBacktestTrade[] = [];
+
+  for (let i = 0; i < rawTrades.length; i++) {
+    const t = rawTrades[i];
+    const split: 'IS' | 'OOS' = i < splitIdx ? 'IS' : 'OOS';
+    const bpId = `${timeframe}_${t.direction}_${t.ctfWtZone}_${t.ctfWtFreshness}_${t.ctfTsiRegime}_${t.htfWtZone}_${t.htfTsiRegime}`;
+    let g = groups.get(bpId);
+    if (!g) {
+      g = {
+        key: bpId,
+        direction: t.direction,
+        ctfWtZone: t.ctfWtZone,
+        ctfWtFreshness: t.ctfWtFreshness,
+        ctfTsiZone: t.ctfTsiZone,
+        ctfTsiRegime: t.ctfTsiRegime,
+        htfWtZone: t.htfWtZone,
+        htfWtRegime: t.htfWtRegime,
+        htfTsiZone: t.htfTsiZone,
+        htfTsiRegime: t.htfTsiRegime,
+        isTrades: [],
+        oosTrades: [],
+        allTrades: [],
+      };
+      groups.set(bpId, g);
+    }
+    g.allTrades.push(t);
+    if (split === 'IS') g.isTrades.push(t);
+    else g.oosTrades.push(t);
+  }
+
+  const scoreMap = new Map<string, number>();
+  const allBlueprints: IntradayBlueprint[] = [];
+
+  for (const g of groups.values()) {
+    const total = g.allTrades.length;
+    const isN = g.isTrades.length;
+    const oosN = g.oosTrades.length;
+    if (total < 5) continue;
+
+    const evalPool = oosN >= 3 ? g.oosTrades : g.allTrades;
+    const wins = evalPool.filter((x) => x.netPct > 0);
+    const losses = evalPool.filter((x) => x.netPct <= 0);
+    const winRate = (wins.length / evalPool.length) * 100;
+    const grossWin = wins.reduce((s, x) => s + x.netPct, 0);
+    const grossLoss = Math.abs(losses.reduce((s, x) => s + x.netPct, 0));
+    const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 3.5 : 1;
+    const avgMove = evalPool.reduce((s, x) => s + x.netPct, 0) / evalPool.length;
+    const avgMfe = evalPool.reduce((s, x) => s + x.mfePct, 0) / evalPool.length;
+    const avgMae = evalPool.reduce((s, x) => s + x.maePct, 0) / evalPool.length;
+    const isWinRate = isN ? (g.isTrades.filter((x) => x.netPct > 0).length / isN) * 100 : winRate;
+
+    const top20Hits = g.allTrades.filter((x) => x.becameTop20).length;
+    const top20HitRatePct = (top20Hits / total) * 100;
+    const expShare = g.allTrades.filter((x) => x.spreadVelocity === 'EXPANDING').length / total;
+    const avgSyncGap = g.allTrades.reduce((s, x) => s + x.wtTsiSyncGap, 0) / total;
+
+    const meetsMinSamples = total >= INTRADAY_MIN_SAMPLES && oosN >= INTRADAY_MIN_OOS_SAMPLES;
+    const compositeScore = clamp(
+      winRate * 0.45 +
+        Math.min(pf, 3.0) * 10 +
+        clamp(avgMove * 10, -10, 20) +
+        top20HitRatePct * 0.35 +
+        (meetsMinSamples ? 12 : 0),
+      10,
+      99
+    );
+
+    scoreMap.set(g.key, Math.round(compositeScore));
+
+    const sampleSymbols: SetupSymbolSample[] = g.allTrades
+      .slice(-5)
+      .reverse()
+      .map((x) => ({
+        symbol: x.symbol,
+        time: x.signalTime,
+        timeIst: formatIstTimestamp(x.signalTime),
+        ctfWt1: r2(x.ctfWt1),
+        ctfWtBars: x.ctfWtBars,
+        ctfTsi: r2(x.ctfTsi),
+        ctfTsiBars: x.ctfTsiBars,
+        htfWt1: r2(x.htfWt1),
+        htfWtBars: 0,
+        htfTsi: r2(x.htfTsi),
+        htfTsiBars: 0,
+        netPct: r2(x.netPct),
+      }));
+
+    allBlueprints.push({
+      id: g.key,
+      rank: 0,
+      score: Math.round(compositeScore),
+      direction: g.direction,
+      timeframe,
+      watchlist: tfConfig.watchlist,
+      sessionWindow: tfConfig.sessionWindow,
+      ctfWtZone: g.ctfWtZone,
+      ctfWtFreshness: g.ctfWtFreshness,
+      ctfTsiZone: g.ctfTsiZone,
+      ctfTsiRegime: g.ctfTsiRegime,
+      htfWtZone: g.htfWtZone,
+      htfWtRegime: g.htfWtRegime,
+      htfTsiZone: g.htfTsiZone,
+      htfTsiRegime: g.htfTsiRegime,
+      spreadVelocityPref: expShare >= 0.45 ? 'EXPANDING' : 'FLAT',
+      avgSyncGap: r2(avgSyncGap),
+      avgCtfWt: r2(g.allTrades.reduce((s, x) => s + x.ctfWt1, 0) / total),
+      avgCtfTsi: r2(g.allTrades.reduce((s, x) => s + x.ctfTsi, 0) / total),
+      avgHtfWt: r2(g.allTrades.reduce((s, x) => s + x.htfWt1, 0) / total),
+      avgHtfTsi: r2(g.allTrades.reduce((s, x) => s + x.htfTsi, 0) / total),
+      totalSamples: total,
+      isSamples: isN,
+      oosSamples: oosN,
+      meetsMinSamples,
+      oosWinRate: r2(winRate),
+      top20HitRatePct: r2(top20HitRatePct),
+      oosProfitFactor: r2(pf),
+      oosAvgMovePct: r2(avgMove),
+      oosAvgMfePct: r2(avgMfe),
+      oosAvgMaePct: r2(avgMae),
+      isWinRate: r2(isWinRate),
+      sampleSymbols,
+    });
+  }
+
+  const rankBlueprints = (dir: SignalDirection) =>
+    allBlueprints
+      .filter((bp) => bp.direction === dir)
+      .sort((a, b) => {
+        if (a.meetsMinSamples !== b.meetsMinSamples) {
+          return a.meetsMinSamples ? -1 : 1;
+        }
+        return b.score - a.score || b.oosWinRate - a.oosWinRate || b.totalSamples - a.totalSamples;
+      })
+      .slice(0, 20)
+      .map((bp, idx) => ({ ...bp, rank: idx + 1 }));
+
+  const top20BullBlueprints = rankBlueprints('BULL');
+  const top20BearBlueprints = rankBlueprints('BEAR');
+  const provenRuleCount = [...top20BullBlueprints, ...top20BearBlueprints].filter(
+    (bp) => bp.meetsMinSamples
+  ).length;
+
+  let cumEq = 0;
+  let oosEq = 0;
+  const equityCurve: EquityPoint[] = [];
+  const equityStride = Math.max(1, Math.floor(rawTrades.length / 180));
+
+  for (let i = 0; i < rawTrades.length; i++) {
+    const t = rawTrades[i];
+    const split: 'IS' | 'OOS' = i < splitIdx ? 'IS' : 'OOS';
+    cumEq += t.netPct;
+    if (split === 'OOS') oosEq += t.netPct;
+    const bpId = `${timeframe}_${t.direction}_${t.ctfWtZone}_${t.ctfWtFreshness}_${t.ctfTsiRegime}_${t.htfWtZone}_${t.htfTsiRegime}`;
+
+    if (i % equityStride === 0 || i === rawTrades.length - 1) {
+      equityCurve.push({
+        index: i + 1,
+        time: t.exitTime,
+        timeIst: formatIstTimestamp(t.exitTime),
+        equityPct: r2(cumEq),
+        oosEquityPct: split === 'OOS' ? r2(oosEq) : null,
+        split,
+      });
+    }
+
+    finalizedTrades.push({
+      id: `it_${timeframe}_${i}_${t.symbol}_${t.signalTime}`,
+      symbol: t.symbol,
+      date: t.date,
+      timeframe,
+      direction: t.direction,
+      sessionBucket: t.sessionBucket,
+      setupId: bpId,
+      setupScore: scoreMap.get(bpId) ?? 55,
+      split,
+      signalTime: t.signalTime,
+      signalTimeIst: formatIstTimestamp(t.signalTime),
+      entryTime: t.entryTime,
+      entryPrice: r2(t.entryPrice),
+      exitTime: t.exitTime,
+      exitPrice: r2(t.exitPrice),
+      netPct: r2(t.netPct),
+      mfePct: r2(t.mfePct),
+      maePct: r2(t.maePct),
+      becameTop20: t.becameTop20,
+      spreadVelocity: t.spreadVelocity,
+      wtTsiSyncGap: t.wtTsiSyncGap,
+      ctfWt1: r2(t.ctfWt1),
+      ctfWtBars: t.ctfWtBars,
+      ctfTsi: r2(t.ctfTsi),
+      ctfTsiBars: t.ctfTsiBars,
+      htfWt1: r2(t.htfWt1),
+      htfTsi: r2(t.htfTsi),
+    });
+  }
+
+  const oosPool = rawTrades.slice(splitIdx);
+  const evalUniverse = oosPool.length > 0 ? oosPool : rawTrades;
+  const univWins = rawTrades.filter((x) => x.netPct > 0).length;
+  const oosWins = evalUniverse.filter((x) => x.netPct > 0);
+  const oosLosses = evalUniverse.filter((x) => x.netPct <= 0);
+  const oosGrossWin = oosWins.reduce((s, x) => s + x.netPct, 0);
+  const oosGrossLoss = Math.abs(oosLosses.reduce((s, x) => s + x.netPct, 0));
+  const top20HitCount = rawTrades.filter((x) => x.becameTop20).length;
+
+  const provenPool = [...top20BullBlueprints, ...top20BearBlueprints].filter(
+    (bp) => bp.meetsMinSamples
+  );
+  const effectiveLivePool =
+    provenPool.length > 0 ? provenPool : [...top20BullBlueprints, ...top20BearBlueprints];
+
+  const liveBull: LiveReversalAlert[] = [];
+  const liveBear: LiveReversalAlert[] = [];
+
+  for (const b of bundles) {
+    const candlesByTf = {
+      '5m': b.candles5m,
+      '60m': b.candles60m,
+      '1D': b.candles1D,
+      '1W': b.candles1W,
+    };
+    const evalRes = evaluateLiveIntradayForSymbol({
+      symbol: b.symbol,
+      ctf: timeframe,
+      candlesByTf,
+      provenBlueprints: effectiveLivePool,
+    });
+    if (evalRes.pick) {
+      if (evalRes.pick.direction === 'BULL') liveBull.push(evalRes.pick);
+      else liveBear.push(evalRes.pick);
+    }
+  }
+
+  const rankLive = (arr: LiveReversalAlert[]) =>
+    arr
+      .sort(
+        (a, b) =>
+          b.setupScore - a.setupScore ||
+          (b.top20HitRate ?? 0) - (a.top20HitRate ?? 0) ||
+          a.ctfWtBars - b.ctfWtBars
+      )
+      .slice(0, 20)
+      .map((item, idx) => ({ ...item, setupRank: idx + 1 }));
+
+  const tfResult: IntradayBacktestRunResult = {
+    runId: `${runId}_${timeframe}`,
+    config: tfConfig,
+    createdAt: new Date().toISOString(),
+    providerUsed: activeProviderId,
+    symbolsEvaluated: bundles.length,
+    daysCaptured: days.length,
+    totalSignalsTested: rawTrades.length,
+    exhaustionBlockedCount,
+    isSplitCutoffTime,
+    isSplitCutoffIst,
+    segment1Summary,
+    segment1HeatmapBull,
+    segment1HeatmapBear,
+    segment1RecentCaptures: allCaptures.slice(0, 120),
+    segment2Summary: {
+      universeWinRate: rawTrades.length ? r2((univWins / rawTrades.length) * 100) : 0,
+      oosWinRate: evalUniverse.length ? r2((oosWins.length / evalUniverse.length) * 100) : 0,
+      top20HitRatePct: rawTrades.length ? r2((top20HitCount / rawTrades.length) * 100) : 0,
+      oosProfitFactor:
+        oosGrossLoss > 0 ? r2(oosGrossWin / oosGrossLoss) : oosGrossWin > 0 ? 3.5 : 0,
+      oosAvgMovePct: evalUniverse.length
+        ? r2(evalUniverse.reduce((s, x) => s + x.netPct, 0) / evalUniverse.length)
+        : 0,
+      oosAvgMfePct: evalUniverse.length
+        ? r2(evalUniverse.reduce((s, x) => s + x.mfePct, 0) / evalUniverse.length)
+        : 0,
+      oosAvgMaePct: evalUniverse.length
+        ? r2(evalUniverse.reduce((s, x) => s + x.maePct, 0) / evalUniverse.length)
+        : 0,
+      provenRulesCount: provenRuleCount,
+      rulesTested: groups.size,
+    },
+    top20BullBlueprints,
+    top20BearBlueprints,
+    equityCurve,
+    trades: finalizedTrades.slice(-400).reverse(),
+    segment3LiveBull: rankLive(liveBull),
+    segment3LiveBear: rankLive(liveBear),
+    segment3UpdatedAt: new Date().toISOString(),
+  };
+
+  latestIntradayMemoryRuns.set(
+    makeIntradayMemKey(
+      timeframe,
+      tfConfig.watchlist,
+      tfConfig.sessionWindow,
+      tfConfig.holdExitMode
+    ),
+    tfResult
+  );
+  saveIntradayBacktestRun(tfResult);
+
+  return tfResult;
+}
+
 export async function runIntradayBacktest(
   config: IntradayBacktestConfig
 ): Promise<IntradayBacktestRunResult> {
@@ -947,7 +1605,7 @@ export async function runIntradayBacktest(
     currentSymbol: null,
     tradesFound: 0,
     stage: 'capturing_top20',
-    message: 'Loading intraday history and capturing 30-day Top-20 daily performers...',
+    message: 'Loading 5m, 1H, 1D & 1W history and capturing 30-day Top-20 performers...',
     startedAt: new Date().toISOString(),
     finishedAt: null,
   };
@@ -967,596 +1625,119 @@ export async function runIntradayBacktest(
         : defaultCap;
     const symbols = allSymbols.slice(0, scanLimit);
 
-    currentIntradayProgress.totalSymbols = symbols.length;
+    currentIntradayProgress.totalSymbols = symbols.length * 3;
 
+    // Load 5m, 60m, 1D, and 1W bundles ONCE per symbol for simultaneous calibration
     const bundles = await loadSymbolIntradayHistory({
       symbols,
       isUpstox,
-      include5m: config.timeframe === '5m',
+      include5m: true,
       include60m: true,
+      include1W: true,
       forceRefresh: false,
     });
 
-    // Segment 1: 30-day Top-20 Daily Performers Capture
+    // Segment 1: 30-day Top-20 Daily Performers Capture across 5m, 60m & 1D checkpoints
     const { days, top20BullSetByDate, top20BearSetByDate } = buildTop20DaysFromBundles(bundles);
     const allCaptures: Top20PerformerCapture[] = [];
     for (const d of days) {
       allCaptures.push(...d.bullTop20, ...d.bearTop20);
     }
 
-    const bullCaps = allCaptures.filter((c) => c.direction === 'BULL');
-    const bearCaps = allCaptures.filter((c) => c.direction === 'BEAR');
-
-    const getLaunchSnap = (c: Top20PerformerCapture): OscCheckpointSnapshot | null =>
-      config.timeframe === '5m' ? c.checkpoints5m?.launch ?? null : c.checkpoints60m?.launch ?? null;
-
-    const bullLaunches = bullCaps.map(getLaunchSnap).filter((x): x is OscCheckpointSnapshot => x !== null);
-    const bearLaunches = bearCaps.map(getLaunchSnap).filter((x): x is OscCheckpointSnapshot => x !== null);
-
-    const segment1Summary = {
-      top20BullSamples: bullCaps.length,
-      top20BearSamples: bearCaps.length,
-      avgBullDayPct: bullCaps.length ? r2(bullCaps.reduce((s, c) => s + c.dayReturnPct, 0) / bullCaps.length) : 0,
-      avgBearDayPct: bearCaps.length ? r2(bearCaps.reduce((s, c) => s + c.dayReturnPct, 0) / bearCaps.length) : 0,
-      avgBullPeakPct: bullCaps.length ? r2(bullCaps.reduce((s, c) => s + c.peakMovePct, 0) / bullCaps.length) : 0,
-      avgBearPeakPct: bearCaps.length ? r2(bearCaps.reduce((s, c) => s + c.peakMovePct, 0) / bearCaps.length) : 0,
-      bullExpandingLaunchPct: bullLaunches.length
-        ? r2(
-            (bullLaunches.filter((s) => s.wtSpreadVelocity === 'EXPANDING').length /
-              bullLaunches.length) *
-              100
-          )
-        : 0,
-      bearExpandingLaunchPct: bearLaunches.length
-        ? r2(
-            (bearLaunches.filter((s) => s.wtSpreadVelocity === 'EXPANDING').length /
-              bearLaunches.length) *
-              100
-          )
-        : 0,
-      avgBullSyncGap: bullLaunches.length
-        ? r2(bullLaunches.reduce((s, x) => s + x.wtTsiSyncGap, 0) / bullLaunches.length)
-        : 0,
-      avgBearSyncGap: bearLaunches.length
-        ? r2(bearLaunches.reduce((s, x) => s + x.wtTsiSyncGap, 0) / bearLaunches.length)
-        : 0,
+    const snapKey = `${activeProvider.id}|top20|${config.watchlist}`;
+    const top20Payload: IntradayTop20CapturePayload = {
+      watchlist: config.watchlist,
+      providerUsed: activeProvider.id,
+      updatedAt: new Date().toISOString(),
+      symbolsScanned: bundles.length,
+      daysCaptured: days.length,
+      scanning: false,
+      scanProgress: null,
+      days,
     };
+    top20MemoryCache.set(snapKey, { payload: top20Payload, cachedAt: Date.now() });
+    saveIntradayTop20Snapshot(snapKey, top20Payload);
 
-    const segment1HeatmapBull = buildHeatmapFromTop20(
-      allCaptures,
-      config.timeframe,
-      config.sessionWindow,
-      'BULL'
-    );
-    const segment1HeatmapBear = buildHeatmapFromTop20(
-      allCaptures,
-      config.timeframe,
-      config.sessionWindow,
-      'BEAR'
-    );
+    // Calibrate ALL THREE timeframes simultaneously: 5M+1H, 1H+1D, and 1D+1W
+    const tfs: Array<{ tf: IntradayScanTf; label: string }> = [
+      { tf: '5m', label: '5M+1H (1/3)' },
+      { tf: '60m', label: '1H+1D (2/3)' },
+      { tf: '1D', label: '1D+1W (3/3)' },
+    ];
 
-    // Save captured Top-20 payload if both TFs were present or update cache gracefully
-    if (config.timeframe === '5m') {
-      const snapKey = `${activeProvider.id}|top20|${config.watchlist}`;
-      const payload: IntradayTop20CapturePayload = {
-        watchlist: config.watchlist,
-        providerUsed: activeProvider.id,
-        updatedAt: new Date().toISOString(),
-        symbolsScanned: bundles.length,
-        daysCaptured: days.length,
-        scanning: false,
-        scanProgress: null,
+    const resultsByTf: Partial<Record<IntradayScanTf, IntradayBacktestRunResult>> = {};
+    let totalTradesAcrossTfs = 0;
+    let totalProvenRulesAcrossTfs = 0;
+
+    for (let tfIdx = 0; tfIdx < tfs.length; tfIdx++) {
+      const { tf, label } = tfs[tfIdx];
+      const tfRes = await simulateIntradayForTimeframe({
+        runId,
+        timeframe: tf,
+        config,
+        activeProviderId: activeProvider.id,
+        bundles,
         days,
-      };
-      top20MemoryCache.set(snapKey, { payload, cachedAt: Date.now() });
-      saveIntradayTop20Snapshot(snapKey, payload);
+        allCaptures,
+        top20BullSetByDate,
+        top20BearSetByDate,
+        progressOffset: tfIdx * bundles.length,
+        baseTradesFound: totalTradesAcrossTfs,
+        tfStepLabel: label,
+      });
+      resultsByTf[tf] = tfRes;
+      totalTradesAcrossTfs += tfRes.totalSignalsTested;
+      totalProvenRulesAcrossTfs += tfRes.segment2Summary.provenRulesCount;
     }
 
-    // Segment 2: Full-Universe All-Stocks Simulation (Winners + Non-Winners)
-    currentIntradayProgress.stage = 'simulating';
-    currentIntradayProgress.message = `Simulating ${config.timeframe} triggers across ${bundles.length} watchlist stocks...`;
-
-    const htfTf: CandleTf = config.timeframe === '5m' ? '60m' : '1D';
-    const rawTrades: RawIntradaySimTrade[] = [];
-    let exhaustionBlockedCount = 0;
-    const roundTripCostPct = (config.costBps * 2) / 100; // default 6.5 * 2 = 13 bps = 0.13%
-    const cooldownBars = config.timeframe === '5m' ? 4 : 2;
-    const maxHoldBars =
-      config.holdExitMode === '6b'
-        ? 6
-        : config.holdExitMode === '12b'
-          ? 12
-          : config.holdExitMode === '24b'
-            ? 24
-            : 75;
+    // Immediate post-calibration Top-3 session backfill sweep across 5m, 1H, and 1D (non-destructive INSERT OR IGNORE)
+    currentIntradayProgress.message = 'Backfilling qualifying Top-3 session alerts across 5m, 1H & 1D...';
+    const top3Config = getTop3IntradayBlueprintsForAlerts(config.watchlist);
+    const backfillHits: IntradayTop3Alert[] = [];
 
     for (let bIdx = 0; bIdx < bundles.length; bIdx++) {
-      if (bIdx > 0 && bIdx % 6 === 0) {
+      if (bIdx > 0 && bIdx % 8 === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
       const b = bundles[bIdx];
-      currentIntradayProgress.processedSymbols = bIdx + 1;
-      currentIntradayProgress.currentSymbol = b.symbol;
-
-      const ctfCandles = config.timeframe === '5m' ? b.candles5m : b.candles60m;
-      const htfCandles = config.timeframe === '5m' ? b.candles60m : b.candles1D;
-      const series = buildCausalSeries(ctfCandles, htfTf, htfCandles);
-      if (series.length < 75) continue;
-
-      let lastBullSignalIdx = -999;
-      let lastBearSignalIdx = -999;
-
-      for (let i = 55; i < series.length - 2; i++) {
-        const { candle, dateKey, ctf: snapCtf, htf: snapHtf } = series[i];
-        const mins = getIstMinutesOfDay(candle.time);
-        if (mins > 915) continue; // Avoid triggers in final 10 minutes
-        const sessionBucket = classifySessionWindow(candle.time);
-        if (config.sessionWindow !== 'ALL' && sessionBucket !== config.sessionWindow) {
-          continue;
-        }
-        if (snapCtf.wtRegime === 'NEUTRAL') continue;
-        const dir: SignalDirection = snapCtf.wtRegime;
-        const isBull = dir === 'BULL';
-
-        if (i - (isBull ? lastBullSignalIdx : lastBearSignalIdx) < cooldownBars) {
-          continue;
-        }
-
-        if (isIntradayExhaustionBlocked(dir, snapCtf, snapHtf)) {
-          exhaustionBlockedCount++;
-          continue;
-        }
-
-        const freshWt = snapCtf.wtBars >= 1 && snapCtf.wtBars <= 3;
-        const freshTsi = snapCtf.tsiBars >= 1 && snapCtf.tsiBars <= 3 && snapCtf.tsiRegime === dir;
-        if (!freshWt && !freshTsi) continue;
-        if (isBull && snapCtf.wt1 > 22) continue;
-        if (!isBull && snapCtf.wt1 < -22) continue;
-
-        if (isBull) lastBullSignalIdx = i;
-        else lastBearSignalIdx = i;
-
-        const nextCandle = series[i + 1].candle;
-        const entryTime = nextCandle.time;
-        const entryPrice = nextCandle.open > 0 ? nextCandle.open : candle.close;
-        if (!(entryPrice > 0)) continue;
-
-        let exitIdx = Math.min(series.length - 1, i + 1 + maxHoldBars - 1);
-        if (config.holdExitMode === 'eod_1520') {
-          let eodIdx = i + 1;
-          for (let j = i + 1; j < series.length; j++) {
-            const jDate = series[j].dateKey;
-            if (jDate !== dateKey) break;
-            eodIdx = j;
-            if (getIstMinutesOfDay(series[j].candle.time) >= 920) {
-              break;
-            }
-          }
-          exitIdx = eodIdx;
-        }
-
-        let maxFav = 0;
-        let maxAdv = 0;
-        for (let j = i + 1; j <= exitIdx; j++) {
-          const fc = series[j].candle;
-          const fav = isBull
-            ? ((fc.high - entryPrice) / entryPrice) * 100
-            : ((entryPrice - fc.low) / entryPrice) * 100;
-          const adv = isBull
-            ? ((fc.low - entryPrice) / entryPrice) * 100
-            : ((entryPrice - fc.high) / entryPrice) * 100;
-          if (fav > maxFav) maxFav = fav;
-          if (adv < maxAdv) maxAdv = adv;
-        }
-
-        const exitCandle = series[exitIdx].candle;
-        const exitPrice = exitCandle.close;
-        const rawPct = isBull
-          ? ((exitPrice - entryPrice) / entryPrice) * 100
-          : ((entryPrice - exitPrice) / entryPrice) * 100;
-        if (!Number.isFinite(rawPct) || Math.abs(rawPct) > 22) continue;
-
-        const netPct = rawPct - roundTripCostPct;
-        const becameTop20 = isBull
-          ? Boolean(top20BullSetByDate.get(dateKey)?.has(b.symbol))
-          : Boolean(top20BearSetByDate.get(dateKey)?.has(b.symbol));
-
-        rawTrades.push({
-          symbol: b.symbol,
-          date: dateKey,
-          direction: dir,
-          sessionBucket,
-          signalTime: candle.time,
-          entryTime,
-          entryPrice,
-          exitTime: exitCandle.time,
-          exitPrice,
-          netPct,
-          mfePct: Math.max(0, maxFav),
-          maePct: Math.min(0, maxAdv),
-          becameTop20,
-          spreadVelocity: computeSpreadVelocity(snapCtf.wtSpread, snapCtf.prevWtSpread1),
-          wtTsiSyncGap: Math.abs(snapCtf.wtBars - snapCtf.tsiBars),
-          ctfWt1: snapCtf.wt1,
-          ctfWtBars: snapCtf.wtBars,
-          ctfWtZone: classifyOscZone(snapCtf.wt1),
-          ctfWtFreshness: bucketFreshness(snapCtf.wtBars),
-          ctfTsi: snapCtf.scaledTsi,
-          ctfTsiBars: snapCtf.tsiBars,
-          ctfTsiZone: classifyOscZone(snapCtf.scaledTsi),
-          ctfTsiRegime: snapCtf.tsiRegime,
-          htfWt1: snapHtf.wt1,
-          htfWtRegime: snapHtf.wtRegime,
-          htfWtZone: classifyOscZone(snapHtf.wt1),
-          htfTsi: snapHtf.scaledTsi,
-          htfTsiRegime: snapHtf.tsiRegime,
-          htfTsiZone: classifyOscZone(snapHtf.scaledTsi),
-        });
-      }
-      currentIntradayProgress.tradesFound = rawTrades.length;
-    }
-
-    currentIntradayProgress.stage = 'ranking';
-    currentIntradayProgress.message = 'Computing 70% IS / 30% OOS walk-forward Top-20 blueprints...';
-
-    rawTrades.sort((a, b) => a.signalTime - b.signalTime);
-    const splitIdx = Math.floor(rawTrades.length * 0.7);
-    const isSplitCutoffTime =
-      rawTrades.length > 0
-        ? rawTrades[Math.min(rawTrades.length - 1, splitIdx)].signalTime
-        : Math.floor(Date.now() / 1000);
-    const isSplitCutoffIst = formatIstTimestamp(isSplitCutoffTime);
-
-    interface BpGroup {
-      key: string;
-      direction: SignalDirection;
-      ctfWtZone: OscZone;
-      ctfWtFreshness: FreshnessBucket;
-      ctfTsiZone: OscZone;
-      ctfTsiRegime: OscRegime;
-      htfWtZone: OscZone;
-      htfWtRegime: OscRegime;
-      htfTsiZone: OscZone;
-      htfTsiRegime: OscRegime;
-      isTrades: RawIntradaySimTrade[];
-      oosTrades: RawIntradaySimTrade[];
-      allTrades: RawIntradaySimTrade[];
-    }
-
-    const groups = new Map<string, BpGroup>();
-    const finalizedTrades: IntradayBacktestTrade[] = [];
-
-    for (let i = 0; i < rawTrades.length; i++) {
-      const t = rawTrades[i];
-      const split: 'IS' | 'OOS' = i < splitIdx ? 'IS' : 'OOS';
-      const bpId = `${config.timeframe}_${t.direction}_${t.ctfWtZone}_${t.ctfWtFreshness}_${t.ctfTsiRegime}_${t.htfWtZone}_${t.htfTsiRegime}`;
-      let g = groups.get(bpId);
-      if (!g) {
-        g = {
-          key: bpId,
-          direction: t.direction,
-          ctfWtZone: t.ctfWtZone,
-          ctfWtFreshness: t.ctfWtFreshness,
-          ctfTsiZone: t.ctfTsiZone,
-          ctfTsiRegime: t.ctfTsiRegime,
-          htfWtZone: t.htfWtZone,
-          htfWtRegime: t.htfWtRegime,
-          htfTsiZone: t.htfTsiZone,
-          htfTsiRegime: t.htfTsiRegime,
-          isTrades: [],
-          oosTrades: [],
-          allTrades: [],
-        };
-        groups.set(bpId, g);
-      }
-      g.allTrades.push(t);
-      if (split === 'IS') g.isTrades.push(t);
-      else g.oosTrades.push(t);
-    }
-
-    const scoreMap = new Map<string, number>();
-    const allBlueprints: IntradayBlueprint[] = [];
-
-    for (const g of groups.values()) {
-      const total = g.allTrades.length;
-      const isN = g.isTrades.length;
-      const oosN = g.oosTrades.length;
-      if (total < 5) continue;
-
-      const evalPool = oosN >= 3 ? g.oosTrades : g.allTrades;
-      const wins = evalPool.filter((x) => x.netPct > 0);
-      const losses = evalPool.filter((x) => x.netPct <= 0);
-      const winRate = (wins.length / evalPool.length) * 100;
-      const grossWin = wins.reduce((s, x) => s + x.netPct, 0);
-      const grossLoss = Math.abs(losses.reduce((s, x) => s + x.netPct, 0));
-      const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 3.5 : 1;
-      const avgMove = evalPool.reduce((s, x) => s + x.netPct, 0) / evalPool.length;
-      const avgMfe = evalPool.reduce((s, x) => s + x.mfePct, 0) / evalPool.length;
-      const avgMae = evalPool.reduce((s, x) => s + x.maePct, 0) / evalPool.length;
-      const isWinRate = isN
-        ? (g.isTrades.filter((x) => x.netPct > 0).length / isN) * 100
-        : winRate;
-
-      const top20Hits = g.allTrades.filter((x) => x.becameTop20).length;
-      const top20HitRatePct = (top20Hits / total) * 100;
-      const expShare =
-        g.allTrades.filter((x) => x.spreadVelocity === 'EXPANDING').length / total;
-      const avgSyncGap = g.allTrades.reduce((s, x) => s + x.wtTsiSyncGap, 0) / total;
-
-      const meetsMinSamples = total >= INTRADAY_MIN_SAMPLES && oosN >= INTRADAY_MIN_OOS_SAMPLES;
-      const compositeScore = clamp(
-        winRate * 0.45 +
-          Math.min(pf, 3.0) * 10 +
-          clamp(avgMove * 10, -10, 20) +
-          top20HitRatePct * 0.35 +
-          (meetsMinSamples ? 12 : 0),
-        10,
-        99
-      );
-
-      scoreMap.set(g.key, Math.round(compositeScore));
-
-      const sampleSymbols: SetupSymbolSample[] = g.allTrades
-        .slice(-5)
-        .reverse()
-        .map((x) => ({
-          symbol: x.symbol,
-          time: x.signalTime,
-          timeIst: formatIstTimestamp(x.signalTime),
-          ctfWt1: r2(x.ctfWt1),
-          ctfWtBars: x.ctfWtBars,
-          ctfTsi: r2(x.ctfTsi),
-          ctfTsiBars: x.ctfTsiBars,
-          htfWt1: r2(x.htfWt1),
-          htfWtBars: 0,
-          htfTsi: r2(x.htfTsi),
-          htfTsiBars: 0,
-          netPct: r2(x.netPct),
-        }));
-
-      allBlueprints.push({
-        id: g.key,
-        rank: 0,
-        score: Math.round(compositeScore),
-        direction: g.direction,
-        timeframe: config.timeframe,
-        watchlist: config.watchlist,
-        sessionWindow: config.sessionWindow,
-        ctfWtZone: g.ctfWtZone,
-        ctfWtFreshness: g.ctfWtFreshness,
-        ctfTsiZone: g.ctfTsiZone,
-        ctfTsiRegime: g.ctfTsiRegime,
-        htfWtZone: g.htfWtZone,
-        htfWtRegime: g.htfWtRegime,
-        htfTsiZone: g.htfTsiZone,
-        htfTsiRegime: g.htfTsiRegime,
-        spreadVelocityPref: expShare >= 0.45 ? 'EXPANDING' : 'FLAT',
-        avgSyncGap: r2(avgSyncGap),
-        avgCtfWt: r2(g.allTrades.reduce((s, x) => s + x.ctfWt1, 0) / total),
-        avgCtfTsi: r2(g.allTrades.reduce((s, x) => s + x.ctfTsi, 0) / total),
-        avgHtfWt: r2(g.allTrades.reduce((s, x) => s + x.htfWt1, 0) / total),
-        avgHtfTsi: r2(g.allTrades.reduce((s, x) => s + x.htfTsi, 0) / total),
-        totalSamples: total,
-        isSamples: isN,
-        oosSamples: oosN,
-        meetsMinSamples,
-        oosWinRate: r2(winRate),
-        top20HitRatePct: r2(top20HitRatePct),
-        oosProfitFactor: r2(pf),
-        oosAvgMovePct: r2(avgMove),
-        oosAvgMfePct: r2(avgMfe),
-        oosAvgMaePct: r2(avgMae),
-        isWinRate: r2(isWinRate),
-        sampleSymbols,
-      });
-    }
-
-    const rankBlueprints = (dir: SignalDirection) =>
-      allBlueprints
-        .filter((bp) => bp.direction === dir)
-        .sort((a, b) => {
-          if (a.meetsMinSamples !== b.meetsMinSamples) {
-            return a.meetsMinSamples ? -1 : 1;
-          }
-          return b.score - a.score || b.oosWinRate - a.oosWinRate || b.totalSamples - a.totalSamples;
-        })
-        .slice(0, 20)
-        .map((bp, idx) => ({ ...bp, rank: idx + 1 }));
-
-    const top20BullBlueprints = rankBlueprints('BULL');
-    const top20BearBlueprints = rankBlueprints('BEAR');
-    const provenRuleCount = [...top20BullBlueprints, ...top20BearBlueprints].filter(
-      (bp) => bp.meetsMinSamples
-    ).length;
-
-    // Build Equity Curve + finalized trade log
-    let cumEq = 0;
-    let oosEq = 0;
-    const equityCurve: EquityPoint[] = [];
-    const equityStride = Math.max(1, Math.floor(rawTrades.length / 180));
-
-    for (let i = 0; i < rawTrades.length; i++) {
-      const t = rawTrades[i];
-      const split: 'IS' | 'OOS' = i < splitIdx ? 'IS' : 'OOS';
-      cumEq += t.netPct;
-      if (split === 'OOS') oosEq += t.netPct;
-      const bpId = `${config.timeframe}_${t.direction}_${t.ctfWtZone}_${t.ctfWtFreshness}_${t.ctfTsiRegime}_${t.htfWtZone}_${t.htfTsiRegime}`;
-
-      if (i % equityStride === 0 || i === rawTrades.length - 1) {
-        equityCurve.push({
-          index: i + 1,
-          time: t.exitTime,
-          timeIst: formatIstTimestamp(t.exitTime),
-          equityPct: r2(cumEq),
-          oosEquityPct: split === 'OOS' ? r2(oosEq) : null,
-          split,
-        });
-      }
-
-      finalizedTrades.push({
-        id: `it_${i}_${t.symbol}_${t.signalTime}`,
-        symbol: t.symbol,
-        date: t.date,
-        timeframe: config.timeframe,
-        direction: t.direction,
-        sessionBucket: t.sessionBucket,
-        setupId: bpId,
-        setupScore: scoreMap.get(bpId) ?? 55,
-        split,
-        signalTime: t.signalTime,
-        signalTimeIst: formatIstTimestamp(t.signalTime),
-        entryTime: t.entryTime,
-        entryPrice: r2(t.entryPrice),
-        exitTime: t.exitTime,
-        exitPrice: r2(t.exitPrice),
-        netPct: r2(t.netPct),
-        mfePct: r2(t.mfePct),
-        maePct: r2(t.maePct),
-        becameTop20: t.becameTop20,
-        spreadVelocity: t.spreadVelocity,
-        wtTsiSyncGap: t.wtTsiSyncGap,
-        ctfWt1: r2(t.ctfWt1),
-        ctfWtBars: t.ctfWtBars,
-        ctfTsi: r2(t.ctfTsi),
-        ctfTsiBars: t.ctfTsiBars,
-        htfWt1: r2(t.htfWt1),
-        htfTsi: r2(t.htfTsi),
-      });
-    }
-
-    const oosPool = rawTrades.slice(splitIdx);
-    const evalUniverse = oosPool.length > 0 ? oosPool : rawTrades;
-    const univWins = rawTrades.filter((x) => x.netPct > 0).length;
-    const oosWins = evalUniverse.filter((x) => x.netPct > 0);
-    const oosLosses = evalUniverse.filter((x) => x.netPct <= 0);
-    const oosGrossWin = oosWins.reduce((s, x) => s + x.netPct, 0);
-    const oosGrossLoss = Math.abs(oosLosses.reduce((s, x) => s + x.netPct, 0));
-    const top20HitCount = rawTrades.filter((x) => x.becameTop20).length;
-
-    // Segment 3: Next-Day / Current-Session Favorable Top 20 Screener
-    const provenPool = [...top20BullBlueprints, ...top20BearBlueprints].filter(
-      (bp) => bp.meetsMinSamples
-    );
-    const effectiveLivePool =
-      provenPool.length > 0 ? provenPool : [...top20BullBlueprints, ...top20BearBlueprints];
-
-    const liveBull: LiveReversalAlert[] = [];
-    const liveBear: LiveReversalAlert[] = [];
-    const top3SegmentBlueprints = [
-      ...sortAndPickTop3Blueprints(top20BullBlueprints, 'BULL'),
-      ...sortAndPickTop3Blueprints(top20BearBlueprints, 'BEAR'),
-    ];
-    const top3RankLookup = new Map<string, 1 | 2 | 3>();
-    sortAndPickTop3Blueprints(top20BullBlueprints, 'BULL').forEach((bp, i) =>
-      top3RankLookup.set(bp.id, (i + 1) as 1 | 2 | 3)
-    );
-    sortAndPickTop3Blueprints(top20BearBlueprints, 'BEAR').forEach((bp, i) =>
-      top3RankLookup.set(bp.id, (i + 1) as 1 | 2 | 3)
-    );
-    const segment3Top3Hits: IntradayTop3Alert[] = [];
-
-    for (const b of bundles) {
       const candlesByTf = {
         '5m': b.candles5m,
         '60m': b.candles60m,
         '1D': b.candles1D,
+        '1W': b.candles1W,
       };
-      const evalRes = evaluateLiveIntradayForSymbol({
-        symbol: b.symbol,
-        ctf: config.timeframe,
-        candlesByTf,
-        provenBlueprints: effectiveLivePool,
-      });
-      if (evalRes.pick) {
-        if (evalRes.pick.direction === 'BULL') liveBull.push(evalRes.pick);
-        else liveBear.push(evalRes.pick);
-      }
-
-      if (top3SegmentBlueprints.length > 0) {
-        const hit = evaluateTop3IntradayMatchForSymbol({
+      for (const { tf } of tfs) {
+        const hits = evaluateTop3IntradayBackfillForSymbol({
           symbol: b.symbol,
-          ctf: config.timeframe,
+          ctf: tf,
           candlesByTf,
-          top3Blueprints: top3SegmentBlueprints,
-          top3RankLookup,
+          top3Blueprints: top3Config.blueprintsByTf[tf],
+          top3RankLookup: top3Config.rankLookupByTf[tf],
           providerUsed: activeProvider.id,
         });
-        if (hit) segment3Top3Hits.push(hit);
+        if (hits.length > 0) {
+          backfillHits.push(...hits);
+        }
       }
     }
 
-    if (segment3Top3Hits.length > 0) {
-      saveIntradayTop3Alerts(segment3Top3Hits);
+    if (backfillHits.length > 0) {
+      saveIntradayTop3Alerts(backfillHits);
     }
-
-    const rankLive = (arr: LiveReversalAlert[]) =>
-      arr
-        .sort(
-          (a, b) =>
-            b.setupScore - a.setupScore ||
-            (b.top20HitRate ?? 0) - (a.top20HitRate ?? 0) ||
-            a.ctfWtBars - b.ctfWtBars
-        )
-        .slice(0, 20)
-        .map((item, idx) => ({ ...item, setupRank: idx + 1 }));
-
-    const result: IntradayBacktestRunResult = {
-      runId,
-      config,
-      createdAt: new Date().toISOString(),
-      providerUsed: activeProvider.id,
-      symbolsEvaluated: bundles.length,
-      daysCaptured: days.length,
-      totalSignalsTested: rawTrades.length,
-      exhaustionBlockedCount,
-      isSplitCutoffTime,
-      isSplitCutoffIst,
-      segment1Summary,
-      segment1HeatmapBull,
-      segment1HeatmapBear,
-      segment1RecentCaptures: allCaptures.slice(0, 120),
-      segment2Summary: {
-        universeWinRate: rawTrades.length ? r2((univWins / rawTrades.length) * 100) : 0,
-        oosWinRate: evalUniverse.length ? r2((oosWins.length / evalUniverse.length) * 100) : 0,
-        top20HitRatePct: rawTrades.length ? r2((top20HitCount / rawTrades.length) * 100) : 0,
-        oosProfitFactor:
-          oosGrossLoss > 0 ? r2(oosGrossWin / oosGrossLoss) : oosGrossWin > 0 ? 3.5 : 0,
-        oosAvgMovePct: evalUniverse.length
-          ? r2(evalUniverse.reduce((s, x) => s + x.netPct, 0) / evalUniverse.length)
-          : 0,
-        oosAvgMfePct: evalUniverse.length
-          ? r2(evalUniverse.reduce((s, x) => s + x.mfePct, 0) / evalUniverse.length)
-          : 0,
-        oosAvgMaePct: evalUniverse.length
-          ? r2(evalUniverse.reduce((s, x) => s + x.maePct, 0) / evalUniverse.length)
-          : 0,
-        provenRulesCount: provenRuleCount,
-        rulesTested: groups.size,
-      },
-      top20BullBlueprints,
-      top20BearBlueprints,
-      equityCurve,
-      trades: finalizedTrades.slice(-400).reverse(),
-      segment3LiveBull: rankLive(liveBull),
-      segment3LiveBear: rankLive(liveBear),
-      segment3UpdatedAt: new Date().toISOString(),
-    };
-
-    latestIntradayMemoryRun = result;
-    saveIntradayBacktestRun(result);
 
     currentIntradayProgress = {
       ...currentIntradayProgress,
       running: false,
+      timeframe: config.timeframe,
       stage: 'completed',
-      processedSymbols: symbols.length,
+      processedSymbols: symbols.length * 3,
       currentSymbol: null,
-      tradesFound: rawTrades.length,
-      message: `Completed ${config.timeframe} Intraday Backtest across ${bundles.length} stocks (${rawTrades.length} signals, ${provenRuleCount} proven rules).`,
+      tradesFound: totalTradesAcrossTfs,
+      message: `Completed simultaneous 5M+1H, 1H+1D & 1D+1W calibration across ${bundles.length} stocks (${totalTradesAcrossTfs} signals, ${totalProvenRulesAcrossTfs} proven rules, ${backfillHits.length} Top-3 session hits).`,
       finishedAt: new Date().toISOString(),
     };
 
-    return result;
+    return resultsByTf[config.timeframe] ?? resultsByTf['5m']!;
   } catch (err) {
     currentIntradayProgress = {
       ...currentIntradayProgress,
@@ -1584,7 +1765,9 @@ export function startIntradayBacktestAsync(
 }
 
 export function getIntradayRequiredTfs(ctf: IntradayScanTf): CandleTf[] {
-  return ctf === '5m' ? ['5m', '60m'] : ['60m', '1D'];
+  if (ctf === '5m') return ['5m', '60m'];
+  if (ctf === '60m') return ['60m', '1D'];
+  return ['1D', '1W'];
 }
 
 export function getProvenIntradayBlueprintsForLive(
@@ -1616,7 +1799,7 @@ function sortAndPickTop3Blueprints(
   direction: SignalDirection
 ): IntradayBlueprint[] {
   return [...blueprints]
-    .filter((bp) => bp.direction === direction)
+    .filter((bp) => bp.direction === direction && bp.htfTsiRegime === direction)
     .sort((a, b) => {
       const aProven = a.totalSamples >= INTRADAY_MIN_SAMPLES && a.oosSamples >= INTRADAY_MIN_OOS_SAMPLES;
       const bProven = b.totalSamples >= INTRADAY_MIN_SAMPLES && b.oosSamples >= INTRADAY_MIN_OOS_SAMPLES;
@@ -1668,7 +1851,8 @@ function toTop3LevelItem(
 
 function pickCombinedTop3Items(
   items5m: IntradayTop3LevelItem[],
-  items60m: IntradayTop3LevelItem[]
+  items60m: IntradayTop3LevelItem[],
+  items1D: IntradayTop3LevelItem[]
 ): IntradayTop3LevelItem[] {
   const rankSort = (a: IntradayTop3LevelItem, b: IntradayTop3LevelItem) => {
     if (a.meetsMinSamples !== b.meetsMinSamples) return a.meetsMinSamples ? -1 : 1;
@@ -1680,18 +1864,21 @@ function pickCombinedTop3Items(
     );
   };
 
-  // Ensure both 5m and 1H best levels appear immediately in Combined Top 3 when both exist
-  if (items5m.length > 0 && items60m.length > 0) {
-    const first5m = items5m[0];
-    const first60m = items60m[0];
-    const rest = [...items5m.slice(1), ...items60m.slice(1)].sort(rankSort);
-    const chosen = [first5m, first60m, ...rest].slice(0, 3).sort(rankSort);
-    return chosen.map((item, idx) => ({ ...item, rank: (idx + 1) as 1 | 2 | 3 }));
+  // Ensure #1 level from each available timeframe (5m, 1H, 1D) surfaces in Combined Top 3
+  const leads: IntradayTop3LevelItem[] = [];
+  const rest: IntradayTop3LevelItem[] = [];
+  for (const list of [items5m, items60m, items1D]) {
+    if (list.length > 0) {
+      leads.push(list[0]);
+      rest.push(...list.slice(1));
+    }
   }
+  leads.sort(rankSort);
+  rest.sort(rankSort);
 
-  return [...items5m, ...items60m]
-    .sort(rankSort)
+  return [...leads, ...rest]
     .slice(0, 3)
+    .sort(rankSort)
     .map((item, idx) => ({ ...item, rank: (idx + 1) as 1 | 2 | 3 }));
 }
 
@@ -1701,11 +1888,14 @@ export function getTop3IntradayBlueprintsForAlerts(watchlist?: WatchlistKey): {
 } {
   const bp5 = getProvenIntradayBlueprintsForLive('5m', watchlist).blueprints;
   const bp60 = getProvenIntradayBlueprintsForLive('60m', watchlist).blueprints;
+  const bp1D = getProvenIntradayBlueprintsForLive('1D', watchlist).blueprints;
 
   const bull5 = sortAndPickTop3Blueprints(bp5, 'BULL');
   const bear5 = sortAndPickTop3Blueprints(bp5, 'BEAR');
   const bull60 = sortAndPickTop3Blueprints(bp60, 'BULL');
   const bear60 = sortAndPickTop3Blueprints(bp60, 'BEAR');
+  const bull1D = sortAndPickTop3Blueprints(bp1D, 'BULL');
+  const bear1D = sortAndPickTop3Blueprints(bp1D, 'BEAR');
 
   const map5 = new Map<string, 1 | 2 | 3>();
   bull5.forEach((b, i) => map5.set(b.id, (i + 1) as 1 | 2 | 3));
@@ -1715,14 +1905,20 @@ export function getTop3IntradayBlueprintsForAlerts(watchlist?: WatchlistKey): {
   bull60.forEach((b, i) => map60.set(b.id, (i + 1) as 1 | 2 | 3));
   bear60.forEach((b, i) => map60.set(b.id, (i + 1) as 1 | 2 | 3));
 
+  const map1D = new Map<string, 1 | 2 | 3>();
+  bull1D.forEach((b, i) => map1D.set(b.id, (i + 1) as 1 | 2 | 3));
+  bear1D.forEach((b, i) => map1D.set(b.id, (i + 1) as 1 | 2 | 3));
+
   return {
     blueprintsByTf: {
       '5m': [...bull5, ...bear5],
       '60m': [...bull60, ...bear60],
+      '1D': [...bull1D, ...bear1D],
     },
     rankLookupByTf: {
       '5m': map5,
       '60m': map60,
+      '1D': map1D,
     },
   };
 }
@@ -1733,6 +1929,9 @@ export function getTop3IntradayLevels(watchlist: WatchlistKey = 'fno'): Intraday
 
   const res60 = getPersistedIntradayBlueprints('60m', watchlist);
   const bp60Raw = res60.blueprints.length > 0 ? res60.blueprints : getPersistedIntradayBlueprints('60m').blueprints;
+
+  const res1D = getPersistedIntradayBlueprints('1D', watchlist);
+  const bp1DRaw = res1D.blueprints.length > 0 ? res1D.blueprints : getPersistedIntradayBlueprints('1D').blueprints;
 
   const bull5 = sortAndPickTop3Blueprints(bp5Raw, 'BULL').map((bp, i) =>
     toTop3LevelItem(bp, (i + 1) as 1 | 2 | 3)
@@ -1746,45 +1945,61 @@ export function getTop3IntradayLevels(watchlist: WatchlistKey = 'fno'): Intraday
   const bear60 = sortAndPickTop3Blueprints(bp60Raw, 'BEAR').map((bp, i) =>
     toTop3LevelItem(bp, (i + 1) as 1 | 2 | 3)
   );
+  const bull1D = sortAndPickTop3Blueprints(bp1DRaw, 'BULL').map((bp, i) =>
+    toTop3LevelItem(bp, (i + 1) as 1 | 2 | 3)
+  );
+  const bear1D = sortAndPickTop3Blueprints(bp1DRaw, 'BEAR').map((bp, i) =>
+    toTop3LevelItem(bp, (i + 1) as 1 | 2 | 3)
+  );
 
   return {
     watchlist,
     updatedAt: new Date().toISOString(),
     has5mBlueprints: bp5Raw.length > 0,
     has60mBlueprints: bp60Raw.length > 0,
+    has1dBlueprints: bp1DRaw.length > 0,
     combined: {
-      bull: pickCombinedTop3Items(bull5, bull60),
-      bear: pickCombinedTop3Items(bear5, bear60),
+      bull: pickCombinedTop3Items(bull5, bull60, bull1D),
+      bear: pickCombinedTop3Items(bear5, bear60, bear1D),
     },
     byTimeframe: {
       '5m': { bull: bull5, bear: bear5 },
       '60m': { bull: bull60, bear: bear60 },
+      '1D': { bull: bull1D, bear: bear1D },
     },
   };
 }
 
-export function evaluateTop3IntradayMatchForSymbol(params: {
+export function evaluateTop3AtIndex(params: {
   symbol: string;
   ctf: IntradayScanTf;
-  candlesByTf: Partial<Record<CandleTf, Candle[]>>;
+  series: BarOscPair[];
+  idx: number;
   top3Blueprints: IntradayBlueprint[];
   top3RankLookup: Map<string, 1 | 2 | 3>;
   providerUsed: DataProviderId;
 }): IntradayTop3Alert | null {
   if (params.top3Blueprints.length === 0) return null;
 
-  const evalRes = evaluateLiveIntradayForSymbol({
+  const evalRes = evaluateLiveIntradayAtIndex({
     symbol: params.symbol,
     ctf: params.ctf,
-    candlesByTf: params.candlesByTf,
+    series: params.series,
+    idx: params.idx,
     provenBlueprints: params.top3Blueprints,
   });
 
   if (!evalRes.pick) return null;
 
   const pick = evalRes.pick;
+  // Strict HTF TSI directional gate: Bullish requires Bullish HTF TSI; Bearish requires Bearish HTF TSI
+  if (pick.htfTsiRegime !== pick.direction) return null;
+
   const matchedBp = params.top3Blueprints.find(
-    (bp) => bp.id === pick.setupId && bp.direction === pick.direction
+    (bp) =>
+      bp.id === pick.setupId &&
+      bp.direction === pick.direction &&
+      bp.htfTsiRegime === pick.direction
   );
   if (!matchedBp) return null;
 
@@ -1848,5 +2063,80 @@ export function evaluateTop3IntradayMatchForSymbol(params: {
     providerUsed: params.providerUsed,
     createdAt: new Date().toISOString(),
   };
+}
+
+export function evaluateTop3IntradayBackfillForSymbol(params: {
+  symbol: string;
+  ctf: IntradayScanTf;
+  candlesByTf: Partial<Record<CandleTf, Candle[]>>;
+  top3Blueprints: IntradayBlueprint[];
+  top3RankLookup: Map<string, 1 | 2 | 3>;
+  providerUsed: DataProviderId;
+}): IntradayTop3Alert[] {
+  if (params.top3Blueprints.length === 0) return [];
+  const ctfCandles = params.candlesByTf[params.ctf] ?? [];
+  const htfTf: CandleTf =
+    params.ctf === '5m' ? '60m' : params.ctf === '60m' ? '1D' : '1W';
+  let htfCandles = params.candlesByTf[htfTf] ?? [];
+  if (params.ctf === '1D' && htfCandles.length < 30 && ctfCandles.length >= 60) {
+    htfCandles = buildWeeklyFromDaily(ctfCandles);
+  }
+  if (ctfCandles.length < 60 || htfCandles.length < 25) return [];
+
+  const series = buildCausalSeries(ctfCandles, htfTf, htfCandles);
+  if (series.length < 50) return [];
+
+  // Backfill recent bars across session & recent days:
+  // 5m: up to last 150 bars (today + prior NSE session), 60m: up to last 30 bars, 1D: up to last 10 bars
+  const lookbackBars = params.ctf === '5m' ? 150 : params.ctf === '60m' ? 30 : 10;
+  const startIdx = Math.max(49, series.length - lookbackBars);
+  const hits: IntradayTop3Alert[] = [];
+
+  for (let idx = startIdx; idx < series.length; idx++) {
+    const hit = evaluateTop3AtIndex({
+      symbol: params.symbol,
+      ctf: params.ctf,
+      series,
+      idx,
+      top3Blueprints: params.top3Blueprints,
+      top3RankLookup: params.top3RankLookup,
+      providerUsed: params.providerUsed,
+    });
+    if (hit) hits.push(hit);
+  }
+
+  return hits;
+}
+
+export function evaluateTop3IntradayMatchForSymbol(params: {
+  symbol: string;
+  ctf: IntradayScanTf;
+  candlesByTf: Partial<Record<CandleTf, Candle[]>>;
+  top3Blueprints: IntradayBlueprint[];
+  top3RankLookup: Map<string, 1 | 2 | 3>;
+  providerUsed: DataProviderId;
+}): IntradayTop3Alert | null {
+  if (params.top3Blueprints.length === 0) return null;
+  const ctfCandles = params.candlesByTf[params.ctf] ?? [];
+  const htfTf: CandleTf =
+    params.ctf === '5m' ? '60m' : params.ctf === '60m' ? '1D' : '1W';
+  let htfCandles = params.candlesByTf[htfTf] ?? [];
+  if (params.ctf === '1D' && htfCandles.length < 30 && ctfCandles.length >= 60) {
+    htfCandles = buildWeeklyFromDaily(ctfCandles);
+  }
+  if (ctfCandles.length < 60 || htfCandles.length < 25) return null;
+
+  const series = buildCausalSeries(ctfCandles, htfTf, htfCandles);
+  if (series.length < 50) return null;
+
+  return evaluateTop3AtIndex({
+    symbol: params.symbol,
+    ctf: params.ctf,
+    series,
+    idx: series.length - 1,
+    top3Blueprints: params.top3Blueprints,
+    top3RankLookup: params.top3RankLookup,
+    providerUsed: params.providerUsed,
+  });
 }
 

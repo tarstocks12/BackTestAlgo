@@ -28,6 +28,7 @@ import type {
   IntradayBacktestConfig,
   IntradayBacktestProgress,
   IntradayBacktestRunResult,
+  IntradayScanTf,
   IntradayTop3Alert,
   IntradayTop3AlertsPayload,
   IntradayTop3LevelsPayload,
@@ -40,6 +41,28 @@ import { playTop3AlertSound, unlockAlertAudio } from './utils/alertSound';
 const SEEN_TOP3_ALERTS_KEY = 'bta_seen_top3_alert_ids_v1';
 const SOUND_PREF_KEY = 'bta_top3_sound_enabled_v1';
 const DESKTOP_NOTIFY_PREF_KEY = 'bta_top3_desktop_notify_v1';
+const ALERT_LIMIT_PREF_KEY = 'bta_top3_alert_limit_v1';
+
+type Top3AlertLimit = 30 | 50 | 100;
+
+function readAlertLimitPref(): Top3AlertLimit {
+  try {
+    const raw = Number(window.localStorage.getItem(ALERT_LIMIT_PREF_KEY));
+    if (raw === 50 || raw === 100) return raw;
+    return 30;
+  } catch {
+    return 30;
+  }
+}
+
+function isLiveRecentAlert(a: IntradayTop3Alert): boolean {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ageSec = nowSec - a.barTime;
+  if (ageSec < 0) return true;
+  if (a.timeframe === '5m') return ageSec <= 30 * 60;
+  if (a.timeframe === '60m') return ageSec <= 90 * 60;
+  return ageSec <= 30 * 3600;
+}
 
 function readBoolPref(key: string, fallback: boolean): boolean {
   try {
@@ -98,7 +121,7 @@ interface ChartModalState {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('alerts');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('intraday');
   const [dataFeedStatus, setDataFeedStatus] = useState<DataFeedStatusPayload | null>(null);
   const [warehouseSummary, setWarehouseSummary] = useState<WarehouseSummary | null>(null);
 
@@ -134,11 +157,15 @@ export default function App() {
   const [htfProgress, setHtfProgress] = useState<HtfBacktestProgress | null>(null);
 
   const [intradayResult, setIntradayResult] = useState<IntradayBacktestRunResult | null>(null);
+  const [intradayResultsByTf, setIntradayResultsByTf] = useState<
+    Partial<Record<IntradayScanTf, IntradayBacktestRunResult>>
+  >({});
   const [intradayProgress, setIntradayProgress] = useState<IntradayBacktestProgress | null>(null);
 
   const [top3Levels, setTop3Levels] = useState<IntradayTop3LevelsPayload | null>(null);
   const [top3Alerts, setTop3Alerts] = useState<IntradayTop3Alert[]>([]);
   const [top3Toasts, setTop3Toasts] = useState<IntradayTop3Alert[]>([]);
+  const [alertLimit, setAlertLimit] = useState<Top3AlertLimit>(() => readAlertLimitPref());
 
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readBoolPref(SOUND_PREF_KEY, true));
   const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(() =>
@@ -153,8 +180,12 @@ export default function App() {
   );
 
   const seenAlertIdsRef = useRef<Set<string> | null>(null);
+  const alertLimitRef = useRef<Top3AlertLimit>(alertLimit);
   const soundEnabledRef = useRef(soundEnabled);
   const desktopNotifyRef = useRef(desktopNotifyEnabled);
+  useEffect(() => {
+    alertLimitRef.current = alertLimit;
+  }, [alertLimit]);
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
@@ -243,6 +274,11 @@ export default function App() {
         if (!res.ok) return;
         const data = await res.json();
         if (data.progress) setIntradayProgress(data.progress);
+        if (data.resultsByTimeframe && typeof data.resultsByTimeframe === 'object') {
+          setIntradayResultsByTf(
+            data.resultsByTimeframe as Partial<Record<IntradayScanTf, IntradayBacktestRunResult>>
+          );
+        }
         if (data.hasResult && data.result) {
           setIntradayResult(data.result as IntradayBacktestRunResult);
         }
@@ -270,29 +306,38 @@ export default function App() {
     setTop3Toasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const fetchTop3Alerts = useCallback(async () => {
-    try {
-      const res = await fetch('/api/intraday-backtest/alerts?limit=30');
-      if (!res.ok) return;
-      const data = (await res.json()) as IntradayTop3AlertsPayload;
-      const incoming = Array.isArray(data.alerts) ? data.alerts : [];
-      setTop3Alerts(incoming);
+  const fetchTop3Alerts = useCallback(
+    async (options?: { limit?: Top3AlertLimit; suppressNotify?: boolean }) => {
+      try {
+        const limitToUse = options?.limit ?? alertLimitRef.current;
+        const res = await fetch(`/api/intraday-backtest/alerts?limit=${limitToUse}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as IntradayTop3AlertsPayload;
+        const incoming = Array.isArray(data.alerts) ? data.alerts : [];
+        setTop3Alerts(incoming);
 
-      if (seenAlertIdsRef.current === null) {
-        // First load: seed memory + localStorage with existing IDs so page load never replays old alerts
-        const seed = readSeenAlertIds();
-        for (const a of incoming) seed.add(a.id);
-        seenAlertIdsRef.current = seed;
-        writeSeenAlertIds(seed);
-        return;
-      }
+        if (seenAlertIdsRef.current === null) {
+          // First load: seed memory + localStorage with existing IDs so page load never replays old alerts
+          const seed = readSeenAlertIds();
+          for (const a of incoming) seed.add(a.id);
+          seenAlertIdsRef.current = seed;
+          writeSeenAlertIds(seed);
+          return;
+        }
 
-      const newlyArrived = incoming.filter((a) => !seenAlertIdsRef.current!.has(a.id));
-      if (newlyArrived.length > 0) {
+        const newlyArrived = incoming.filter((a) => !seenAlertIdsRef.current!.has(a.id));
+        if (newlyArrived.length === 0) return;
+
         for (const a of newlyArrived) seenAlertIdsRef.current.add(a.id);
         writeSeenAlertIds(seenAlertIdsRef.current);
 
-        const burst = newlyArrived.slice(0, 4);
+        // Do not chime or pop toasts on historical backfill, calibration completion, or history limit switches
+        if (options?.suppressNotify) return;
+
+        const liveHits = newlyArrived.filter(isLiveRecentAlert);
+        if (liveHits.length === 0) return;
+
+        const burst = liveHits.slice(0, 4);
         setTop3Toasts((prev) => {
           const merged = [...burst, ...prev];
           const seen = new Set<string>();
@@ -311,7 +356,7 @@ export default function App() {
           }, 12000);
         }
 
-        const lead = newlyArrived[0];
+        const lead = liveHits[0];
         if (soundEnabledRef.current) {
           void playTop3AlertSound(lead.direction);
         }
@@ -322,7 +367,7 @@ export default function App() {
           window.Notification.permission === 'granted'
         ) {
           try {
-            const tfLabel = lead.timeframe === '60m' ? '1H' : '5m';
+            const tfLabel = lead.timeframe === '60m' ? '1H' : lead.timeframe;
             const n = new window.Notification(
               `${lead.direction} Top-3 #${lead.top3Rank}: ${lead.symbol} (${tfLabel})`,
               {
@@ -339,11 +384,26 @@ export default function App() {
             // ignore desktop notification errors
           }
         }
+      } catch {
+        // ignore transient network errors
       }
-    } catch {
-      // ignore transient network errors
-    }
-  }, [dismissTop3Toast]);
+    },
+    [dismissTop3Toast]
+  );
+
+  const handleAlertLimitChange = useCallback(
+    (nextLimit: Top3AlertLimit) => {
+      alertLimitRef.current = nextLimit;
+      setAlertLimit(nextLimit);
+      try {
+        window.localStorage.setItem(ALERT_LIMIT_PREF_KEY, String(nextLimit));
+      } catch {
+        // ignore storage quota errors
+      }
+      void fetchTop3Alerts({ limit: nextLimit, suppressNotify: true });
+    },
+    [fetchTop3Alerts]
+  );
 
   useEffect(() => {
     fetchDataFeed();
@@ -384,15 +444,17 @@ export default function App() {
     };
   }, []);
 
-  // Poll persisted Top-3 level alerts every 15s and keep intraday live scan ticking every 95s when on other tabs
+  // Poll persisted Top-3 level alerts every 15s and keep intraday live scan ticking every 95s across all 3 timeframes
   useEffect(() => {
     const alertPollId = window.setInterval(() => {
       void fetchTop3Alerts();
     }, 15000);
     const liveTriggerId = window.setInterval(() => {
-      void fetch('/api/alerts/live?source=intraday&watchlist=fno&timeframes=5m,60m').catch(
-        () => null
-      );
+      void fetch(
+        `/api/alerts/live?source=intraday&watchlist=${encodeURIComponent(intradayConfig.watchlist)}&timeframes=5m,60m,1D`
+      )
+        .then(() => fetchTop3Alerts())
+        .catch(() => null);
       void fetchTop3Levels(intradayConfig.watchlist);
     }, 95000);
     return () => {
@@ -481,13 +543,13 @@ export default function App() {
             setBannerError(prog.message || 'Intraday backtest failed');
           } else {
             await fetchLatestIntradayBacktest(
-              prog.timeframe,
+              intradayConfig.timeframe,
               prog.watchlist,
               prog.sessionWindow,
               prog.holdExitMode
             );
             await fetchTop3Levels(prog.watchlist);
-            await fetchTop3Alerts();
+            await fetchTop3Alerts({ suppressNotify: true });
             await fetchWarehouse();
           }
         }
@@ -505,6 +567,7 @@ export default function App() {
   }, [
     intradayProgress?.running,
     intradayProgress?.runId,
+    intradayConfig.timeframe,
     fetchLatestIntradayBacktest,
     fetchTop3Levels,
     fetchTop3Alerts,
@@ -607,13 +670,13 @@ export default function App() {
             setBannerError(prog.message || 'Intraday backtest failed');
           } else {
             await fetchLatestIntradayBacktest(
-              prog.timeframe,
+              intradayConfig.timeframe,
               prog.watchlist,
               prog.sessionWindow,
               prog.holdExitMode
             );
             await fetchTop3Levels(prog.watchlist);
-            await fetchTop3Alerts();
+            await fetchTop3Alerts({ suppressNotify: true });
             await fetchWarehouse();
           }
         }
@@ -678,8 +741,8 @@ export default function App() {
   }
 
   const navItems: { id: ActiveTab; label: string; icon: typeof Activity }[] = [
-    { id: 'alerts', label: 'Live Alerts', icon: Activity },
-    { id: 'intraday', label: 'Intraday Backtest', icon: Zap },
+    { id: 'intraday', label: 'Live Alerts', icon: Zap },
+    { id: 'alerts', label: 'Algo Alerts', icon: Activity },
     { id: 'xtsi', label: 'X TSI Scanner', icon: Flame },
     { id: 'wavetrend', label: 'WaveTrend Scanner', icon: Waves },
     { id: 'swing', label: 'Swing Trades', icon: Compass },
@@ -711,7 +774,7 @@ export default function App() {
           {/* Zone 1: Brand */}
           <button
             type="button"
-            onClick={() => setActiveTab('alerts')}
+            onClick={() => setActiveTab('intraday')}
             className="flex items-center gap-2.5 shrink-0 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 rounded-md"
           >
             <div className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center font-mono-num text-xs font-bold text-emerald-400">
@@ -816,6 +879,7 @@ export default function App() {
             config={intradayConfig}
             onConfigChange={setIntradayConfig}
             result={intradayResult}
+            resultsByTimeframe={intradayResultsByTf}
             progress={intradayProgress}
             onRunBacktest={handleRunIntradayBacktest}
             onOpenChart={(symbol, tf, tradeOverlay) =>
@@ -823,13 +887,15 @@ export default function App() {
             }
             top3Levels={top3Levels}
             top3Alerts={top3Alerts}
+            alertLimit={alertLimit}
+            onAlertLimitChange={handleAlertLimitChange}
             soundEnabled={soundEnabled}
             onToggleSound={handleToggleSound}
             onTestSound={handleTestSound}
             desktopNotifyEnabled={desktopNotifyEnabled}
             desktopNotifyPermission={desktopNotifyPermission}
             onToggleDesktopNotify={handleToggleDesktopNotify}
-            onRefreshAlerts={fetchTop3Alerts}
+            onRefreshAlerts={() => void fetchTop3Alerts({ suppressNotify: true })}
           />
         )}
 
