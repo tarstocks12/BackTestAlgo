@@ -3,6 +3,7 @@ import type {
   CandleTf,
   HtfSetupBlueprint,
   HtfSetupFilter,
+  IntradayTop3Alert,
   LayaCalibrationSummary,
   LiveAlertScanProgress,
   LiveAlertsPayload,
@@ -51,8 +52,10 @@ import {
 } from '../indicators/upstoxEnrichment.ts';
 import {
   evaluateLiveIntradayForSymbol,
+  evaluateTop3IntradayMatchForSymbol,
   getIntradayRequiredTfs,
   getProvenIntradayBlueprintsForLive,
+  getTop3IntradayBlueprintsForAlerts,
   runIntradayBacktest,
 } from '../backtest/intradayTop20Engine.ts';
 import {
@@ -62,6 +65,7 @@ import {
   getPersistedHtfBlueprints,
   getPersistedIntradayBlueprints,
   getStoredCandles,
+  saveIntradayTop3Alerts,
   saveLiveAlertSnapshot,
 } from '../storage/candleStore.ts';
 
@@ -95,15 +99,27 @@ async function ensureProvenBlueprintsReady(source: LiveAlertSource): Promise<voi
     if (source === 'intraday') {
       const bp5 = getPersistedIntradayBlueprints('5m').blueprints;
       const bp60 = getPersistedIntradayBlueprints('60m').blueprints;
-      if (bp5.length > 0 || bp60.length > 0) return;
-      await runIntradayBacktest({
-        watchlist: 'fno',
-        timeframe: '5m',
-        sessionWindow: 'ALL',
-        holdExitMode: '12b',
-        costBps: 6.5,
-        maxSymbols: 45,
-      });
+      if (bp5.length === 0) {
+        await runIntradayBacktest({
+          watchlist: 'fno',
+          timeframe: '5m',
+          sessionWindow: 'ALL',
+          holdExitMode: '12b',
+          costBps: 6.5,
+          maxSymbols: 45,
+        });
+      }
+      if (bp60.length === 0) {
+        await runIntradayBacktest({
+          watchlist: 'fno',
+          timeframe: '60m',
+          sessionWindow: 'ALL',
+          holdExitMode: '12b',
+          costBps: 6.5,
+          maxSymbols: 45,
+        });
+      }
+      return;
     } else if (source === 'explorer') {
       const persisted = filterProvenExplorer(getPersistedBlueprints().blueprints);
       if (persisted.length > 0) return;
@@ -802,6 +818,9 @@ async function executeLiveReversalScan(params: {
       (intradayTfs.includes('5m') ? bp5.blueprints.length : 0) +
       (intradayTfs.includes('60m') ? bp60.blueprints.length : 0);
 
+    const top3Config = getTop3IntradayBlueprintsForAlerts(params.watchlist);
+    const top3AlertsToSave: IntradayTop3Alert[] = [];
+
     let cursor = 0;
     const workers = Array.from({ length: Math.min(8, Math.max(1, symbols.length)) }, async () => {
       while (cursor < symbols.length) {
@@ -828,14 +847,27 @@ async function executeLiveReversalScan(params: {
             if (evalRes.blockedByExhaustion) {
               exhaustionBlockedCount++;
             }
-            if (!evalRes.pick) continue;
+            if (evalRes.pick) {
+              const finalPick = isUpstoxMode
+                ? applyUpstoxVolVwapAndAtr(evalRes.pick, candlesByTf, quote)
+                : evalRes.pick;
 
-            const finalPick = isUpstoxMode
-              ? applyUpstoxVolVwapAndAtr(evalRes.pick, candlesByTf, quote)
-              : evalRes.pick;
+              if (finalPick.direction === 'BULL') bullAlerts.push(finalPick);
+              else bearAlerts.push(finalPick);
+            }
 
-            if (finalPick.direction === 'BULL') bullAlerts.push(finalPick);
-            else bearAlerts.push(finalPick);
+            // Evaluate strictly against Top-3 optimal 5m & 1H entry levels for notification alerts
+            const top3Hit = evaluateTop3IntradayMatchForSymbol({
+              symbol: sym,
+              ctf: itf,
+              candlesByTf,
+              top3Blueprints: top3Config.blueprintsByTf[itf],
+              top3RankLookup: top3Config.rankLookupByTf[itf],
+              providerUsed: effectiveProviderId,
+            });
+            if (top3Hit) {
+              top3AlertsToSave.push(top3Hit);
+            }
           }
         } catch {
           // continue on symbol error
@@ -851,6 +883,10 @@ async function executeLiveReversalScan(params: {
     });
 
     await Promise.all(workers);
+
+    if (top3AlertsToSave.length > 0) {
+      saveIntradayTop3Alerts(top3AlertsToSave);
+    }
 
     const rankIntradayAlerts = (list: LiveReversalAlert[]) =>
       list

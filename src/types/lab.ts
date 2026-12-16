@@ -1057,5 +1057,101 @@ export interface IntradayBacktestRunResult {
   segment3UpdatedAt: string;
 }
 
+export interface IntradayTop3LevelItem {
+  rank: 1 | 2 | 3;
+  timeframe: IntradayScanTf;
+  direction: SignalDirection;
+  blueprintId: string;
+  watchlist: WatchlistKey;
+  score: number;
+  oosWinRate: number;
+  oosProfitFactor: number;
+  top20HitRatePct: number;
+  oosAvgMovePct: number;
+  totalSamples: number;
+  oosSamples: number;
+  meetsMinSamples: boolean;
+  avgCtfWt: number;
+  ctfWtZone: OscZone;
+  ctfWtFreshness: FreshnessBucket;
+  avgCtfTsi: number;
+  ctfTsiZone: OscZone;
+  ctfTsiRegime: OscRegime;
+  avgHtfWt: number;
+  htfWtZone: OscZone;
+  htfWtRegime: OscRegime;
+  avgHtfTsi: number;
+  htfTsiZone: OscZone;
+  htfTsiRegime: OscRegime;
+  avgSyncGap: number;
+  spreadVelocityPref: SpreadVelocity;
+}
+
+export interface IntradayTop3LevelsPayload {
+  watchlist: WatchlistKey;
+  updatedAt: string;
+  has5mBlueprints: boolean;
+  has60mBlueprints: boolean;
+  combined: {
+    bull: IntradayTop3LevelItem[];
+    bear: IntradayTop3LevelItem[];
+  };
+  byTimeframe: {
+    '5m': {
+      bull: IntradayTop3LevelItem[];
+      bear: IntradayTop3LevelItem[];
+    };
+    '60m': {
+      bull: IntradayTop3LevelItem[];
+      bear: IntradayTop3LevelItem[];
+    };
+  };
+}
+
+export interface IntradayTop3Alert {
+  id: string;
+  symbol: string;
+  timeframe: IntradayScanTf;
+  direction: SignalDirection;
+  barTime: number;
+  barTimeIst: string;
+  ltp: number;
+  top3Rank: 1 | 2 | 3;
+  blueprintId: string;
+  blueprintScore: number;
+  signalScore: number;
+  ctfWt1: number;
+  ctfWtRegime: OscRegime;
+  ctfWtBars: number;
+  ctfWtZone: OscZone;
+  ctfTsi: number;
+  ctfTsiRegime: OscRegime;
+  ctfTsiBars: number;
+  ctfTsiZone: OscZone;
+  htfWt1: number;
+  htfWtRegime: OscRegime;
+  htfWtBars: number;
+  htfWtZone: OscZone;
+  htfTsi: number;
+  htfTsiRegime: OscRegime;
+  htfTsiBars: number;
+  htfTsiZone: OscZone;
+  spreadVelocity: SpreadVelocity;
+  wtTsiSyncGap: number;
+  sessionBucket: Exclude<IntradaySessionWindow, 'ALL'>;
+  top20HitRatePct: number;
+  oosWinRate: number;
+  providerUsed: DataProviderId;
+  createdAt: string;
+}
+
+export interface IntradayTop3AlertsPayload {
+  alerts: IntradayTop3Alert[];
+  bullAlerts: IntradayTop3Alert[];
+  bearAlerts: IntradayTop3Alert[];
+  totalCount: number;
+  updatedAt: string;
+}
+
 
 

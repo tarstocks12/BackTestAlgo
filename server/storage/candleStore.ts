@@ -12,6 +12,7 @@ import type {
   IntradayBacktestRunResult,
   IntradayBlueprint,
   IntradayScanTf,
+  IntradayTop3Alert,
   IntradayTop20CapturePayload,
   LiveAlertsPayload,
   LiveAlertSource,
@@ -180,6 +181,23 @@ export function getCandleDb(): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS idx_intraday_bp_lookup
       ON intraday_setup_blueprints(timeframe, watchlist, direction, rank);
+
+    CREATE TABLE IF NOT EXISTS intraday_top3_alerts (
+      id TEXT PRIMARY KEY,
+      symbol TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      bar_time INTEGER NOT NULL,
+      top3_rank INTEGER NOT NULL,
+      score REAL NOT NULL,
+      provider TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(symbol, timeframe, direction, bar_time)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_intraday_top3_alerts_time
+      ON intraday_top3_alerts(bar_time DESC, score DESC, created_at DESC);
   `);
 
   // Clear stale v1 (Pine-label/SMC) backtest runs while preserving all stored OHLCV candles!
@@ -1124,5 +1142,90 @@ export function getPersistedIntradayBlueprints(
     }
   }
   return { runId, blueprints };
+}
+
+export function saveIntradayTop3Alerts(alerts: IntradayTop3Alert[]): number {
+  if (!alerts.length) return 0;
+  const db = getCandleDb();
+  const stmt = db.prepare(`
+    INSERT OR IGNORE INTO intraday_top3_alerts (
+      id, symbol, timeframe, direction, bar_time, top3_rank, score, provider, payload_json, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  let inserted = 0;
+  db.exec('BEGIN');
+  try {
+    for (const a of alerts) {
+      const info = stmt.run(
+        a.id,
+        a.symbol,
+        a.timeframe,
+        a.direction,
+        Math.floor(a.barTime),
+        a.top3Rank,
+        a.signalScore,
+        a.providerUsed,
+        JSON.stringify(a),
+        a.createdAt
+      );
+      if (Number(info.changes) > 0) {
+        inserted++;
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return inserted;
+}
+
+export function getRecentIntradayTop3Alerts(
+  limit = 30,
+  provider?: DataProviderId
+): { alerts: IntradayTop3Alert[]; totalCount: number } {
+  const db = getCandleDb();
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+
+  const rows = provider
+    ? (db
+        .prepare(
+          `SELECT payload_json FROM intraday_top3_alerts
+           WHERE provider = ?
+           ORDER BY bar_time DESC, score DESC, created_at DESC
+           LIMIT ?`
+        )
+        .all(provider, safeLimit) as { payload_json: string }[])
+    : (db
+        .prepare(
+          `SELECT payload_json FROM intraday_top3_alerts
+           ORDER BY bar_time DESC, score DESC, created_at DESC
+           LIMIT ?`
+        )
+        .all(safeLimit) as { payload_json: string }[]);
+
+  const countRow = (provider
+    ? db
+        .prepare(`SELECT COUNT(*) as cnt FROM intraday_top3_alerts WHERE provider = ?`)
+        .get(provider)
+    : db.prepare(`SELECT COUNT(*) as cnt FROM intraday_top3_alerts`).get()) as
+    | { cnt: number }
+    | undefined;
+
+  const alerts: IntradayTop3Alert[] = [];
+  for (const r of rows) {
+    try {
+      alerts.push(JSON.parse(r.payload_json) as IntradayTop3Alert);
+    } catch {
+      // skip malformed payload
+    }
+  }
+
+  return {
+    alerts,
+    totalCount: Number(countRow?.cnt ?? alerts.length),
+  };
 }
 

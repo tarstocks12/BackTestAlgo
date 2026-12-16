@@ -12,6 +12,9 @@ import type {
   IntradayHoldExitMode,
   IntradayScanTf,
   IntradaySessionWindow,
+  IntradayTop3Alert,
+  IntradayTop3LevelItem,
+  IntradayTop3LevelsPayload,
   IntradayTop20CapturePayload,
   IntradayTop20FingerprintCell,
   LiveReversalAlert,
@@ -53,6 +56,7 @@ import {
   getStoredCandles,
   saveIntradayBacktestRun,
   saveIntradayTop20Snapshot,
+  saveIntradayTop3Alerts,
 } from '../storage/candleStore.ts';
 
 export const INTRADAY_MIN_SAMPLES = 20;
@@ -664,8 +668,8 @@ export async function getIntradayTop20Capture(params?: {
 
 export function scoreIntradayBlueprintMatch(
   bp: IntradayBlueprint,
-  ctf: OscSnapshot,
-  htf: OscSnapshot,
+  ctf: Pick<OscSnapshot, 'wt1' | 'wtBars' | 'scaledTsi' | 'tsiRegime' | 'wtRegime'>,
+  htf: Pick<OscSnapshot, 'wt1' | 'wtBars' | 'scaledTsi' | 'tsiRegime' | 'wtRegime'>,
   sessionBucket: Exclude<IntradaySessionWindow, 'ALL'>
 ): number {
   let sim = 0;
@@ -1438,21 +1442,51 @@ export async function runIntradayBacktest(
 
     const liveBull: LiveReversalAlert[] = [];
     const liveBear: LiveReversalAlert[] = [];
+    const top3SegmentBlueprints = [
+      ...sortAndPickTop3Blueprints(top20BullBlueprints, 'BULL'),
+      ...sortAndPickTop3Blueprints(top20BearBlueprints, 'BEAR'),
+    ];
+    const top3RankLookup = new Map<string, 1 | 2 | 3>();
+    sortAndPickTop3Blueprints(top20BullBlueprints, 'BULL').forEach((bp, i) =>
+      top3RankLookup.set(bp.id, (i + 1) as 1 | 2 | 3)
+    );
+    sortAndPickTop3Blueprints(top20BearBlueprints, 'BEAR').forEach((bp, i) =>
+      top3RankLookup.set(bp.id, (i + 1) as 1 | 2 | 3)
+    );
+    const segment3Top3Hits: IntradayTop3Alert[] = [];
+
     for (const b of bundles) {
+      const candlesByTf = {
+        '5m': b.candles5m,
+        '60m': b.candles60m,
+        '1D': b.candles1D,
+      };
       const evalRes = evaluateLiveIntradayForSymbol({
         symbol: b.symbol,
         ctf: config.timeframe,
-        candlesByTf: {
-          '5m': b.candles5m,
-          '60m': b.candles60m,
-          '1D': b.candles1D,
-        },
+        candlesByTf,
         provenBlueprints: effectiveLivePool,
       });
       if (evalRes.pick) {
         if (evalRes.pick.direction === 'BULL') liveBull.push(evalRes.pick);
         else liveBear.push(evalRes.pick);
       }
+
+      if (top3SegmentBlueprints.length > 0) {
+        const hit = evaluateTop3IntradayMatchForSymbol({
+          symbol: b.symbol,
+          ctf: config.timeframe,
+          candlesByTf,
+          top3Blueprints: top3SegmentBlueprints,
+          top3RankLookup,
+          providerUsed: activeProvider.id,
+        });
+        if (hit) segment3Top3Hits.push(hit);
+      }
+    }
+
+    if (segment3Top3Hits.length > 0) {
+      saveIntradayTop3Alerts(segment3Top3Hits);
     }
 
     const rankLive = (arr: LiveReversalAlert[]) =>
@@ -1576,3 +1610,243 @@ export function getProvenIntradayBlueprintsForLive(
   }
   return anyWl;
 }
+
+function sortAndPickTop3Blueprints(
+  blueprints: IntradayBlueprint[],
+  direction: SignalDirection
+): IntradayBlueprint[] {
+  return [...blueprints]
+    .filter((bp) => bp.direction === direction)
+    .sort((a, b) => {
+      const aProven = a.totalSamples >= INTRADAY_MIN_SAMPLES && a.oosSamples >= INTRADAY_MIN_OOS_SAMPLES;
+      const bProven = b.totalSamples >= INTRADAY_MIN_SAMPLES && b.oosSamples >= INTRADAY_MIN_OOS_SAMPLES;
+      if (aProven !== bProven) return aProven ? -1 : 1;
+      return (
+        b.score - a.score ||
+        b.oosWinRate - a.oosWinRate ||
+        b.top20HitRatePct - a.top20HitRatePct ||
+        b.totalSamples - a.totalSamples
+      );
+    })
+    .slice(0, 3);
+}
+
+function toTop3LevelItem(
+  bp: IntradayBlueprint,
+  rank: 1 | 2 | 3
+): IntradayTop3LevelItem {
+  return {
+    rank,
+    timeframe: bp.timeframe,
+    direction: bp.direction,
+    blueprintId: bp.id,
+    watchlist: bp.watchlist,
+    score: bp.score,
+    oosWinRate: bp.oosWinRate,
+    oosProfitFactor: bp.oosProfitFactor,
+    top20HitRatePct: bp.top20HitRatePct,
+    oosAvgMovePct: bp.oosAvgMovePct,
+    totalSamples: bp.totalSamples,
+    oosSamples: bp.oosSamples,
+    meetsMinSamples: bp.totalSamples >= INTRADAY_MIN_SAMPLES && bp.oosSamples >= INTRADAY_MIN_OOS_SAMPLES,
+    avgCtfWt: bp.avgCtfWt,
+    ctfWtZone: bp.ctfWtZone,
+    ctfWtFreshness: bp.ctfWtFreshness,
+    avgCtfTsi: bp.avgCtfTsi,
+    ctfTsiZone: bp.ctfTsiZone,
+    ctfTsiRegime: bp.ctfTsiRegime,
+    avgHtfWt: bp.avgHtfWt,
+    htfWtZone: bp.htfWtZone,
+    htfWtRegime: bp.htfWtRegime,
+    avgHtfTsi: bp.avgHtfTsi,
+    htfTsiZone: bp.htfTsiZone,
+    htfTsiRegime: bp.htfTsiRegime,
+    avgSyncGap: bp.avgSyncGap,
+    spreadVelocityPref: bp.spreadVelocityPref,
+  };
+}
+
+function pickCombinedTop3Items(
+  items5m: IntradayTop3LevelItem[],
+  items60m: IntradayTop3LevelItem[]
+): IntradayTop3LevelItem[] {
+  const rankSort = (a: IntradayTop3LevelItem, b: IntradayTop3LevelItem) => {
+    if (a.meetsMinSamples !== b.meetsMinSamples) return a.meetsMinSamples ? -1 : 1;
+    return (
+      b.score - a.score ||
+      b.oosWinRate - a.oosWinRate ||
+      b.top20HitRatePct - a.top20HitRatePct ||
+      b.totalSamples - a.totalSamples
+    );
+  };
+
+  // Ensure both 5m and 1H best levels appear immediately in Combined Top 3 when both exist
+  if (items5m.length > 0 && items60m.length > 0) {
+    const first5m = items5m[0];
+    const first60m = items60m[0];
+    const rest = [...items5m.slice(1), ...items60m.slice(1)].sort(rankSort);
+    const chosen = [first5m, first60m, ...rest].slice(0, 3).sort(rankSort);
+    return chosen.map((item, idx) => ({ ...item, rank: (idx + 1) as 1 | 2 | 3 }));
+  }
+
+  return [...items5m, ...items60m]
+    .sort(rankSort)
+    .slice(0, 3)
+    .map((item, idx) => ({ ...item, rank: (idx + 1) as 1 | 2 | 3 }));
+}
+
+export function getTop3IntradayBlueprintsForAlerts(watchlist?: WatchlistKey): {
+  blueprintsByTf: Record<IntradayScanTf, IntradayBlueprint[]>;
+  rankLookupByTf: Record<IntradayScanTf, Map<string, 1 | 2 | 3>>;
+} {
+  const bp5 = getProvenIntradayBlueprintsForLive('5m', watchlist).blueprints;
+  const bp60 = getProvenIntradayBlueprintsForLive('60m', watchlist).blueprints;
+
+  const bull5 = sortAndPickTop3Blueprints(bp5, 'BULL');
+  const bear5 = sortAndPickTop3Blueprints(bp5, 'BEAR');
+  const bull60 = sortAndPickTop3Blueprints(bp60, 'BULL');
+  const bear60 = sortAndPickTop3Blueprints(bp60, 'BEAR');
+
+  const map5 = new Map<string, 1 | 2 | 3>();
+  bull5.forEach((b, i) => map5.set(b.id, (i + 1) as 1 | 2 | 3));
+  bear5.forEach((b, i) => map5.set(b.id, (i + 1) as 1 | 2 | 3));
+
+  const map60 = new Map<string, 1 | 2 | 3>();
+  bull60.forEach((b, i) => map60.set(b.id, (i + 1) as 1 | 2 | 3));
+  bear60.forEach((b, i) => map60.set(b.id, (i + 1) as 1 | 2 | 3));
+
+  return {
+    blueprintsByTf: {
+      '5m': [...bull5, ...bear5],
+      '60m': [...bull60, ...bear60],
+    },
+    rankLookupByTf: {
+      '5m': map5,
+      '60m': map60,
+    },
+  };
+}
+
+export function getTop3IntradayLevels(watchlist: WatchlistKey = 'fno'): IntradayTop3LevelsPayload {
+  const res5 = getPersistedIntradayBlueprints('5m', watchlist);
+  const bp5Raw = res5.blueprints.length > 0 ? res5.blueprints : getPersistedIntradayBlueprints('5m').blueprints;
+
+  const res60 = getPersistedIntradayBlueprints('60m', watchlist);
+  const bp60Raw = res60.blueprints.length > 0 ? res60.blueprints : getPersistedIntradayBlueprints('60m').blueprints;
+
+  const bull5 = sortAndPickTop3Blueprints(bp5Raw, 'BULL').map((bp, i) =>
+    toTop3LevelItem(bp, (i + 1) as 1 | 2 | 3)
+  );
+  const bear5 = sortAndPickTop3Blueprints(bp5Raw, 'BEAR').map((bp, i) =>
+    toTop3LevelItem(bp, (i + 1) as 1 | 2 | 3)
+  );
+  const bull60 = sortAndPickTop3Blueprints(bp60Raw, 'BULL').map((bp, i) =>
+    toTop3LevelItem(bp, (i + 1) as 1 | 2 | 3)
+  );
+  const bear60 = sortAndPickTop3Blueprints(bp60Raw, 'BEAR').map((bp, i) =>
+    toTop3LevelItem(bp, (i + 1) as 1 | 2 | 3)
+  );
+
+  return {
+    watchlist,
+    updatedAt: new Date().toISOString(),
+    has5mBlueprints: bp5Raw.length > 0,
+    has60mBlueprints: bp60Raw.length > 0,
+    combined: {
+      bull: pickCombinedTop3Items(bull5, bull60),
+      bear: pickCombinedTop3Items(bear5, bear60),
+    },
+    byTimeframe: {
+      '5m': { bull: bull5, bear: bear5 },
+      '60m': { bull: bull60, bear: bear60 },
+    },
+  };
+}
+
+export function evaluateTop3IntradayMatchForSymbol(params: {
+  symbol: string;
+  ctf: IntradayScanTf;
+  candlesByTf: Partial<Record<CandleTf, Candle[]>>;
+  top3Blueprints: IntradayBlueprint[];
+  top3RankLookup: Map<string, 1 | 2 | 3>;
+  providerUsed: DataProviderId;
+}): IntradayTop3Alert | null {
+  if (params.top3Blueprints.length === 0) return null;
+
+  const evalRes = evaluateLiveIntradayForSymbol({
+    symbol: params.symbol,
+    ctf: params.ctf,
+    candlesByTf: params.candlesByTf,
+    provenBlueprints: params.top3Blueprints,
+  });
+
+  if (!evalRes.pick) return null;
+
+  const pick = evalRes.pick;
+  const matchedBp = params.top3Blueprints.find(
+    (bp) => bp.id === pick.setupId && bp.direction === pick.direction
+  );
+  if (!matchedBp) return null;
+
+  // Verify blueprint similarity meets strict Top-3 match threshold
+  const sim = scoreIntradayBlueprintMatch(
+    matchedBp,
+    {
+      wt1: pick.ctfWt1,
+      wtRegime: pick.ctfWtRegime,
+      wtBars: pick.ctfWtBars,
+      scaledTsi: pick.ctfTsi,
+      tsiRegime: pick.ctfTsiRegime,
+    },
+    {
+      wt1: pick.htfWt1,
+      wtRegime: pick.htfWtRegime,
+      wtBars: pick.htfWtBars,
+      scaledTsi: pick.htfTsi,
+      tsiRegime: pick.htfTsiRegime,
+    },
+    pick.sessionBucket ?? 'OPENING'
+  );
+
+  if (sim < 0.45) return null;
+
+  const rank = params.top3RankLookup.get(matchedBp.id) ?? 1;
+
+  return {
+    id: `top3_${pick.symbol}_${params.ctf}_${pick.direction}_${pick.triggerTime}`,
+    symbol: pick.symbol,
+    timeframe: params.ctf,
+    direction: pick.direction,
+    barTime: pick.triggerTime,
+    barTimeIst: pick.triggerTimeIst,
+    ltp: pick.ltp,
+    top3Rank: rank,
+    blueprintId: matchedBp.id,
+    blueprintScore: matchedBp.score,
+    signalScore: pick.setupScore,
+    ctfWt1: pick.ctfWt1,
+    ctfWtRegime: pick.ctfWtRegime,
+    ctfWtBars: pick.ctfWtBars,
+    ctfWtZone: pick.ctfWtZone,
+    ctfTsi: pick.ctfTsi,
+    ctfTsiRegime: pick.ctfTsiRegime,
+    ctfTsiBars: pick.ctfTsiBars,
+    ctfTsiZone: pick.ctfTsiZone,
+    htfWt1: pick.htfWt1,
+    htfWtRegime: pick.htfWtRegime,
+    htfWtBars: pick.htfWtBars,
+    htfWtZone: pick.htfWtZone,
+    htfTsi: pick.htfTsi,
+    htfTsiRegime: pick.htfTsiRegime,
+    htfTsiBars: pick.htfTsiBars,
+    htfTsiZone: pick.htfTsiZone,
+    spreadVelocity: pick.spreadVelocity ?? 'FLAT',
+    wtTsiSyncGap: pick.wtTsiSyncGap ?? 0,
+    sessionBucket: pick.sessionBucket ?? 'OPENING',
+    top20HitRatePct: matchedBp.top20HitRatePct,
+    oosWinRate: matchedBp.oosWinRate,
+    providerUsed: params.providerUsed,
+    createdAt: new Date().toISOString(),
+  };
+}
+

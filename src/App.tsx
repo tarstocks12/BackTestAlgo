@@ -1,5 +1,5 @@
 import { Activity, BarChart3, Compass, Flame, Layers, Play, Settings, Waves, Zap } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BacktestExplorer } from './components/BacktestExplorer';
 import { ChartModal } from './components/ChartModal';
 import { HtfBacktestExplorer } from './components/HtfBacktestExplorer';
@@ -7,6 +7,7 @@ import { IntradayBacktestExplorer } from './components/IntradayBacktestExplorer'
 import { LiveAlertsBoard, type AlertRiskOverlay } from './components/LiveAlertsBoard';
 import { SettingsPanel } from './components/SettingsPanel';
 import { SwingTradesBoard } from './components/SwingTradesBoard';
+import { Top3AlertToastStack } from './components/Top3AlertToastStack';
 import { WaveTrendDashboardView } from './niftyPulse/components/WaveTrendDashboardView';
 import { XtsiDashboardView } from './niftyPulse/components/XtsiDashboardView';
 import {
@@ -27,10 +28,49 @@ import type {
   IntradayBacktestConfig,
   IntradayBacktestProgress,
   IntradayBacktestRunResult,
+  IntradayTop3Alert,
+  IntradayTop3AlertsPayload,
+  IntradayTop3LevelsPayload,
   ScanTf,
   SignalDirection,
   WarehouseSummary,
 } from './types/lab';
+import { playTop3AlertSound, unlockAlertAudio } from './utils/alertSound';
+
+const SEEN_TOP3_ALERTS_KEY = 'bta_seen_top3_alert_ids_v1';
+const SOUND_PREF_KEY = 'bta_top3_sound_enabled_v1';
+const DESKTOP_NOTIFY_PREF_KEY = 'bta_top3_desktop_notify_v1';
+
+function readBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function readSeenAlertIds(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(SEEN_TOP3_ALERTS_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr.filter((x) => typeof x === 'string')) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function writeSeenAlertIds(ids: Set<string>): void {
+  try {
+    const arr = Array.from(ids).slice(-250);
+    window.localStorage.setItem(SEEN_TOP3_ALERTS_KEY, JSON.stringify(arr));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 type ActiveTab =
   | 'alerts'
@@ -95,6 +135,32 @@ export default function App() {
 
   const [intradayResult, setIntradayResult] = useState<IntradayBacktestRunResult | null>(null);
   const [intradayProgress, setIntradayProgress] = useState<IntradayBacktestProgress | null>(null);
+
+  const [top3Levels, setTop3Levels] = useState<IntradayTop3LevelsPayload | null>(null);
+  const [top3Alerts, setTop3Alerts] = useState<IntradayTop3Alert[]>([]);
+  const [top3Toasts, setTop3Toasts] = useState<IntradayTop3Alert[]>([]);
+
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readBoolPref(SOUND_PREF_KEY, true));
+  const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(() =>
+    readBoolPref(DESKTOP_NOTIFY_PREF_KEY, false)
+  );
+  const [desktopNotifyPermission, setDesktopNotifyPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() =>
+    typeof window !== 'undefined' && 'Notification' in window
+      ? window.Notification.permission
+      : 'unsupported'
+  );
+
+  const seenAlertIdsRef = useRef<Set<string> | null>(null);
+  const soundEnabledRef = useRef(soundEnabled);
+  const desktopNotifyRef = useRef(desktopNotifyEnabled);
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+  useEffect(() => {
+    desktopNotifyRef.current = desktopNotifyEnabled;
+  }, [desktopNotifyEnabled]);
 
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [chartModal, setChartModal] = useState<ChartModalState | null>(null);
@@ -187,12 +253,106 @@ export default function App() {
     []
   );
 
+  const fetchTop3Levels = useCallback(async (wl?: string) => {
+    try {
+      const qs = new URLSearchParams();
+      if (wl) qs.set('watchlist', wl);
+      const res = await fetch(`/api/intraday-backtest/top3-levels?${qs.toString()}`);
+      if (res.ok) {
+        setTop3Levels((await res.json()) as IntradayTop3LevelsPayload);
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
+
+  const dismissTop3Toast = useCallback((id: string) => {
+    setTop3Toasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const fetchTop3Alerts = useCallback(async () => {
+    try {
+      const res = await fetch('/api/intraday-backtest/alerts?limit=30');
+      if (!res.ok) return;
+      const data = (await res.json()) as IntradayTop3AlertsPayload;
+      const incoming = Array.isArray(data.alerts) ? data.alerts : [];
+      setTop3Alerts(incoming);
+
+      if (seenAlertIdsRef.current === null) {
+        // First load: seed memory + localStorage with existing IDs so page load never replays old alerts
+        const seed = readSeenAlertIds();
+        for (const a of incoming) seed.add(a.id);
+        seenAlertIdsRef.current = seed;
+        writeSeenAlertIds(seed);
+        return;
+      }
+
+      const newlyArrived = incoming.filter((a) => !seenAlertIdsRef.current!.has(a.id));
+      if (newlyArrived.length > 0) {
+        for (const a of newlyArrived) seenAlertIdsRef.current.add(a.id);
+        writeSeenAlertIds(seenAlertIdsRef.current);
+
+        const burst = newlyArrived.slice(0, 4);
+        setTop3Toasts((prev) => {
+          const merged = [...burst, ...prev];
+          const seen = new Set<string>();
+          return merged
+            .filter((item) => {
+              if (seen.has(item.id)) return false;
+              seen.add(item.id);
+              return true;
+            })
+            .slice(0, 4);
+        });
+
+        for (const t of burst) {
+          window.setTimeout(() => {
+            dismissTop3Toast(t.id);
+          }, 12000);
+        }
+
+        const lead = newlyArrived[0];
+        if (soundEnabledRef.current) {
+          void playTop3AlertSound(lead.direction);
+        }
+        if (
+          desktopNotifyRef.current &&
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          window.Notification.permission === 'granted'
+        ) {
+          try {
+            const tfLabel = lead.timeframe === '60m' ? '1H' : '5m';
+            const n = new window.Notification(
+              `${lead.direction} Top-3 #${lead.top3Rank}: ${lead.symbol} (${tfLabel})`,
+              {
+                body: `LTP ₹${lead.ltp.toFixed(2)} · WT ${lead.ctfWt1.toFixed(1)} (${lead.ctfWtBars}b) · TSI ${lead.ctfTsi.toFixed(1)} (${lead.ctfTsiBars}b)`,
+                tag: lead.id,
+              }
+            );
+            n.onclick = () => {
+              window.focus();
+              setChartModal({ symbol: lead.symbol, tf: lead.timeframe, tradeOverlay: null });
+              n.close();
+            };
+          } catch {
+            // ignore desktop notification errors
+          }
+        }
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }, [dismissTop3Toast]);
+
   useEffect(() => {
     fetchDataFeed();
     fetchWarehouse();
     fetchLatestBacktest();
     fetchLatestHtfBacktest();
     fetchLatestIntradayBacktest();
+    fetchTop3Levels(intradayConfig.watchlist);
+    fetchTop3Alerts();
     fetch('/api/watchlists/counts')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -206,7 +366,40 @@ export default function App() {
     fetchLatestBacktest,
     fetchLatestHtfBacktest,
     fetchLatestIntradayBacktest,
+    fetchTop3Levels,
+    fetchTop3Alerts,
+    intradayConfig.watchlist,
   ]);
+
+  // Gracefully unlock Web Audio API on first user interaction
+  useEffect(() => {
+    const handleUnlock = () => {
+      void unlockAlertAudio();
+    };
+    window.addEventListener('pointerdown', handleUnlock, { once: true });
+    window.addEventListener('keydown', handleUnlock, { once: true });
+    return () => {
+      window.removeEventListener('pointerdown', handleUnlock);
+      window.removeEventListener('keydown', handleUnlock);
+    };
+  }, []);
+
+  // Poll persisted Top-3 level alerts every 15s and keep intraday live scan ticking every 95s when on other tabs
+  useEffect(() => {
+    const alertPollId = window.setInterval(() => {
+      void fetchTop3Alerts();
+    }, 15000);
+    const liveTriggerId = window.setInterval(() => {
+      void fetch('/api/alerts/live?source=intraday&watchlist=fno&timeframes=5m,60m').catch(
+        () => null
+      );
+      void fetchTop3Levels(intradayConfig.watchlist);
+    }, 95000);
+    return () => {
+      window.clearInterval(alertPollId);
+      window.clearInterval(liveTriggerId);
+    };
+  }, [fetchTop3Alerts, fetchTop3Levels, intradayConfig.watchlist]);
 
   // Poll Backtest Explorer progress (keyed on running + runId so changing UI controls never breaks polling)
   useEffect(() => {
@@ -293,6 +486,8 @@ export default function App() {
               prog.sessionWindow,
               prog.holdExitMode
             );
+            await fetchTop3Levels(prog.watchlist);
+            await fetchTop3Alerts();
             await fetchWarehouse();
           }
         }
@@ -311,6 +506,8 @@ export default function App() {
     intradayProgress?.running,
     intradayProgress?.runId,
     fetchLatestIntradayBacktest,
+    fetchTop3Levels,
+    fetchTop3Alerts,
     fetchWarehouse,
   ]);
 
@@ -415,6 +612,8 @@ export default function App() {
               prog.sessionWindow,
               prog.holdExitMode
             );
+            await fetchTop3Levels(prog.watchlist);
+            await fetchTop3Alerts();
             await fetchWarehouse();
           }
         }
@@ -424,12 +623,66 @@ export default function App() {
     }
   }
 
+  function handleToggleSound() {
+    void unlockAlertAudio();
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SOUND_PREF_KEY, String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }
+
+  function handleTestSound() {
+    void (async () => {
+      await unlockAlertAudio();
+      await playTop3AlertSound('BULL');
+      window.setTimeout(() => {
+        void playTop3AlertSound('BEAR');
+      }, 420);
+    })();
+  }
+
+  async function handleToggleDesktopNotify() {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setDesktopNotifyPermission('unsupported');
+      return;
+    }
+    if (window.Notification.permission === 'default') {
+      const perm = await window.Notification.requestPermission();
+      setDesktopNotifyPermission(perm);
+      const enable = perm === 'granted';
+      setDesktopNotifyEnabled(enable);
+      try {
+        window.localStorage.setItem(DESKTOP_NOTIFY_PREF_KEY, String(enable));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    setDesktopNotifyPermission(window.Notification.permission);
+    if (window.Notification.permission === 'granted') {
+      setDesktopNotifyEnabled((prev) => {
+        const next = !prev;
+        try {
+          window.localStorage.setItem(DESKTOP_NOTIFY_PREF_KEY, String(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    }
+  }
+
   const navItems: { id: ActiveTab; label: string; icon: typeof Activity }[] = [
     { id: 'alerts', label: 'Live Alerts', icon: Activity },
-    { id: 'swing', label: 'Swing Trades', icon: Compass },
     { id: 'intraday', label: 'Intraday Backtest', icon: Zap },
     { id: 'xtsi', label: 'X TSI Scanner', icon: Flame },
     { id: 'wavetrend', label: 'WaveTrend Scanner', icon: Waves },
+    { id: 'swing', label: 'Swing Trades', icon: Compass },
     { id: 'htf', label: 'HTF Backtest', icon: Layers },
     { id: 'backtest', label: 'Backtest Explorer', icon: BarChart3 },
     { id: 'settings', label: 'Settings', icon: Settings },
@@ -568,6 +821,15 @@ export default function App() {
             onOpenChart={(symbol, tf, tradeOverlay) =>
               setChartModal({ symbol, tf, tradeOverlay: tradeOverlay ?? null })
             }
+            top3Levels={top3Levels}
+            top3Alerts={top3Alerts}
+            soundEnabled={soundEnabled}
+            onToggleSound={handleToggleSound}
+            onTestSound={handleTestSound}
+            desktopNotifyEnabled={desktopNotifyEnabled}
+            desktopNotifyPermission={desktopNotifyPermission}
+            onToggleDesktopNotify={handleToggleDesktopNotify}
+            onRefreshAlerts={fetchTop3Alerts}
           />
         )}
 
@@ -642,6 +904,15 @@ export default function App() {
           />
         )}
       </main>
+
+      <Top3AlertToastStack
+        toasts={top3Toasts}
+        onDismiss={dismissTop3Toast}
+        onDismissAll={() => setTop3Toasts([])}
+        onOpenChart={(symbol, tf) =>
+          setChartModal({ symbol, tf, tradeOverlay: null })
+        }
+      />
 
       {chartModal && (
         <ChartModal

@@ -60,6 +60,7 @@ import {
   getCachedOrPersistedIntradayBacktest,
   getIntradayBacktestProgress,
   getIntradayTop20Capture,
+  getTop3IntradayLevels,
   runIntradayBacktest,
   startIntradayBacktestAsync,
 } from './server/backtest/intradayTop20Engine.ts';
@@ -102,6 +103,8 @@ import {
 } from './server/indicators/oiProfileEngine.ts';
 import {
   getCandleDb,
+  getPersistedIntradayBlueprints,
+  getRecentIntradayTop3Alerts,
   getStoredCandles,
   getWarehouseCoverage,
   purgeCandlesBySource,
@@ -721,6 +724,41 @@ async function createServer() {
     });
   });
 
+  app.get('/api/intraday-backtest/top3-levels', (req, res) => {
+    try {
+      const watchlist = parseWatchlist(req.query.watchlist, 'fno');
+      const payload = getTop3IntradayLevels(watchlist);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load Top-3 intraday entry levels',
+      });
+    }
+  });
+
+  app.get('/api/intraday-backtest/alerts', (req, res) => {
+    try {
+      const rawLimit = Number(req.query.limit ?? 30);
+      const limit = Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
+        : 30;
+      const { alerts, totalCount } = getRecentIntradayTop3Alerts(limit);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        alerts,
+        bullAlerts: alerts.filter((a) => a.direction === 'BULL'),
+        bearAlerts: alerts.filter((a) => a.direction === 'BEAR'),
+        totalCount,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load Top-3 intraday alerts',
+      });
+    }
+  });
+
   // =========================================================================
   // MODULE 4: LIVE REVERSAL ALERTS & CLEAN INTERACTIVE CHART DATA
   // =========================================================================
@@ -1146,6 +1184,26 @@ async function createServer() {
     setTimeout(() => {
       void (async () => {
         try {
+          if (getPersistedIntradayBlueprints('5m', 'fno').blueprints.length === 0) {
+            await runIntradayBacktest({
+              watchlist: 'fno',
+              timeframe: '5m',
+              sessionWindow: 'ALL',
+              holdExitMode: '12b',
+              costBps: 6.5,
+              maxSymbols: 45,
+            }).catch(() => null);
+          }
+          if (getPersistedIntradayBlueprints('60m', 'fno').blueprints.length === 0) {
+            await runIntradayBacktest({
+              watchlist: 'fno',
+              timeframe: '60m',
+              sessionWindow: 'ALL',
+              holdExitMode: '12b',
+              costBps: 6.5,
+              maxSymbols: 45,
+            }).catch(() => null);
+          }
           await scanAllLiveVariationsInBackground({
             watchlist: 'fno',
             timeframes: ['5m', '60m', '1D', '1W'],

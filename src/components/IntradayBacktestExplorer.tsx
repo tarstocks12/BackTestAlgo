@@ -4,13 +4,18 @@ import {
   ArrowUp,
   ArrowUpDown,
   BarChart3,
+  Bell,
+  BellOff,
   Clock,
   Flame,
   Play,
+  RefreshCw,
   Search,
   Sparkles,
   TrendingDown,
   TrendingUp,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type {
@@ -24,6 +29,9 @@ import type {
   IntradayHoldExitMode,
   IntradayScanTf,
   IntradaySessionWindow,
+  IntradayTop3Alert,
+  IntradayTop3LevelItem,
+  IntradayTop3LevelsPayload,
   IntradayTop20FingerprintCell,
   LiveReversalAlert,
   OscZone,
@@ -53,12 +61,32 @@ interface IntradayBacktestExplorerProps {
       score?: number;
     } | null
   ) => void;
+  top3Levels: IntradayTop3LevelsPayload | null;
+  top3Alerts: IntradayTop3Alert[];
+  soundEnabled: boolean;
+  onToggleSound: () => void;
+  onTestSound: () => void;
+  desktopNotifyEnabled: boolean;
+  desktopNotifyPermission: NotificationPermission | 'unsupported';
+  onToggleDesktopNotify: () => void;
+  onRefreshAlerts: () => void;
 }
 
-type SegmentTab = 'seg1' | 'seg2' | 'seg3';
+type SegmentTab = 'seg1' | 'seg2' | 'seg3' | 'alerts';
 type TradeSortKey = 'signalTime' | 'netPct' | 'mfePct' | 'setupScore' | 'wtTsiSyncGap';
+type Top3AlertSortKey = 'barTime' | 'score' | 'timeframe' | 'ctfWt1' | 'ctfTsi' | 'htfWt1';
+type Top3BannerTf = 'ALL' | '5m' | '60m';
 
 const ZONES: OscZone[] = ['DEEP_OS', 'OS', 'NEUTRAL', 'OB', 'DEEP_OB'];
+
+function formatAlertDateAndTime(barTimeIst: string): { time: string; date: string } {
+  // Expected format like "15 Dec 14:25 IST" or "15 Dec, 14:25"
+  const clean = barTimeIst.replace(/\s*IST$/i, '').trim();
+  const timeMatch = clean.match(/(\d{2}:\d{2})/);
+  const time = timeMatch ? timeMatch[1] : clean;
+  const date = clean.replace(/(\d{2}:\d{2})/, '').replace(/,\s*$/, '').trim();
+  return { time, date };
+}
 
 function fmtSigned(n: number, digits = 2): string {
   const s = n > 0 ? '+' : '';
@@ -118,14 +146,29 @@ export function IntradayBacktestExplorer({
   progress,
   onRunBacktest,
   onOpenChart,
+  top3Levels,
+  top3Alerts,
+  soundEnabled,
+  onToggleSound,
+  onTestSound,
+  desktopNotifyEnabled,
+  desktopNotifyPermission,
+  onToggleDesktopNotify,
+  onRefreshAlerts,
 }: IntradayBacktestExplorerProps) {
   const [segment, setSegment] = useState<SegmentTab>('seg2');
+  const [top3BannerTf, setTop3BannerTf] = useState<Top3BannerTf>('ALL');
   const [captureCp, setCaptureCp] = useState<IntradayCheckpointKey>('launch');
   const [symbolFilter, setSymbolFilter] = useState('');
   const [tradeDirFilter, setTradeDirFilter] = useState<'ALL' | SignalDirection>('ALL');
   const [tradeTop20Only, setTradeTop20Only] = useState(false);
   const [tradeSortKey, setTradeSortKey] = useState<TradeSortKey>('signalTime');
   const [tradeSortDir, setTradeSortDir] = useState<'asc' | 'desc'>('desc');
+
+  const [alertTfFilter, setAlertTfFilter] = useState<'ALL' | IntradayScanTf>('ALL');
+  const [alertSymbolSearch, setAlertSymbolSearch] = useState('');
+  const [alertSortKey, setAlertSortKey] = useState<Top3AlertSortKey>('barTime');
+  const [alertSortDir, setAlertSortDir] = useState<'asc' | 'desc'>('desc');
 
   const isRunning = Boolean(progress?.running);
   const pct =
@@ -183,6 +226,363 @@ export function IntradayBacktestExplorer({
       <ArrowUp className="w-3 h-3 text-sky-400" />
     ) : (
       <ArrowDown className="w-3 h-3 text-sky-400" />
+    );
+  }
+
+  const filteredTop3Alerts = useMemo(() => {
+    const q = alertSymbolSearch.trim().toUpperCase();
+    return [...top3Alerts]
+      .filter((a) => {
+        if (alertTfFilter !== 'ALL' && a.timeframe !== alertTfFilter) return false;
+        if (q && !a.symbol.toUpperCase().includes(q)) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        let cmp = 0;
+        switch (alertSortKey) {
+          case 'barTime':
+            cmp = a.barTime - b.barTime || a.blueprintScore - b.blueprintScore;
+            break;
+          case 'score':
+            cmp = a.blueprintScore - b.blueprintScore || a.signalScore - b.signalScore;
+            break;
+          case 'timeframe':
+            cmp = (a.timeframe === '5m' ? 5 : 60) - (b.timeframe === '5m' ? 5 : 60);
+            break;
+          case 'ctfWt1':
+            cmp = a.ctfWt1 - b.ctfWt1;
+            break;
+          case 'ctfTsi':
+            cmp = a.ctfTsi - b.ctfTsi;
+            break;
+          case 'htfWt1':
+            cmp = a.htfWt1 - b.htfWt1;
+            break;
+        }
+        return alertSortDir === 'asc' ? cmp : -cmp;
+      });
+  }, [top3Alerts, alertTfFilter, alertSymbolSearch, alertSortKey, alertSortDir]);
+
+  const bullTop3Alerts = useMemo(
+    () => filteredTop3Alerts.filter((a) => a.direction === 'BULL'),
+    [filteredTop3Alerts]
+  );
+  const bearTop3Alerts = useMemo(
+    () => filteredTop3Alerts.filter((a) => a.direction === 'BEAR'),
+    [filteredTop3Alerts]
+  );
+
+  function toggleAlertSort(k: Top3AlertSortKey) {
+    if (alertSortKey === k) {
+      setAlertSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setAlertSortKey(k);
+      setAlertSortDir('desc');
+    }
+  }
+
+  function renderAlertSortIcon(k: Top3AlertSortKey) {
+    if (alertSortKey !== k) return <ArrowUpDown className="w-3 h-3 text-slate-600" />;
+    return alertSortDir === 'asc' ? (
+      <ArrowUp className="w-3 h-3 text-sky-400" />
+    ) : (
+      <ArrowDown className="w-3 h-3 text-sky-400" />
+    );
+  }
+
+  const displayedTop3Bull: IntradayTop3LevelItem[] = useMemo(() => {
+    if (!top3Levels) return [];
+    if (top3BannerTf === '5m') return top3Levels.byTimeframe['5m'].bull;
+    if (top3BannerTf === '60m') return top3Levels.byTimeframe['60m'].bull;
+    return top3Levels.combined.bull;
+  }, [top3Levels, top3BannerTf]);
+
+  const displayedTop3Bear: IntradayTop3LevelItem[] = useMemo(() => {
+    if (!top3Levels) return [];
+    if (top3BannerTf === '5m') return top3Levels.byTimeframe['5m'].bear;
+    if (top3BannerTf === '60m') return top3Levels.byTimeframe['60m'].bear;
+    return top3Levels.combined.bear;
+  }, [top3Levels, top3BannerTf]);
+
+  function renderTop3LevelColumn(
+    title: string,
+    dir: SignalDirection,
+    items: IntradayTop3LevelItem[]
+  ) {
+    const isBull = dir === 'BULL';
+    return (
+      <div className="rounded-xl border border-slate-800 bg-[#0b101b] overflow-hidden flex flex-col">
+        <div className="px-3.5 py-2.5 border-b border-slate-800 bg-[#090d14] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            {isBull ? (
+              <TrendingUp className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <TrendingDown className="w-4 h-4 text-rose-400 shrink-0" />
+            )}
+            <h3 className="text-xs sm:text-sm font-semibold text-slate-100 truncate">{title}</h3>
+          </div>
+          <span className="font-mono-num text-[11px] text-slate-400 whitespace-nowrap shrink-0">
+            Top {items.length || 3} · {top3BannerTf === 'ALL' ? '5m + 1H' : top3BannerTf === '60m' ? '1H' : '5m'}
+          </span>
+        </div>
+
+        <div className="divide-y divide-slate-800/80">
+          {items.length === 0 ? (
+            <div className="px-4 py-6 text-center text-xs text-slate-500 font-mono-num">
+              Waiting for {top3BannerTf === '60m' ? '1H' : top3BannerTf === '5m' ? '5m' : '5m / 1H'} intraday blueprints to finish backtesting.
+            </div>
+          ) : (
+            items.map((item) => {
+              const tfLabel = item.timeframe === '60m' ? '1H' : '5m';
+              const htfLabel = item.timeframe === '5m' ? '1H' : '1D';
+              return (
+                <div
+                  key={`${item.direction}_${item.timeframe}_${item.blueprintId}_${item.rank}`}
+                  className="px-3.5 py-2.5 hover:bg-slate-800/25 transition-colors space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-mono-num text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="text-slate-400 font-semibold">#{item.rank}</span>
+                      <span className="text-sky-300 font-semibold">[{tfLabel}]</span>
+                      <span
+                        className={`font-semibold ${
+                          item.score >= 70
+                            ? 'text-emerald-400'
+                            : item.score >= 55
+                              ? 'text-sky-400'
+                              : 'text-amber-300'
+                        }`}
+                      >
+                        Score {item.score}
+                      </span>
+                      <span className="text-slate-600" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className={item.meetsMinSamples ? 'text-emerald-400' : 'text-amber-300'}>
+                        {item.meetsMinSamples ? 'PROVEN' : 'DEV'}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 text-[11px] text-slate-300">
+                      <span className="text-emerald-400 font-semibold">
+                        OOS {item.oosWinRate.toFixed(1)}%
+                      </span>
+                      <span className="text-slate-600" aria-hidden="true">
+                        ·
+                      </span>
+                      <span>PF {item.oosProfitFactor.toFixed(2)}</span>
+                      <span className="text-slate-600" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="text-sky-300">Top20 {item.top20HitRatePct.toFixed(1)}%</span>
+                      <span className="text-slate-600" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="text-slate-400">
+                        N={item.totalSamples} / OOS={item.oosSamples}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-mono-num text-[11px] text-slate-300">
+                    <div>
+                      <span className="text-slate-500">CTF ({tfLabel}): </span>
+                      <span className="text-slate-100 font-semibold">
+                        WT {fmtSigned(item.avgCtfWt, 1)}
+                      </span>{' '}
+                      <span className="text-slate-400">
+                        ({item.ctfWtZone} · {item.ctfWtFreshness})
+                      </span>
+                      <div className="text-slate-300">
+                        TSI {fmtSigned(item.avgCtfTsi, 1)}{' '}
+                        <span className="text-slate-400">
+                          ({item.ctfTsiZone} · {item.ctfTsiRegime})
+                        </span>
+                      </div>
+                    </div>
+
+                    <div>
+                      <span className="text-slate-500">HTF1 ({htfLabel}): </span>
+                      <span className="text-slate-100 font-semibold">
+                        WT {fmtSigned(item.avgHtfWt, 1)}
+                      </span>{' '}
+                      <span className="text-slate-400">
+                        ({item.htfWtZone} · {item.htfWtRegime})
+                      </span>
+                      <div className="text-slate-300">
+                        TSI {fmtSigned(item.avgHtfTsi, 1)}{' '}
+                        <span className="text-slate-400">
+                          ({item.htfTsiZone} · {item.htfTsiRegime})
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="sm:text-right">
+                      <span className="text-slate-500">Sync Gap: </span>
+                      <span className="text-slate-100 font-semibold">
+                        {item.avgSyncGap.toFixed(1)}b
+                      </span>
+                      <div className="text-slate-400">
+                        {item.spreadVelocityPref} · {fmtSigned(item.oosAvgMovePct, 2)}%
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  function renderParallelAlertsTable(
+    title: string,
+    dir: SignalDirection,
+    rows: IntradayTop3Alert[]
+  ) {
+    const isBull = dir === 'BULL';
+    return (
+      <div className="rounded-xl border border-slate-800 bg-[#0d131f] overflow-hidden flex flex-col">
+        <div className="px-4 py-3 border-b border-slate-800 bg-[#0a0f18] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {isBull ? (
+              <TrendingUp className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <TrendingDown className="w-4 h-4 text-rose-400 shrink-0" />
+            )}
+            <h4 className="text-sm font-semibold text-slate-100">{title}</h4>
+          </div>
+          <span className="font-mono-num text-xs text-slate-400">{rows.length} hits</span>
+        </div>
+
+        <div className="overflow-x-auto max-h-[560px]">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-800/80 text-[11px] uppercase tracking-wider text-slate-400 bg-[#0b111b]">
+                <th className="px-3 py-2 font-medium whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => toggleAlertSort('barTime')}
+                    className="inline-flex items-center gap-1"
+                  >
+                    <span>Time (IST)</span>
+                    {renderAlertSortIcon('barTime')}
+                  </button>
+                </th>
+                <th className="px-3 py-2 font-medium whitespace-nowrap">Symbol</th>
+                <th className="px-3 py-2 font-medium whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => toggleAlertSort('score')}
+                    className="inline-flex items-center gap-1"
+                  >
+                    <span>TF · Top-3</span>
+                    {renderAlertSortIcon('score')}
+                  </button>
+                </th>
+                <th className="px-3 py-2 font-medium whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => toggleAlertSort('ctfWt1')}
+                    className="inline-flex items-center gap-1"
+                  >
+                    <span>CTF Levels</span>
+                    {renderAlertSortIcon('ctfWt1')}
+                  </button>
+                </th>
+                <th className="px-3 py-2 font-medium whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => toggleAlertSort('htfWt1')}
+                    className="inline-flex items-center gap-1"
+                  >
+                    <span>HTF1 Levels</span>
+                    {renderAlertSortIcon('htfWt1')}
+                  </button>
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70 text-xs font-mono-num">
+              {rows.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                    No {isBull ? 'bullish' : 'bearish'} Top-3 level alerts recorded yet for current filter.
+                  </td>
+                </tr>
+              ) : (
+                rows.map((a) => {
+                  const tfLabel = a.timeframe === '60m' ? '1H' : '5m';
+                  const { time, date } = formatAlertDateAndTime(a.barTimeIst);
+                  return (
+                    <tr
+                      key={a.id}
+                      onClick={() => onOpenChart(a.symbol, a.timeframe, null)}
+                      className="hover:bg-slate-800/35 cursor-pointer align-top"
+                    >
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <div className="text-slate-100 font-semibold">{time}</div>
+                        <div className="text-[10px] text-slate-500">{date || a.barTimeIst}</div>
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <span className="font-semibold text-slate-100">{a.symbol}</span>
+                          <TvLink symbol={a.symbol} compact />
+                        </div>
+                        <div className="text-[10px] text-slate-400 mt-0.5">
+                          ₹{a.ltp.toFixed(2)} · {a.sessionBucket}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <div>
+                          <span className="text-sky-300 font-semibold">{tfLabel}</span>{' '}
+                          <span className="text-slate-500">·</span>{' '}
+                          <span className="text-amber-300 font-semibold">#{a.top3Rank}</span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 mt-0.5">
+                          Score <span className="text-slate-200">{a.blueprintScore}</span>
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <div className="text-slate-200">
+                          WT {fmtSigned(a.ctfWt1, 1)}{' '}
+                          <span
+                            className={
+                              a.ctfWtRegime === 'BULL' ? 'text-emerald-400' : 'text-rose-400'
+                            }
+                          >
+                            {a.ctfWtRegime}
+                          </span>{' '}
+                          <span className="text-sky-300">{a.ctfWtBars}b</span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 mt-0.5">
+                          TSI {fmtSigned(a.ctfTsi, 1)} {a.ctfTsiRegime} {a.ctfTsiBars}b
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <div className="text-slate-200">
+                          WT {fmtSigned(a.htfWt1, 1)}{' '}
+                          <span
+                            className={
+                              a.htfWtRegime === 'BULL' ? 'text-emerald-400' : 'text-rose-400'
+                            }
+                          >
+                            {a.htfWtRegime}
+                          </span>{' '}
+                          <span className="text-slate-400">{a.htfWtBars}b</span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 mt-0.5">
+                          TSI {fmtSigned(a.htfTsi, 1)} {a.htfTsiRegime} {a.htfTsiBars}b
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
     );
   }
 
@@ -522,6 +922,104 @@ export function IntradayBacktestExplorer({
 
   return (
     <div className="space-y-6">
+      {/* Top 3 Most Suitable Entry Levels Banner (Visible across ALL segments) */}
+      <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+          <div>
+            <h2 className="text-base font-display font-semibold text-slate-100">
+              Top 3 Most Suitable Entry Levels
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5 font-mono-num">
+              Highest-ranked proven intraday blueprints across 5m &amp; 1H ({top3Levels?.watchlist?.toUpperCase() ?? config.watchlist.toUpperCase()} · N≥20, OOS≥6 prioritized)
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Timeframe Toggle */}
+            <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
+              {(
+                [
+                  { id: 'ALL' as const, label: '5m + 1H' },
+                  { id: '5m' as const, label: '5m' },
+                  { id: '60m' as const, label: '1H' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setTop3BannerTf(opt.id)}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                    top3BannerTf === opt.id
+                      ? 'bg-sky-500/20 text-sky-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Sound Mute Toggle */}
+            <button
+              type="button"
+              onClick={onToggleSound}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition-colors ${
+                soundEnabled
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                  : 'border-slate-700 bg-[#090d14] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {soundEnabled ? (
+                <Volume2 className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <VolumeX className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{soundEnabled ? 'Sound On' : 'Muted'}</span>
+            </button>
+
+            {/* Test Sound Button */}
+            <button
+              type="button"
+              onClick={onTestSound}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-700 bg-[#090d14] hover:border-sky-500/50 text-xs font-medium text-slate-200 whitespace-nowrap transition-colors"
+            >
+              <span>Test Sound</span>
+            </button>
+
+            {/* Desktop Notifications Opt-In */}
+            {desktopNotifyPermission !== 'unsupported' && (
+              <button
+                type="button"
+                onClick={onToggleDesktopNotify}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition-colors ${
+                  desktopNotifyEnabled && desktopNotifyPermission === 'granted'
+                    ? 'border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+                    : 'border-slate-700 bg-[#090d14] text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {desktopNotifyEnabled && desktopNotifyPermission === 'granted' ? (
+                  <Bell className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <BellOff className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {desktopNotifyPermission === 'denied'
+                    ? 'Desktop Blocked'
+                    : desktopNotifyEnabled && desktopNotifyPermission === 'granted'
+                      ? 'Desktop Alerts On'
+                      : 'Desktop Alerts'}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          {renderTop3LevelColumn('Top 3 Most Suitable Bullish Levels', 'BULL', displayedTop3Bull)}
+          {renderTop3LevelColumn('Top 3 Most Suitable Bearish Levels', 'BEAR', displayedTop3Bear)}
+        </div>
+      </div>
+
       {/* Top Control & Configuration Banner */}
       <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4 pb-3 border-b border-slate-800/80">
@@ -646,8 +1144,8 @@ export function IntradayBacktestExplorer({
         )}
       </div>
 
-      {/* 3-Segment Navigation Switcher */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-2 rounded-xl border border-slate-800 bg-[#090d14] p-1.5">
+      {/* 4-Segment Navigation Switcher */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 rounded-xl border border-slate-800 bg-[#090d14] p-1.5">
         {(
           [
             {
@@ -655,18 +1153,28 @@ export function IntradayBacktestExplorer({
               title: 'Segment 1 · Top-20 Movers Discovery',
               sub: '30-Day Launch & HTF1 Heatmaps',
               icon: Sparkles,
+              count: null,
             },
             {
               id: 'seg2' as const,
               title: 'Segment 2 · Full-Universe Backtest',
               sub: 'All-Stock IS/OOS Validation & Blueprints',
               icon: BarChart3,
+              count: null,
             },
             {
               id: 'seg3' as const,
               title: 'Segment 3 · Next-Day Screener',
               sub: 'Top 20 Bull & Bear Favorable Setups',
               icon: Activity,
+              count: null,
+            },
+            {
+              id: 'alerts' as const,
+              title: 'Alerts',
+              sub: 'Latest 30 Top-3 Entry Level Hits',
+              icon: Bell,
+              count: top3Alerts.length,
             },
           ] as const
         ).map((tab) => {
@@ -684,16 +1192,112 @@ export function IntradayBacktestExplorer({
               }`}
             >
               <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-sky-400' : 'text-slate-500'}`} />
-              <div>
-                <div className="text-xs font-semibold">{tab.title}</div>
-                <div className="text-[11px] text-slate-400">{tab.sub}</div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                  <span className="truncate">{tab.title}</span>
+                  {tab.count !== null && (
+                    <span className="font-mono-num text-xs text-amber-300 shrink-0">
+                      {tab.count}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-400 truncate">{tab.sub}</div>
               </div>
             </button>
           );
         })}
       </div>
 
-      {!result ? (
+      {segment === 'alerts' ? (
+        /* =====================================================================
+           SEGMENT 4: LATEST 30 TOP-3 LEVEL ALERTS (PARALLEL BULLISH & BEARISH)
+        ===================================================================== */
+        <div className="space-y-4">
+          <div className="rounded-xl border border-slate-800 bg-[#0d131f] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="font-mono-num text-xs text-slate-300">
+              Showing{' '}
+              <span className="text-slate-100 font-semibold">{filteredTop3Alerts.length}</span>{' '}
+              persisted Top-3 hits ({bullTop3Alerts.length} Bullish · {bearTop3Alerts.length} Bearish)
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
+                {(
+                  [
+                    { id: 'ALL' as const, label: 'All' },
+                    { id: '5m' as const, label: '5m' },
+                    { id: '60m' as const, label: '1H' },
+                  ] as const
+                ).map((tfOpt) => (
+                  <button
+                    key={tfOpt.id}
+                    type="button"
+                    onClick={() => setAlertTfFilter(tfOpt.id)}
+                    className={`px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap ${
+                      alertTfFilter === tfOpt.id
+                        ? 'bg-slate-700 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {tfOpt.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
+                {(
+                  [
+                    { id: 'barTime' as const, label: 'Time' },
+                    { id: 'score' as const, label: 'Score' },
+                    { id: 'timeframe' as const, label: 'TF' },
+                    { id: 'ctfWt1' as const, label: 'WT' },
+                    { id: 'ctfTsi' as const, label: 'TSI' },
+                  ] as const
+                ).map((sOpt) => (
+                  <button
+                    key={sOpt.id}
+                    type="button"
+                    onClick={() => toggleAlertSort(sOpt.id)}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs whitespace-nowrap ${
+                      alertSortKey === sOpt.id
+                        ? 'bg-sky-500/20 text-sky-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <span>{sOpt.label}</span>
+                    {alertSortKey === sOpt.id && renderAlertSortIcon(sOpt.id)}
+                  </button>
+                ))}
+              </div>
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={alertSymbolSearch}
+                  onChange={(e) => setAlertSymbolSearch(e.target.value)}
+                  placeholder="Symbol..."
+                  className="w-32 rounded-lg border border-slate-700 bg-[#090d14] pl-8 pr-2.5 py-1 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={onRefreshAlerts}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-700 bg-[#090d14] hover:border-sky-500/50 text-xs text-slate-200 whitespace-nowrap"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+            {renderParallelAlertsTable('Bullish Level Alerts', 'BULL', bullTop3Alerts)}
+            {renderParallelAlertsTable('Bearish Level Alerts', 'BEAR', bearTop3Alerts)}
+          </div>
+        </div>
+      ) : !result ? (
         <div className="rounded-xl border border-slate-800 bg-[#0d131f] px-6 py-12 text-center space-y-3">
           <div className="text-sm font-semibold text-slate-200">
             No Intraday Backtest Run Stored Yet for Selected Configuration
