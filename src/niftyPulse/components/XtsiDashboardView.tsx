@@ -3,6 +3,8 @@ import {
   Activity,
   ArrowDown,
   ArrowUp,
+  Check,
+  Copy,
   Download,
   ExternalLink,
   Flame,
@@ -174,6 +176,16 @@ export function XtsiDashboardView({
   const [sortField, setSortField] = useState<SortField>('minCtfBars');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [tfSortMode, setTfSortMode] = useState<TfSortMode>('bars');
+  const [copiedSheets, setCopiedSheets] = useState<boolean>(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const fetchXtsi = useCallback(
     async (force = false) => {
@@ -505,7 +517,7 @@ export function XtsiDashboardView({
     return { freshCount, bullStatTf, bearStatTf, deepBullOversold, bearOverbought, layaActionable };
   }, [rows, filteredRows, hasActiveFilter, activeFilteredTfs, statTf, getEffectiveHasFresh]);
 
-  const handleExportCsv = () => {
+  const buildExportTable = () => {
     const headers = [
       'Symbol',
       'LTP',
@@ -532,7 +544,7 @@ export function XtsiDashboardView({
       '1D_HTF1W_OSC',
       'TradingViewURL',
     ];
-    const csvRows = filteredRows.map((r) => [
+    const dataRows = filteredRows.map((r) => [
       r.symbol,
       r.ltp,
       r.perChange,
@@ -558,7 +570,12 @@ export function XtsiDashboardView({
       r.timeframes['1D'].scaledTsi,
       getTradingViewUrl(r.tvSymbol || r.symbol),
     ]);
-    const csv = [headers.join(','), ...csvRows.map((x) => x.join(','))].join('\n');
+    return { headers, dataRows };
+  };
+
+  const handleExportCsv = () => {
+    const { headers, dataRows } = buildExportTable();
+    const csv = [headers.join(','), ...dataRows.map((x) => x.join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -566,6 +583,57 @@ export function XtsiDashboardView({
     a.download = `niftypulse-xtsi-${watchlist}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleCopyGoogleSheets = async () => {
+    const { headers, dataRows } = buildExportTable();
+    const sanitizeCell = (v: unknown) =>
+      String(v ?? '')
+        .replace(/[\t\r\n]+/g, ' ')
+        .trim();
+    const tsv = [
+      headers.map(sanitizeCell).join('\t'),
+      ...dataRows.map((row) => row.map(sanitizeCell).join('\t')),
+    ].join('\n');
+
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(tsv);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied) {
+      const textarea = document.createElement('textarea');
+      textarea.value = tsv;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      textarea.style.pointerEvents = 'none';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
+
+    if (copied) {
+      setCopiedSheets(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedSheets(false);
+        copyTimerRef.current = null;
+      }, 2200);
+    }
   };
 
   const SortIcon = ({ f }: { f: SortField }) => {
@@ -929,8 +997,8 @@ export function XtsiDashboardView({
             )}
           </div>
 
-          <div className="flex items-center gap-3 text-xs">
-            <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+          <div className="flex items-center gap-2 text-xs">
+            <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400 mr-1">
               Showing <strong className="text-slate-900 dark:text-white">{filteredRows.length}</strong> of {rows.length} symbols
             </span>
             <button
@@ -941,6 +1009,29 @@ export function XtsiDashboardView({
             >
               <Download className="w-3.5 h-3.5" />
               Export CSV
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyGoogleSheets}
+              disabled={filteredRows.length === 0}
+              title="Copy filtered table as tab-separated values for direct paste into Google Sheets"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                copiedSheets
+                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              {copiedSheets ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  Copied for Sheets
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  Copy for Sheets
+                </>
+              )}
             </button>
           </div>
         </div>
