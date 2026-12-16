@@ -31,6 +31,8 @@ import type {
 import { readXtsiCache, writeXtsiCache } from '../services/firestoreCache';
 import { formatINR, formatSignedPct, getTradingViewUrl } from '../utils/format';
 import { SymbolLink } from './SymbolLink';
+import { Top20IntradayLevelsSection } from '../../components/Top20IntradayLevelsSection';
+import type { ScanTf } from '../../types/lab';
 
 interface XtsiDashboardViewProps {
   watchlist: UniverseFilter;
@@ -41,6 +43,7 @@ interface XtsiDashboardViewProps {
   onAllNseLoadedChange?: (loaded: boolean) => void;
   onWatchlistChange: (wl: UniverseFilter) => void;
   onSelectSymbolForStrength: (symbol: string) => void;
+  onOpenChartWithTf?: (symbol: string, tf: ScanTf) => void;
 }
 
 const XTSI_FILTER_OPTIONS: XtsiFilterOption[] = [
@@ -151,6 +154,7 @@ export function XtsiDashboardView({
   onAllNseLoadedChange,
   onWatchlistChange,
   onSelectSymbolForStrength,
+  onOpenChartWithTf,
 }: XtsiDashboardViewProps) {
   const [payload, setPayload] = useState<XtsiDashboardPayload | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -1214,6 +1218,15 @@ export function XtsiDashboardView({
           </div>
         )}
       </div>
+
+      {/* 30-Day Top-20 Daily Performers · X TSI Intraday Level Capture */}
+      <Top20IntradayLevelsSection
+        mode="xtsi"
+        watchlist={watchlist}
+        onOpenChart={(sym, tf) =>
+          onOpenChartWithTf ? onOpenChartWithTf(sym, tf) : onSelectSymbolForStrength(sym)
+        }
+      />
     </div>
   );
 }

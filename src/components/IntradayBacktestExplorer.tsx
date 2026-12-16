@@ -1,0 +1,1157 @@
+import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  BarChart3,
+  Clock,
+  Flame,
+  Play,
+  Search,
+  Sparkles,
+  TrendingDown,
+  TrendingUp,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
+import type {
+  EquityPoint,
+  IntradayBacktestConfig,
+  IntradayBacktestProgress,
+  IntradayBacktestRunResult,
+  IntradayBacktestTrade,
+  IntradayBlueprint,
+  IntradayCheckpointKey,
+  IntradayHoldExitMode,
+  IntradayScanTf,
+  IntradaySessionWindow,
+  IntradayTop20FingerprintCell,
+  LiveReversalAlert,
+  OscZone,
+  ScanTf,
+  SignalDirection,
+  Top20PerformerCapture,
+  WatchlistKey,
+} from '../types/lab';
+import { TvLink } from './TvLink';
+
+interface IntradayBacktestExplorerProps {
+  config: IntradayBacktestConfig;
+  onConfigChange: (next: IntradayBacktestConfig) => void;
+  result: IntradayBacktestRunResult | null;
+  progress: IntradayBacktestProgress | null;
+  onRunBacktest: () => void;
+  onOpenChart: (
+    symbol: string,
+    tf: ScanTf,
+    tradeOverlay?: {
+      direction: SignalDirection;
+      entryTime: number;
+      entryPrice: number;
+      exitTime: number;
+      exitPrice: number;
+      netPct: number;
+      score?: number;
+    } | null
+  ) => void;
+}
+
+type SegmentTab = 'seg1' | 'seg2' | 'seg3';
+type TradeSortKey = 'signalTime' | 'netPct' | 'mfePct' | 'setupScore' | 'wtTsiSyncGap';
+
+const ZONES: OscZone[] = ['DEEP_OS', 'OS', 'NEUTRAL', 'OB', 'DEEP_OB'];
+
+function fmtSigned(n: number, digits = 2): string {
+  const s = n > 0 ? '+' : '';
+  return `${s}${n.toFixed(digits)}`;
+}
+
+function zoneLabel(z: OscZone): string {
+  if (z === 'DEEP_OS') return '< -40';
+  if (z === 'OS') return '-40..-15';
+  if (z === 'NEUTRAL') return '-15..+15';
+  if (z === 'OB') return '+15..+40';
+  return '> +40';
+}
+
+function buildEquitySvg(points: EquityPoint[]) {
+  if (points.length < 2) return null;
+  const w = 900;
+  const h = 210;
+  const padX = 16;
+  const padY = 18;
+  const minEq = Math.min(0, ...points.map((p) => p.equityPct));
+  const maxEq = Math.max(0.5, ...points.map((p) => p.equityPct));
+  const span = Math.max(1, maxEq - minEq);
+
+  const coords = points.map((p, i) => {
+    const x = padX + (i / (points.length - 1)) * (w - padX * 2);
+    const y = h - padY - ((p.equityPct - minEq) / span) * (h - padY * 2);
+    return { x, y, split: p.split };
+  });
+
+  const isPts = coords.filter((c) => c.split === 'IS');
+  const oosPts = coords.filter((c) => c.split === 'OOS');
+  const toPath = (arr: typeof coords) =>
+    arr.map((c, idx) => `${idx === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(' ');
+
+  const oosConnected =
+    isPts.length > 0 && oosPts.length > 0 ? [isPts[isPts.length - 1], ...oosPts] : oosPts;
+  const zeroY = h - padY - ((0 - minEq) / span) * (h - padY * 2);
+  const splitX = oosPts.length > 0 ? oosPts[0].x : w - padX;
+
+  return {
+    w,
+    h,
+    zeroY,
+    splitX,
+    isPath: toPath(isPts),
+    oosPath: toPath(oosConnected),
+    minEq,
+    maxEq,
+  };
+}
+
+export function IntradayBacktestExplorer({
+  config,
+  onConfigChange,
+  result,
+  progress,
+  onRunBacktest,
+  onOpenChart,
+}: IntradayBacktestExplorerProps) {
+  const [segment, setSegment] = useState<SegmentTab>('seg2');
+  const [captureCp, setCaptureCp] = useState<IntradayCheckpointKey>('launch');
+  const [symbolFilter, setSymbolFilter] = useState('');
+  const [tradeDirFilter, setTradeDirFilter] = useState<'ALL' | SignalDirection>('ALL');
+  const [tradeTop20Only, setTradeTop20Only] = useState(false);
+  const [tradeSortKey, setTradeSortKey] = useState<TradeSortKey>('signalTime');
+  const [tradeSortDir, setTradeSortDir] = useState<'asc' | 'desc'>('desc');
+
+  const isRunning = Boolean(progress?.running);
+  const pct =
+    progress && progress.totalSymbols > 0
+      ? Math.round((progress.processedSymbols / progress.totalSymbols) * 100)
+      : 0;
+
+  const eqSvg = useMemo(() => buildEquitySvg(result?.equityCurve ?? []), [result]);
+
+  const filteredTrades = useMemo(() => {
+    const raw = result?.trades ?? [];
+    const q = symbolFilter.trim().toUpperCase();
+    return raw
+      .filter((t) => {
+        if (tradeDirFilter !== 'ALL' && t.direction !== tradeDirFilter) return false;
+        if (tradeTop20Only && !t.becameTop20) return false;
+        if (q && !t.symbol.toUpperCase().includes(q)) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        let cmp = 0;
+        switch (tradeSortKey) {
+          case 'signalTime':
+            cmp = a.signalTime - b.signalTime;
+            break;
+          case 'netPct':
+            cmp = a.netPct - b.netPct;
+            break;
+          case 'mfePct':
+            cmp = a.mfePct - b.mfePct;
+            break;
+          case 'setupScore':
+            cmp = a.setupScore - b.setupScore;
+            break;
+          case 'wtTsiSyncGap':
+            cmp = a.wtTsiSyncGap - b.wtTsiSyncGap;
+            break;
+        }
+        return tradeSortDir === 'asc' ? cmp : -cmp;
+      });
+  }, [result, symbolFilter, tradeDirFilter, tradeTop20Only, tradeSortKey, tradeSortDir]);
+
+  function toggleTradeSort(k: TradeSortKey) {
+    if (tradeSortKey === k) {
+      setTradeSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setTradeSortKey(k);
+      setTradeSortDir(k === 'wtTsiSyncGap' ? 'asc' : 'desc');
+    }
+  }
+
+  function renderSortIcon(k: TradeSortKey) {
+    if (tradeSortKey !== k) return <ArrowUpDown className="w-3 h-3 text-slate-600" />;
+    return tradeSortDir === 'asc' ? (
+      <ArrowUp className="w-3 h-3 text-sky-400" />
+    ) : (
+      <ArrowDown className="w-3 h-3 text-sky-400" />
+    );
+  }
+
+  function renderHeatmapGrid(
+    title: string,
+    dir: SignalDirection,
+    cells: IntradayTop20FingerprintCell[]
+  ) {
+    const isBull = dir === 'BULL';
+    const byKey = new Map<string, IntradayTop20FingerprintCell>();
+    for (const c of cells) {
+      byKey.set(`${c.htfWtZone}|${c.htfTsiZone}`, c);
+    }
+
+    return (
+      <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            {isBull ? (
+              <TrendingUp className="w-4 h-4 text-emerald-400" />
+            ) : (
+              <TrendingDown className="w-4 h-4 text-rose-400" />
+            )}
+            <h4 className="text-sm font-semibold text-slate-100">{title}</h4>
+          </div>
+          <span className="text-[11px] font-mono-num text-slate-400">
+            HTF1 WT (Rows) × HTF1 TSI (Cols)
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-center font-mono-num text-[11px]">
+            <thead>
+              <tr className="text-slate-400">
+                <th className="p-1.5 text-left text-[10px]">WT \ TSI</th>
+                {ZONES.map((tz) => (
+                  <th key={tz} className="p-1.5 text-[10px] font-medium">
+                    {zoneLabel(tz)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {ZONES.map((wz) => (
+                <tr key={wz}>
+                  <td className="p-1.5 text-left text-[10px] text-slate-400 font-medium whitespace-nowrap">
+                    {zoneLabel(wz)}
+                  </td>
+                  {ZONES.map((tz) => {
+                    const cell = byKey.get(`${wz}|${tz}`);
+                    const cnt = cell?.top20Count ?? 0;
+                    const bg =
+                      cnt === 0
+                        ? 'bg-[#090d14] text-slate-600'
+                        : isBull
+                          ? cnt >= 25
+                            ? 'bg-emerald-500/30 text-emerald-100 border-emerald-400/50'
+                            : cnt >= 10
+                              ? 'bg-emerald-500/18 text-emerald-200 border-emerald-500/30'
+                              : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20'
+                          : cnt >= 25
+                            ? 'bg-rose-500/30 text-rose-100 border-rose-400/50'
+                            : cnt >= 10
+                              ? 'bg-rose-500/18 text-rose-200 border-rose-500/30'
+                              : 'bg-rose-500/10 text-rose-300 border-rose-500/20';
+                    return (
+                      <td key={tz} className="p-1">
+                        <div className={`rounded border border-slate-800/80 px-1.5 py-2 ${bg}`}>
+                          <div className="font-semibold">
+                            {cnt > 0 ? `${cell!.top20SharePct.toFixed(0)}%` : '—'}
+                          </div>
+                          <div className="text-[9px] opacity-80">
+                            {cnt > 0 ? `n=${cnt} · +${cell!.avgPeakMovePct.toFixed(1)}%` : '0'}
+                          </div>
+                        </div>
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  function renderBlueprintsTable(
+    title: string,
+    dir: SignalDirection,
+    blueprints: IntradayBlueprint[]
+  ) {
+    const isBull = dir === 'BULL';
+    return (
+      <div className="rounded-xl border border-slate-800 bg-[#0d131f] overflow-hidden flex flex-col">
+        <div className="px-4 py-3 border-b border-slate-800 bg-[#0a0f18] flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            {isBull ? (
+              <TrendingUp className="w-4 h-4 text-emerald-400" />
+            ) : (
+              <TrendingDown className="w-4 h-4 text-rose-400" />
+            )}
+            <h4 className="text-sm font-semibold text-slate-100">{title}</h4>
+          </div>
+          <span className="font-mono-num text-xs text-slate-400">
+            {blueprints.length} setups
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-800/80 text-[11px] uppercase tracking-wider text-slate-400 bg-[#0b111b]">
+                <th className="px-3 py-2 font-medium">Rank / Score</th>
+                <th className="px-3 py-2 font-medium">CTF + HTF1 Profile</th>
+                <th className="px-3 py-2 font-medium text-right">OOS Win %</th>
+                <th className="px-3 py-2 font-medium text-right">Top-20 Hit %</th>
+                <th className="px-3 py-2 font-medium text-right">Avg Move · PF</th>
+                <th className="px-3 py-2 font-medium text-right">Samples</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70 text-xs font-mono-num">
+              {blueprints.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                    Run Intraday Backtest to generate proven full-universe blueprints.
+                  </td>
+                </tr>
+              ) : (
+                blueprints.map((bp) => (
+                  <tr key={bp.id} className="hover:bg-slate-800/35 align-top">
+                    <td className="px-3 py-2.5 whitespace-nowrap">
+                      <span className="text-slate-500 mr-1.5">#{bp.rank}</span>
+                      <span
+                        className={`text-sm font-semibold ${
+                          bp.score >= 70
+                            ? 'text-emerald-400'
+                            : bp.score >= 55
+                              ? 'text-sky-400'
+                              : 'text-amber-300'
+                        }`}
+                      >
+                        {bp.score}
+                      </span>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        {bp.meetsMinSamples ? (
+                          <span className="text-emerald-400">PROVEN N≥20</span>
+                        ) : (
+                          <span className="text-amber-300">DEV n={bp.totalSamples}</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <div className="text-slate-200">
+                        WT {bp.ctfWtZone} ({bp.ctfWtFreshness}) · TSI {bp.ctfTsiRegime}
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        HTF WT {bp.htfWtZone} ({bp.htfWtRegime}) · TSI {bp.htfTsiRegime} · Sync{' '}
+                        {bp.avgSyncGap.toFixed(1)}b
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                      <span
+                        className={`font-semibold ${
+                          bp.oosWinRate >= 55 ? 'text-emerald-400' : 'text-slate-200'
+                        }`}
+                      >
+                        {bp.oosWinRate.toFixed(1)}%
+                      </span>
+                      <div className="text-[10px] text-slate-500">
+                        IS {bp.isWinRate.toFixed(0)}%
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                      <span className="text-sky-300 font-semibold">
+                        {bp.top20HitRatePct.toFixed(1)}%
+                      </span>
+                    </td>
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                      <span
+                        className={bp.oosAvgMovePct >= 0 ? 'text-emerald-400' : 'text-rose-400'}
+                      >
+                        {fmtSigned(bp.oosAvgMovePct, 2)}%
+                      </span>
+                      <span className="text-slate-500"> · PF {bp.oosProfitFactor.toFixed(2)}</span>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        MFE +{bp.oosAvgMfePct.toFixed(2)}% / MAE {bp.oosAvgMaePct.toFixed(2)}%
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap text-slate-300">
+                      <div>N={bp.totalSamples}</div>
+                      <div className="text-[10px] text-slate-500">OOS={bp.oosSamples}</div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  function renderScreenerTable(
+    title: string,
+    dir: SignalDirection,
+    alerts: LiveReversalAlert[]
+  ) {
+    const isBull = dir === 'BULL';
+    return (
+      <div className="rounded-xl border border-slate-800 bg-[#0d131f] overflow-hidden flex flex-col">
+        <div className="px-4 py-3 border-b border-slate-800 bg-[#0a0f18] flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            {isBull ? (
+              <TrendingUp className="w-4 h-4 text-emerald-400" />
+            ) : (
+              <TrendingDown className="w-4 h-4 text-rose-400" />
+            )}
+            <h4 className="text-sm font-semibold text-slate-100">{title}</h4>
+          </div>
+          <span className="font-mono-num text-xs text-slate-400">{alerts.length} setups</span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-800/80 text-[11px] uppercase tracking-wider text-slate-400 bg-[#0b111b]">
+                <th className="px-3 py-2 font-medium">Rank / Score</th>
+                <th className="px-3 py-2 font-medium">Symbol</th>
+                <th className="px-3 py-2 font-medium">CTF WT &amp; TSI</th>
+                <th className="px-3 py-2 font-medium">HTF1 WT &amp; TSI</th>
+                <th className="px-3 py-2 font-medium text-right">Spread · Sync</th>
+                <th className="px-3 py-2 font-medium text-right">Proof</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70 text-xs font-mono-num">
+              {alerts.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                    0 {isBull ? 'bullish' : 'bearish'} intraday setups currently pass strict fresh turn + ±35 exhaustion guards.
+                  </td>
+                </tr>
+              ) : (
+                alerts.map((a) => (
+                  <tr
+                    key={a.id}
+                    onClick={() => onOpenChart(a.symbol, a.timeframe, null)}
+                    className="hover:bg-slate-800/35 cursor-pointer align-top"
+                  >
+                    <td className="px-3 py-2.5 whitespace-nowrap">
+                      <span className="text-slate-500 mr-1.5">#{a.setupRank}</span>
+                      <span
+                        className={`text-sm font-semibold ${
+                          a.setupScore >= 70
+                            ? 'text-emerald-400'
+                            : a.setupScore >= 55
+                              ? 'text-sky-400'
+                              : 'text-amber-300'
+                        }`}
+                      >
+                        {a.setupScore}
+                      </span>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        {a.sessionBucket ?? 'SESSION'}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="font-semibold text-slate-100">{a.symbol}</span>
+                        <TvLink symbol={a.symbol} compact />
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        {a.timeframe === '60m' ? '1H' : a.timeframe} · ₹{a.ltp.toFixed(2)}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 whitespace-nowrap">
+                      <div className="text-slate-200">
+                        WT {fmtSigned(a.ctfWt1, 1)} ·{' '}
+                        <span className="text-sky-300 font-semibold">{a.ctfWtBars}b</span>{' '}
+                        <span
+                          className={
+                            a.ctfWtRegime === 'BULL' ? 'text-emerald-400' : 'text-rose-400'
+                          }
+                        >
+                          {a.ctfWtRegime}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        TSI {fmtSigned(a.ctfTsi, 1)} · {a.ctfTsiBars}b {a.ctfTsiRegime}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 whitespace-nowrap">
+                      <div className="text-slate-200">
+                        WT {fmtSigned(a.htfWt1, 1)} · {a.htfWtBars}b {a.htfWtRegime}
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        TSI {fmtSigned(a.htfTsi, 1)} · {a.htfTsiBars}b {a.htfTsiRegime}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                      <div
+                        className={
+                          a.spreadVelocity === 'EXPANDING'
+                            ? 'text-emerald-400 font-semibold'
+                            : 'text-slate-300'
+                        }
+                      >
+                        {a.spreadVelocity ?? 'FLAT'}
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        Sync {a.wtTsiSyncGap ?? 0}b
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                      {a.proof.totalSamples > 0 ? (
+                        <>
+                          <div className="text-emerald-400 font-semibold">
+                            {a.proof.oosWinRate.toFixed(1)}% · n={a.proof.totalSamples}
+                          </div>
+                          <div className="text-[10px] text-sky-300 mt-0.5">
+                            Top20 Hit {(a.top20HitRate ?? 0).toFixed(1)}%
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-slate-500">Fresh</span>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Top Control & Configuration Banner */}
+      <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4 pb-3 border-b border-slate-800/80">
+          <div className="flex items-center gap-3">
+            <Flame className="w-5 h-5 text-amber-400 shrink-0" />
+            <div>
+              <h2 className="text-base font-display font-semibold text-slate-100">
+                Intraday Backtest · 30-Day Top-20 Performer Calibration
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Empirical intraday level discovery on 30d Top-20 daily movers, full-universe causal walk-forward validation (70% IS / 30% OOS, 6.5 bps), and next-day screener.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={isRunning}
+            onClick={onRunBacktest}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors whitespace-nowrap"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            <span>{isRunning ? 'Running Intraday Backtest...' : 'Run Intraday Backtest'}</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div>
+            <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1">
+              Watchlist
+            </label>
+            <select
+              value={config.watchlist}
+              onChange={(e) =>
+                onConfigChange({ ...config, watchlist: e.target.value as WatchlistKey })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-[#090d14] px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+            >
+              <option value="fno">NSE F&amp;O (225)</option>
+              <option value="personal">Personal 143 (143)</option>
+              <option value="nifty50">Nifty 50 (50)</option>
+              <option value="nifty500">Nifty 500 (507)</option>
+              <option value="all">All NSE</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1">
+              Entry Timeframe
+            </label>
+            <select
+              value={config.timeframe}
+              onChange={(e) =>
+                onConfigChange({ ...config, timeframe: e.target.value as IntradayScanTf })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-[#090d14] px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+            >
+              <option value="5m">5m (Causal HTF 1H)</option>
+              <option value="60m">1H (Causal HTF 1D)</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1">
+              NSE Session Window
+            </label>
+            <select
+              value={config.sessionWindow}
+              onChange={(e) =>
+                onConfigChange({
+                  ...config,
+                  sessionWindow: e.target.value as IntradaySessionWindow,
+                })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-[#090d14] px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+            >
+              <option value="ALL">All Sessions (09:15–15:15)</option>
+              <option value="OPENING">Opening (09:15–10:30)</option>
+              <option value="MIDDAY">Midday (10:30–13:30)</option>
+              <option value="AFTERNOON">Afternoon (13:30–15:15)</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1">
+              Hold / Exit Horizon
+            </label>
+            <select
+              value={config.holdExitMode}
+              onChange={(e) =>
+                onConfigChange({
+                  ...config,
+                  holdExitMode: e.target.value as IntradayHoldExitMode,
+                })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-[#090d14] px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+            >
+              <option value="6b">6 Bars Horizon</option>
+              <option value="12b">12 Bars Horizon</option>
+              <option value="24b">24 Bars Horizon</option>
+              <option value="eod_1520">15:20 IST Intraday Square-Off</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Live Progress Bar */}
+        {isRunning && progress && (
+          <div className="space-y-1.5 pt-2">
+            <div className="flex items-center justify-between text-xs font-mono-num text-sky-300">
+              <span>{progress.message}</span>
+              <span>
+                {progress.processedSymbols}/{progress.totalSymbols} ({pct}%) · {progress.tradesFound} signals
+              </span>
+            </div>
+            <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-sky-400 transition-all duration-300"
+                style={{ width: `${Math.max(4, pct)}%` }}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 3-Segment Navigation Switcher */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-2 rounded-xl border border-slate-800 bg-[#090d14] p-1.5">
+        {(
+          [
+            {
+              id: 'seg1' as const,
+              title: 'Segment 1 · Top-20 Movers Discovery',
+              sub: '30-Day Launch & HTF1 Heatmaps',
+              icon: Sparkles,
+            },
+            {
+              id: 'seg2' as const,
+              title: 'Segment 2 · Full-Universe Backtest',
+              sub: 'All-Stock IS/OOS Validation & Blueprints',
+              icon: BarChart3,
+            },
+            {
+              id: 'seg3' as const,
+              title: 'Segment 3 · Next-Day Screener',
+              sub: 'Top 20 Bull & Bear Favorable Setups',
+              icon: Activity,
+            },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = segment === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSegment(tab.id)}
+              className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg text-left border transition-colors ${
+                active
+                  ? 'bg-sky-500/15 border-sky-500/50 text-slate-100'
+                  : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
+              }`}
+            >
+              <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-sky-400' : 'text-slate-500'}`} />
+              <div>
+                <div className="text-xs font-semibold">{tab.title}</div>
+                <div className="text-[11px] text-slate-400">{tab.sub}</div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {!result ? (
+        <div className="rounded-xl border border-slate-800 bg-[#0d131f] px-6 py-12 text-center space-y-3">
+          <div className="text-sm font-semibold text-slate-200">
+            No Intraday Backtest Run Stored Yet for Selected Configuration
+          </div>
+          <p className="text-xs text-slate-400 max-w-xl mx-auto">
+            Click &ldquo;Run Intraday Backtest&rdquo; above to capture the last 30 NSE sessions&apos; Top-20 performers, discover optimal WT &amp; TSI launch levels, validate them out-of-sample across the full watchlist, and generate Top-20 screener setups.
+          </p>
+        </div>
+      ) : segment === 'seg1' ? (
+        /* =====================================================================
+           SEGMENT 1: TOP-20 MOVERS PURE LEVEL DISCOVERY & HTF1 HEATMAPS
+        ===================================================================== */
+        <div className="space-y-5">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+              <div className="text-[11px] text-slate-400 uppercase tracking-wider">
+                30d Top-20 Bull Samples
+              </div>
+              <div className="font-mono-num text-xl font-semibold text-emerald-400 mt-1">
+                {result.segment1Summary.top20BullSamples}
+              </div>
+              <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
+                Avg Day +{result.segment1Summary.avgBullDayPct.toFixed(2)}% · Peak +
+                {result.segment1Summary.avgBullPeakPct.toFixed(2)}%
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+              <div className="text-[11px] text-slate-400 uppercase tracking-wider">
+                30d Top-20 Bear Samples
+              </div>
+              <div className="font-mono-num text-xl font-semibold text-rose-400 mt-1">
+                {result.segment1Summary.top20BearSamples}
+              </div>
+              <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
+                Avg Day {result.segment1Summary.avgBearDayPct.toFixed(2)}% · Peak -
+                {result.segment1Summary.avgBearPeakPct.toFixed(2)}%
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+              <div className="text-[11px] text-slate-400 uppercase tracking-wider">
+                Launch Spread Expanding
+              </div>
+              <div className="font-mono-num text-xl font-semibold text-sky-300 mt-1">
+                {result.segment1Summary.bullExpandingLaunchPct.toFixed(0)}% /{' '}
+                {result.segment1Summary.bearExpandingLaunchPct.toFixed(0)}%
+              </div>
+              <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
+                Bull vs Bear at Launch Bar
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+              <div className="text-[11px] text-slate-400 uppercase tracking-wider">
+                Launch WT–TSI Sync Gap
+              </div>
+              <div className="font-mono-num text-xl font-semibold text-slate-100 mt-1">
+                {result.segment1Summary.avgBullSyncGap.toFixed(1)}b /{' '}
+                {result.segment1Summary.avgBearSyncGap.toFixed(1)}b
+              </div>
+              <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
+                Avg |WT bars - TSI bars|
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+            {renderHeatmapGrid(
+              `Top-20 Bull Launch Heatmap (${result.config.timeframe === '5m' ? '1H' : '1D'} HTF1)`,
+              'BULL',
+              result.segment1HeatmapBull
+            )}
+            {renderHeatmapGrid(
+              `Top-20 Bear Launch Heatmap (${result.config.timeframe === '5m' ? '1H' : '1D'} HTF1)`,
+              'BEAR',
+              result.segment1HeatmapBear
+            )}
+          </div>
+
+          {/* Captured Top-20 Launch Fingerprints Sample */}
+          <div className="rounded-xl border border-slate-800 bg-[#0d131f] overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-800 bg-[#0a0f18] flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-sm font-semibold text-slate-100">
+                Recent 30-Day Top-20 Performer Checkpoints ({result.daysCaptured} trading days)
+              </h4>
+              <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
+                {(['launch', 'open', 'close'] as const).map((cp) => (
+                  <button
+                    key={cp}
+                    type="button"
+                    onClick={() => setCaptureCp(cp)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium ${
+                      captureCp === cp
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Clock className="w-3 h-3" />
+                    <span>
+                      {cp === 'launch' ? 'Launch' : cp === 'open' ? '09:15 Open' : '15:25 Close'}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="overflow-x-auto max-h-[420px]">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800/80 text-[11px] uppercase tracking-wider text-slate-400 bg-[#0b111b]">
+                    <th className="px-3 py-2 font-medium">Date · Rank</th>
+                    <th className="px-3 py-2 font-medium">Symbol</th>
+                    <th className="px-3 py-2 font-medium text-right">Day / Peak %</th>
+                    <th className="px-3 py-2 font-medium">CTF WT &amp; TSI</th>
+                    <th className="px-3 py-2 font-medium">HTF1 WT &amp; TSI</th>
+                    <th className="px-3 py-2 font-medium text-right">Spread · Sync</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 text-xs font-mono-num">
+                  {result.segment1RecentCaptures.slice(0, 60).map((cap: Top20PerformerCapture) => {
+                    const snap = (
+                      result.config.timeframe === '5m' ? cap.checkpoints5m : cap.checkpoints60m
+                    )?.[captureCp];
+                    return (
+                      <tr
+                        key={`${cap.date}_${cap.symbol}_${cap.direction}`}
+                        onClick={() => onOpenChart(cap.symbol, result.config.timeframe, null)}
+                        className="hover:bg-slate-800/35 cursor-pointer"
+                      >
+                        <td className="px-3 py-2 whitespace-nowrap text-slate-400">
+                          {cap.date} · #{cap.rank}{' '}
+                          <span
+                            className={
+                              cap.direction === 'BULL' ? 'text-emerald-400' : 'text-rose-400'
+                            }
+                          >
+                            {cap.direction}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <span className="font-semibold text-slate-100 mr-1.5">{cap.symbol}</span>
+                          <TvLink symbol={cap.symbol} compact />
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          <span
+                            className={cap.dayReturnPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}
+                          >
+                            {fmtSigned(cap.dayReturnPct, 2)}%
+                          </span>
+                          <span className="text-slate-500"> · {cap.peakMovePct.toFixed(1)}%</span>
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap text-slate-200">
+                          {snap
+                            ? `WT ${fmtSigned(snap.wt1, 1)} (${snap.wtBars}b) · TSI ${fmtSigned(
+                                snap.scaledTsi,
+                                1
+                              )} (${snap.tsiBars}b)`
+                            : '—'}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap text-slate-300">
+                          {snap
+                            ? `WT ${fmtSigned(snap.htfWt1, 1)} ${snap.htfWtRegime} · TSI ${fmtSigned(
+                                snap.htfTsi,
+                                1
+                              )}`
+                            : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap text-slate-300">
+                          {snap
+                            ? `${snap.wtSpreadVelocity} · ${snap.wtTsiSyncGap}b`
+                            : '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      ) : segment === 'seg2' ? (
+        /* =====================================================================
+           SEGMENT 2: FULL-UNIVERSE VALIDATED BACKTEST
+        ===================================================================== */
+        <div className="space-y-5">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+              <div className="text-[11px] text-slate-400 uppercase tracking-wider">
+                Full-Universe OOS Win %
+              </div>
+              <div className="font-mono-num text-xl font-semibold text-emerald-400 mt-1">
+                {result.segment2Summary.oosWinRate.toFixed(1)}%
+              </div>
+              <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
+                All Signals: {result.segment2Summary.universeWinRate.toFixed(1)}% ({result.totalSignalsTested})
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+              <div className="text-[11px] text-slate-400 uppercase tracking-wider">
+                Top-20 Mover Hit Rate %
+              </div>
+              <div className="font-mono-num text-xl font-semibold text-sky-300 mt-1">
+                {result.segment2Summary.top20HitRatePct.toFixed(1)}%
+              </div>
+              <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
+                Ended in Day Top-20 Gainers/Losers
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+              <div className="text-[11px] text-slate-400 uppercase tracking-wider">
+                OOS Avg Move · MFE / MAE
+              </div>
+              <div
+                className={`font-mono-num text-xl font-semibold mt-1 ${
+                  result.segment2Summary.oosAvgMovePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {fmtSigned(result.segment2Summary.oosAvgMovePct, 2)}%
+              </div>
+              <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
+                +{result.segment2Summary.oosAvgMfePct.toFixed(2)}% /{' '}
+                {result.segment2Summary.oosAvgMaePct.toFixed(2)}%
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4">
+              <div className="text-[11px] text-slate-400 uppercase tracking-wider">
+                OOS Profit Factor · Proven
+              </div>
+              <div className="font-mono-num text-xl font-semibold text-slate-100 mt-1">
+                {result.segment2Summary.oosProfitFactor.toFixed(2)}
+              </div>
+              <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
+                {result.segment2Summary.provenRulesCount} proven rules (N≥20, OOS≥6)
+              </div>
+            </div>
+          </div>
+
+          {/* Walk-Forward Equity Curve */}
+          {eqSvg && (
+            <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-100">
+                  Walk-Forward Cumulative Net Return Curve (6.5 bps/side deducted)
+                </span>
+                <div className="font-mono-num flex items-center gap-4 text-[11px]">
+                  <span className="text-sky-400">― In-Sample (70%)</span>
+                  <span className="text-emerald-400">― Out-of-Sample (30%)</span>
+                  <span className="text-slate-400">Split: {result.isSplitCutoffIst}</span>
+                </div>
+              </div>
+              <svg viewBox={`0 0 ${eqSvg.w} ${eqSvg.h}`} className="w-full h-48 overflow-visible">
+                <line
+                  x1={16}
+                  x2={eqSvg.w - 16}
+                  y1={eqSvg.zeroY}
+                  y2={eqSvg.zeroY}
+                  stroke="#334155"
+                  strokeDasharray="4 4"
+                />
+                <line
+                  x1={eqSvg.splitX}
+                  x2={eqSvg.splitX}
+                  y1={12}
+                  y2={eqSvg.h - 12}
+                  stroke="#64748b"
+                  strokeDasharray="3 3"
+                />
+                {eqSvg.isPath && (
+                  <path d={eqSvg.isPath} fill="none" stroke="#38bdf8" strokeWidth={2} />
+                )}
+                {eqSvg.oosPath && (
+                  <path d={eqSvg.oosPath} fill="none" stroke="#34d399" strokeWidth={2.2} />
+                )}
+              </svg>
+            </div>
+          )}
+
+          {/* Top 20 Proven Bullish & Bearish Blueprints */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+            {renderBlueprintsTable(
+              'Top 20 Proven Bullish Intraday Setups',
+              'BULL',
+              result.top20BullBlueprints
+            )}
+            {renderBlueprintsTable(
+              'Top 20 Proven Bearish Intraday Setups',
+              'BEAR',
+              result.top20BearBlueprints
+            )}
+          </div>
+
+          {/* Trade Audit Log */}
+          <div className="rounded-xl border border-slate-800 bg-[#0d131f] overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-800 bg-[#0a0f18] flex flex-wrap items-center justify-between gap-3">
+              <div className="text-sm font-semibold text-slate-100">
+                Full-Universe Trade Audit Log ({filteredTrades.length} shown)
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={tradeTop20Only}
+                    onChange={(e) => setTradeTop20Only(e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-900 accent-sky-500"
+                  />
+                  <span>Top-20 Movers Only</span>
+                </label>
+
+                <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
+                  {(['ALL', 'BULL', 'BEAR'] as const).map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => setTradeDirFilter(d)}
+                      className={`px-2 py-1 rounded text-xs ${
+                        tradeDirFilter === d ? 'bg-slate-700 text-white' : 'text-slate-400'
+                      }`}
+                    >
+                      {d}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={symbolFilter}
+                    onChange={(e) => setSymbolFilter(e.target.value)}
+                    placeholder="Symbol..."
+                    className="w-32 rounded-lg border border-slate-700 bg-[#090d14] pl-8 pr-2.5 py-1 text-xs text-slate-100"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto max-h-[420px]">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800/80 text-[11px] uppercase tracking-wider text-slate-400 bg-[#0b111b]">
+                    <th className="px-3 py-2 font-medium">
+                      <button
+                        type="button"
+                        onClick={() => toggleTradeSort('signalTime')}
+                        className="inline-flex items-center gap-1"
+                      >
+                        <span>Signal (IST)</span>
+                        {renderSortIcon('signalTime')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2 font-medium">Symbol</th>
+                    <th className="px-3 py-2 font-medium">Session · Split</th>
+                    <th className="px-3 py-2 font-medium">Oscillators</th>
+                    <th className="px-3 py-2 font-medium text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleTradeSort('wtTsiSyncGap')}
+                        className="inline-flex items-center gap-1 ml-auto"
+                      >
+                        <span>Spread · Sync</span>
+                        {renderSortIcon('wtTsiSyncGap')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2 font-medium text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleTradeSort('netPct')}
+                        className="inline-flex items-center gap-1 ml-auto"
+                      >
+                        <span>Net % · MFE</span>
+                        {renderSortIcon('netPct')}
+                      </button>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 text-xs font-mono-num">
+                  {filteredTrades.slice(0, 150).map((t: IntradayBacktestTrade) => (
+                    <tr
+                      key={t.id}
+                      onClick={() =>
+                        onOpenChart(t.symbol, t.timeframe, {
+                          direction: t.direction,
+                          entryTime: t.entryTime,
+                          entryPrice: t.entryPrice,
+                          exitTime: t.exitTime,
+                          exitPrice: t.exitPrice,
+                          netPct: t.netPct,
+                          score: t.setupScore,
+                        })
+                      }
+                      className="hover:bg-slate-800/35 cursor-pointer"
+                    >
+                      <td className="px-3 py-2 whitespace-nowrap text-slate-300">
+                        {t.signalTimeIst}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        <span className="font-semibold text-slate-100 mr-1.5">{t.symbol}</span>
+                        <TvLink symbol={t.symbol} compact />
+                        {t.becameTop20 && (
+                          <span className="ml-1.5 text-[10px] font-semibold text-amber-300">
+                            TOP20
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        <span
+                          className={
+                            t.direction === 'BULL' ? 'text-emerald-400' : 'text-rose-400'
+                          }
+                        >
+                          {t.direction}
+                        </span>{' '}
+                        · {t.sessionBucket} ·{' '}
+                        <span className={t.split === 'OOS' ? 'text-sky-300' : 'text-slate-500'}>
+                          {t.split}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap text-slate-300">
+                        WT {fmtSigned(t.ctfWt1, 1)} ({t.ctfWtBars}b) · TSI {fmtSigned(t.ctfTsi, 1)}{' '}
+                        · HTF {fmtSigned(t.htfWt1, 1)}
+                      </td>
+                      <td className="px-3 py-2 text-right whitespace-nowrap text-slate-300">
+                        {t.spreadVelocity} · {t.wtTsiSyncGap}b
+                      </td>
+                      <td className="px-3 py-2 text-right whitespace-nowrap">
+                        <span className={t.netPct >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+                          {fmtSigned(t.netPct, 2)}%
+                        </span>
+                        <span className="text-slate-500"> · +{t.mfePct.toFixed(1)}%</span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      ) : (
+        /* =====================================================================
+           SEGMENT 3: NEXT-DAY / CURRENT-SESSION FAVORABLE TOP 20 SCREENER
+        ===================================================================== */
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+          {renderScreenerTable(
+            'Top 20 Bullish Intraday Setups (Favorable)',
+            'BULL',
+            result.segment3LiveBull
+          )}
+          {renderScreenerTable(
+            'Top 20 Bearish Intraday Setups (Favorable)',
+            'BEAR',
+            result.segment3LiveBear
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

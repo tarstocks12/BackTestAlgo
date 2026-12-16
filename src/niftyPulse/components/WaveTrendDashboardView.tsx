@@ -31,6 +31,8 @@ import type {
 import { readWaveTrendCache, writeWaveTrendCache } from '../services/firestoreCache';
 import { formatINR, formatSignedPct, getTradingViewUrl } from '../utils/format';
 import { SymbolLink } from './SymbolLink';
+import { Top20IntradayLevelsSection } from '../../components/Top20IntradayLevelsSection';
+import type { ScanTf } from '../../types/lab';
 
 interface WaveTrendDashboardViewProps {
   watchlist: UniverseFilter;
@@ -41,6 +43,7 @@ interface WaveTrendDashboardViewProps {
   onAllNseLoadedChange?: (loaded: boolean) => void;
   onWatchlistChange: (wl: UniverseFilter) => void;
   onSelectSymbolForStrength: (symbol: string) => void;
+  onOpenChartWithTf?: (symbol: string, tf: ScanTf) => void;
 }
 
 const WT_FILTER_OPTIONS: XtsiFilterOption[] = [
@@ -151,6 +154,7 @@ export function WaveTrendDashboardView({
   onAllNseLoadedChange,
   onWatchlistChange,
   onSelectSymbolForStrength,
+  onOpenChartWithTf,
 }: WaveTrendDashboardViewProps) {
   const [payload, setPayload] = useState<WaveTrendDashboardPayload | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -1259,6 +1263,15 @@ export function WaveTrendDashboardView({
           </div>
         )}
       </div>
+
+      {/* 30-Day Top-20 Daily Performers · WaveTrend Intraday Level Capture */}
+      <Top20IntradayLevelsSection
+        mode="wavetrend"
+        watchlist={watchlist}
+        onOpenChart={(sym, tf) =>
+          onOpenChartWithTf ? onOpenChartWithTf(sym, tf) : onSelectSymbolForStrength(sym)
+        }
+      />
     </div>
   );
 }

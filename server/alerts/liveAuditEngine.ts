@@ -48,10 +48,19 @@ import {
 } from '../indicators/layaReversalEngine.ts';
 import { computeAtrRiskLevels } from '../indicators/upstoxEnrichment.ts';
 import {
+  classifySessionWindow,
+  computeSpreadVelocity,
+  INTRADAY_MIN_OOS_SAMPLES,
+  INTRADAY_MIN_SAMPLES,
+  scoreIntradayBlueprintMatch,
+} from '../backtest/intradayTop20Engine.ts';
+import type { IntradayBlueprint } from '../../src/types/lab.ts';
+import {
   getAuditSnapshot,
   getLatestSnapshotAgeMs,
   getPersistedBlueprints,
   getPersistedHtfBlueprints,
+  getPersistedIntradayBlueprints,
   getStoredCandles,
   saveAuditSnapshot,
 } from '../storage/candleStore.ts';
@@ -171,6 +180,9 @@ interface ScoredCandidate {
   pnlPercent: number;
   directionalPnl: number;
   actualOutcome: boolean;
+  spreadVelocity?: 'EXPANDING' | 'NARROWING' | 'FLAT';
+  wtTsiSyncGap?: number;
+  sessionBucket?: 'OPENING' | 'MIDDAY' | 'AFTERNOON';
 }
 
 /**
@@ -280,6 +292,100 @@ function scoreExplorerCandidate(
     pnlPercent: r2(rawMovePct),
     directionalPnl: r2(directionalPnl),
     actualOutcome,
+  };
+}
+
+/**
+ * Independent Intraday Backtest EOD scoring on signal frame D[t-1].
+ * Applies pure CTF+HTF alignment, +/-35 exhaustion guard, Spread Velocity,
+ * WT-TSI sync gap, and persisted Intraday blueprints.
+ */
+function scoreIntradayCandidate(
+  sym: string,
+  sig: DailyEvalFrame,
+  out: DailyEvalFrame,
+  provenBlueprints: IntradayBlueprint[]
+): ScoredCandidate | null {
+  const rawMovePct = sig.close > 0 ? ((out.close - sig.close) / sig.close) * 100 : 0;
+  if (!Number.isFinite(rawMovePct) || Math.abs(rawMovePct) > 22) return null;
+
+  const snap = sig.snap1D;
+  const htf = sig.snap1W;
+  if (snap.wtRegime === 'NEUTRAL') return null;
+  const direction: SignalDirection = snap.wtRegime;
+  const isBull = direction === 'BULL';
+
+  if (
+    isBull &&
+    (snap.wt1 > 35 || snap.scaledTsi > 35 || htf.wt1 > 35 || htf.scaledTsi > 35)
+  ) {
+    return null;
+  }
+  if (
+    !isBull &&
+    (snap.wt1 < -35 || snap.scaledTsi < -35 || htf.wt1 < -35 || htf.scaledTsi < -35)
+  ) {
+    return null;
+  }
+
+  const freshWt = snap.wtBars >= 1 && snap.wtBars <= 3;
+  const freshTsi = snap.tsiBars >= 1 && snap.tsiBars <= 3 && snap.tsiRegime === direction;
+  const strictTrigger = freshWt || freshTsi;
+  if (!strictTrigger) return null;
+  if (isBull && snap.wt1 > 22) return null;
+  if (!isBull && snap.wt1 < -22) return null;
+
+  const spreadVel = computeSpreadVelocity(snap.wtSpread, snap.prevWtSpread1);
+  const syncGap = Math.abs(snap.wtBars - snap.tsiBars);
+
+  let score = 46;
+  if (freshWt) score += snap.wtBars <= 2 ? 16 : 12;
+  if (snap.tsiRegime === direction) score += snap.tsiBars <= 3 ? 11 : 6;
+  if (htf.wtRegime === direction) score += 8;
+  if (htf.tsiRegime === direction) score += 6;
+  if (spreadVel === 'EXPANDING') score += 7;
+  if (syncGap <= 2) score += 7;
+  else if (syncGap <= 4) score += 4;
+  if (isBull && snap.wt1 <= -20) score += 6;
+  if (!isBull && snap.wt1 >= 20) score += 6;
+
+  if (provenBlueprints.length > 0) {
+    let bestSim = 0;
+    let bestBp: IntradayBlueprint | null = null;
+    for (const bp of provenBlueprints) {
+      if (bp.direction !== direction) continue;
+      const sim = scoreIntradayBlueprintMatch(bp, snap, htf, 'OPENING');
+      if (sim > bestSim) {
+        bestSim = sim;
+        bestBp = bp;
+      }
+    }
+    if (bestBp && bestSim >= 0.45) {
+      score += Math.round((bestBp.score / 100) * 14 * bestSim);
+    }
+  }
+
+  const finalScore = Math.round(clamp(score, 10, 99));
+  const directionalPnl = isBull ? rawMovePct : -rawMovePct;
+  const actualOutcome = isBull ? rawMovePct > 0 : rawMovePct < 0;
+
+  return {
+    symbol: sym,
+    direction,
+    signalScore: finalScore,
+    strictTrigger,
+    ctfWt1: r2(snap.wt1),
+    ctfWtBars: snap.wtBars,
+    ctfTsi: r2(snap.scaledTsi),
+    htfWt1: r2(htf.wt1),
+    htfTsi: r2(htf.scaledTsi),
+    entryClose: r2(sig.close),
+    outcomeClose: r2(out.close),
+    pnlPercent: r2(rawMovePct),
+    directionalPnl: r2(directionalPnl),
+    actualOutcome,
+    spreadVelocity: spreadVel,
+    wtTsiSyncGap: syncGap,
   };
 }
 
@@ -550,6 +656,9 @@ function rankAuditSide(list: ScoredCandidate[]): LiveAuditPickRecord[] {
       pnlPercent: c.pnlPercent,
       directionalPnl: c.directionalPnl,
       actualOutcome: c.actualOutcome,
+      spreadVelocity: c.spreadVelocity,
+      wtTsiSyncGap: c.wtTsiSyncGap,
+      sessionBucket: c.sessionBucket,
     }));
 }
 
@@ -562,7 +671,13 @@ export async function getLiveAlertsAudit(params: {
   maxSymbols?: number;
 }): Promise<LiveAlertsAuditPayload> {
   const source: LiveAlertSource =
-    params.source === 'htf' ? 'htf' : params.source === 'laya' ? 'laya' : 'explorer';
+    params.source === 'intraday'
+      ? 'intraday'
+      : params.source === 'htf'
+        ? 'htf'
+        : params.source === 'laya'
+          ? 'laya'
+          : 'explorer';
   const setupFilter: HtfSetupFilter = source === 'htf' ? (params.setupFilter ?? 'ALL') : 'ALL';
 
   const activeProvider = getActiveDataProvider();
@@ -574,15 +689,19 @@ export async function getLiveAlertsAudit(params: {
   const effectiveAuditTf: AuditTf = isUpstox ? requestedTf : '1D';
 
   const latestRunId =
-    source === 'htf' || source === 'laya'
-      ? getPersistedHtfBlueprints(effectiveAuditTf, params.watchlist).runId ??
-        getPersistedHtfBlueprints('1D', params.watchlist).runId ??
-        getPersistedHtfBlueprints('1D').runId ??
+    source === 'intraday'
+      ? getPersistedIntradayBlueprints(effectiveAuditTf === '5m' ? '5m' : '60m', params.watchlist).runId ??
+        getPersistedIntradayBlueprints('5m').runId ??
         'none'
-      : getPersistedBlueprints(effectiveAuditTf).runId ??
-        getPersistedBlueprints('1D').runId ??
-        getPersistedBlueprints().runId ??
-        'none';
+      : source === 'htf' || source === 'laya'
+        ? getPersistedHtfBlueprints(effectiveAuditTf, params.watchlist).runId ??
+          getPersistedHtfBlueprints('1D', params.watchlist).runId ??
+          getPersistedHtfBlueprints('1D').runId ??
+          'none'
+        : getPersistedBlueprints(effectiveAuditTf).runId ??
+          getPersistedBlueprints('1D').runId ??
+          getPersistedBlueprints().runId ??
+          'none';
 
   const capKey = params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default';
   const cacheKey = `${activeProvider.id}|${source}|${params.watchlist}|${setupFilter}|${effectiveAuditTf}|${capKey}|${latestRunId}`;
@@ -683,7 +802,7 @@ export async function warmLiveAuditsInBackground(params?: {
 }): Promise<void> {
   const watchlist: WatchlistKey = params?.watchlist ?? 'fno';
   const staleAfterMs = params?.staleAfterMs ?? AUDIT_TTL_MS;
-  const engines: LiveAlertSource[] = ['explorer', 'htf', 'laya'];
+  const engines: LiveAlertSource[] = ['intraday', 'explorer', 'htf', 'laya'];
 
   for (const engine of engines) {
     const auditKey = `live|${engine}|${watchlist}|ALL|1D`;
@@ -755,8 +874,26 @@ async function computeLiveAlertsAudit(params: {
         )
       : [];
 
+  const provenIntraday: IntradayBlueprint[] =
+    params.source === 'intraday'
+      ? (
+          getPersistedIntradayBlueprints('5m', params.watchlist).blueprints.length > 0
+            ? getPersistedIntradayBlueprints('5m', params.watchlist).blueprints
+            : getPersistedIntradayBlueprints('60m', params.watchlist).blueprints.length > 0
+              ? getPersistedIntradayBlueprints('60m', params.watchlist).blueprints
+              : getPersistedIntradayBlueprints().blueprints
+        ).filter(
+          (bp) =>
+            bp.totalSamples >= INTRADAY_MIN_SAMPLES && bp.oosSamples >= INTRADAY_MIN_OOS_SAMPLES
+        )
+      : [];
+
   const provenRuleCount =
-    params.source === 'htf' || params.source === 'laya' ? provenHtf.length : provenExplorer.length;
+    params.source === 'intraday'
+      ? provenIntraday.length
+      : params.source === 'htf' || params.source === 'laya'
+        ? provenHtf.length
+        : provenExplorer.length;
 
   const readCandles = (sym: string, tf: CandleTf): Candle[] =>
     params.isUpstox
@@ -846,7 +983,9 @@ async function computeLiveAlertsAudit(params: {
       const outFrame = s.frames[outIdx];
 
       let scored: ScoredCandidate | null = null;
-      if (params.source === 'laya') {
+      if (params.source === 'intraday') {
+        scored = scoreIntradayCandidate(s.symbol, sigFrame, outFrame, provenIntraday);
+      } else if (params.source === 'laya') {
         const res = scoreLayaCandidate(
           s.symbol,
           prevSigFrame,
@@ -960,8 +1099,24 @@ async function computeIntradayUpstoxAudit(params: {
         )
       : [];
 
+  const provenIntraday: IntradayBlueprint[] =
+    params.source === 'intraday'
+      ? (
+          getPersistedIntradayBlueprints(auditTf, params.watchlist).blueprints.length > 0
+            ? getPersistedIntradayBlueprints(auditTf, params.watchlist).blueprints
+            : getPersistedIntradayBlueprints().blueprints
+        ).filter(
+          (bp) =>
+            bp.totalSamples >= INTRADAY_MIN_SAMPLES && bp.oosSamples >= INTRADAY_MIN_OOS_SAMPLES
+        )
+      : [];
+
   const provenRuleCount =
-    params.source === 'htf' || params.source === 'laya' ? provenHtf.length : provenExplorer.length;
+    params.source === 'intraday'
+      ? provenIntraday.length
+      : params.source === 'htf' || params.source === 'laya'
+        ? provenHtf.length
+        : provenExplorer.length;
 
   const layaCalibration =
     params.source === 'laya'
@@ -1058,7 +1213,70 @@ async function computeIntradayUpstoxAudit(params: {
       let strictTrigger = false;
       let layaMeta: Partial<ScoredCandidate> = {};
 
-      if (params.source === 'laya') {
+      let extraMeta: Partial<ScoredCandidate> = {};
+
+      if (params.source === 'intraday') {
+        const htfSnap = auditTf === '5m' ? snap1H : snap1D;
+        if (snapCtf.wtRegime === 'NEUTRAL') continue;
+        const dir: SignalDirection = snapCtf.wtRegime;
+        const isBull = dir === 'BULL';
+        if (
+          isBull &&
+          (snapCtf.wt1 > 35 || snapCtf.scaledTsi > 35 || htfSnap.wt1 > 35 || htfSnap.scaledTsi > 35)
+        ) {
+          continue;
+        }
+        if (
+          !isBull &&
+          (snapCtf.wt1 < -35 || snapCtf.scaledTsi < -35 || htfSnap.wt1 < -35 || htfSnap.scaledTsi < -35)
+        ) {
+          continue;
+        }
+        const freshWt = snapCtf.wtBars >= 1 && snapCtf.wtBars <= 3;
+        const freshTsi = snapCtf.tsiBars >= 1 && snapCtf.tsiBars <= 3 && snapCtf.tsiRegime === dir;
+        if (!freshWt && !freshTsi) continue;
+        if (isBull && snapCtf.wt1 > 22) continue;
+        if (!isBull && snapCtf.wt1 < -22) continue;
+
+        const spreadVel = computeSpreadVelocity(snapCtf.wtSpread, snapCtf.prevWtSpread1);
+        const syncGap = Math.abs(snapCtf.wtBars - snapCtf.tsiBars);
+        const sessionBucket = classifySessionWindow(bar.time);
+
+        let sc = 46;
+        if (freshWt) sc += snapCtf.wtBars <= 2 ? 16 : 12;
+        if (snapCtf.tsiRegime === dir) sc += snapCtf.tsiBars <= 3 ? 11 : 6;
+        if (htfSnap.wtRegime === dir) sc += 8;
+        if (htfSnap.tsiRegime === dir) sc += 6;
+        if (spreadVel === 'EXPANDING') sc += 7;
+        if (syncGap <= 2) sc += 7;
+        else if (syncGap <= 4) sc += 4;
+        if (isBull && snapCtf.wt1 <= -20) sc += 6;
+        if (!isBull && snapCtf.wt1 >= 20) sc += 6;
+
+        if (provenIntraday.length > 0) {
+          let bestSim = 0;
+          let bestBp: IntradayBlueprint | null = null;
+          for (const bp of provenIntraday) {
+            if (bp.direction !== dir) continue;
+            const sim = scoreIntradayBlueprintMatch(bp, snapCtf, htfSnap, sessionBucket);
+            if (sim > bestSim) {
+              bestSim = sim;
+              bestBp = bp;
+            }
+          }
+          if (bestBp && bestSim >= 0.45) {
+            sc += Math.round((bestBp.score / 100) * 14 * bestSim);
+          }
+        }
+        direction = dir;
+        strictTrigger = true;
+        signalScore = Math.round(clamp(sc, 10, 99));
+        extraMeta = {
+          spreadVelocity: spreadVel,
+          wtTsiSyncGap: syncGap,
+          sessionBucket,
+        };
+      } else if (params.source === 'laya') {
         const snaps: Partial<Record<CandleTf, OscSnapshot | null>> =
           auditTf === '5m'
             ? { '5m': snapCtf, '60m': snap1H, '1D': snap1D, '1W': snap1W, '1M': snap1M }
@@ -1213,6 +1431,7 @@ async function computeIntradayUpstoxAudit(params: {
         setupTier,
         strictTrigger,
         ...layaMeta,
+        ...extraMeta,
         ctfWt1: r2(snapCtf.wt1),
         ctfWtBars: snapCtf.wtBars,
         ctfTsi: r2(snapCtf.scaledTsi),

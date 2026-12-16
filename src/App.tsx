@@ -1,8 +1,9 @@
-import { Activity, BarChart3, Compass, Flame, Layers, Play, Settings, Waves } from 'lucide-react';
+import { Activity, BarChart3, Compass, Flame, Layers, Play, Settings, Waves, Zap } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { BacktestExplorer } from './components/BacktestExplorer';
 import { ChartModal } from './components/ChartModal';
 import { HtfBacktestExplorer } from './components/HtfBacktestExplorer';
+import { IntradayBacktestExplorer } from './components/IntradayBacktestExplorer';
 import { LiveAlertsBoard, type AlertRiskOverlay } from './components/LiveAlertsBoard';
 import { SettingsPanel } from './components/SettingsPanel';
 import { SwingTradesBoard } from './components/SwingTradesBoard';
@@ -23,12 +24,23 @@ import type {
   HtfBacktestConfig,
   HtfBacktestProgress,
   HtfBacktestRunResult,
+  IntradayBacktestConfig,
+  IntradayBacktestProgress,
+  IntradayBacktestRunResult,
   ScanTf,
   SignalDirection,
   WarehouseSummary,
 } from './types/lab';
 
-type ActiveTab = 'swing' | 'alerts' | 'xtsi' | 'wavetrend' | 'htf' | 'backtest' | 'settings';
+type ActiveTab =
+  | 'alerts'
+  | 'swing'
+  | 'intraday'
+  | 'xtsi'
+  | 'wavetrend'
+  | 'htf'
+  | 'backtest'
+  | 'settings';
 
 interface ChartModalState {
   symbol: string;
@@ -46,7 +58,7 @@ interface ChartModalState {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('swing');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('alerts');
   const [dataFeedStatus, setDataFeedStatus] = useState<DataFeedStatusPayload | null>(null);
   const [warehouseSummary, setWarehouseSummary] = useState<WarehouseSummary | null>(null);
 
@@ -67,11 +79,22 @@ export default function App() {
     costBps: 15,
   });
 
+  const [intradayConfig, setIntradayConfig] = useState<IntradayBacktestConfig>({
+    watchlist: 'fno',
+    timeframe: '5m',
+    sessionWindow: 'ALL',
+    holdExitMode: '12b',
+    costBps: 6.5,
+  });
+
   const [backtestResult, setBacktestResult] = useState<BacktestRunResult | null>(null);
   const [backtestProgress, setBacktestProgress] = useState<BacktestProgress | null>(null);
 
   const [htfResult, setHtfResult] = useState<HtfBacktestRunResult | null>(null);
   const [htfProgress, setHtfProgress] = useState<HtfBacktestProgress | null>(null);
+
+  const [intradayResult, setIntradayResult] = useState<IntradayBacktestRunResult | null>(null);
+  const [intradayProgress, setIntradayProgress] = useState<IntradayBacktestProgress | null>(null);
 
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [chartModal, setChartModal] = useState<ChartModalState | null>(null);
@@ -142,11 +165,34 @@ export default function App() {
     }
   }, []);
 
+  const fetchLatestIntradayBacktest = useCallback(
+    async (tf?: string, wl?: string, sw?: string, hm?: string) => {
+      try {
+        const qs = new URLSearchParams();
+        if (tf) qs.set('timeframe', tf);
+        if (wl) qs.set('watchlist', wl);
+        if (sw) qs.set('sessionWindow', sw);
+        if (hm) qs.set('holdExitMode', hm);
+        const res = await fetch(`/api/intraday-backtest/results?${qs.toString()}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.progress) setIntradayProgress(data.progress);
+        if (data.hasResult && data.result) {
+          setIntradayResult(data.result as IntradayBacktestRunResult);
+        }
+      } catch {
+        // ignore
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     fetchDataFeed();
     fetchWarehouse();
     fetchLatestBacktest();
     fetchLatestHtfBacktest();
+    fetchLatestIntradayBacktest();
     fetch('/api/watchlists/counts')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -154,7 +200,13 @@ export default function App() {
         if (typeof data?.allNseLoaded === 'boolean') setScannerAllNseLoaded(data.allNseLoaded);
       })
       .catch(() => null);
-  }, [fetchDataFeed, fetchWarehouse, fetchLatestBacktest, fetchLatestHtfBacktest]);
+  }, [
+    fetchDataFeed,
+    fetchWarehouse,
+    fetchLatestBacktest,
+    fetchLatestHtfBacktest,
+    fetchLatestIntradayBacktest,
+  ]);
 
   // Poll Backtest Explorer progress (keyed on running + runId so changing UI controls never breaks polling)
   useEffect(() => {
@@ -219,6 +271,48 @@ export default function App() {
       window.clearInterval(id);
     };
   }, [htfProgress?.running, htfProgress?.runId, fetchLatestHtfBacktest, fetchWarehouse]);
+
+  // Poll Intraday Backtest progress
+  useEffect(() => {
+    if (!intradayProgress?.running) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch('/api/intraday-backtest/status');
+        if (!res.ok || cancelled) return;
+        const prog: IntradayBacktestProgress = await res.json();
+        if (cancelled) return;
+        setIntradayProgress(prog);
+        if (!prog.running) {
+          if (prog.stage === 'error') {
+            setBannerError(prog.message || 'Intraday backtest failed');
+          } else {
+            await fetchLatestIntradayBacktest(
+              prog.timeframe,
+              prog.watchlist,
+              prog.sessionWindow,
+              prog.holdExitMode
+            );
+            await fetchWarehouse();
+          }
+        }
+      } catch {
+        // ignore transient network errors
+      }
+    };
+    const fastTimer = window.setTimeout(poll, 250);
+    const id = window.setInterval(poll, 750);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(fastTimer);
+      window.clearInterval(id);
+    };
+  }, [
+    intradayProgress?.running,
+    intradayProgress?.runId,
+    fetchLatestIntradayBacktest,
+    fetchWarehouse,
+  ]);
 
   // Poll backfill queue
   useEffect(() => {
@@ -293,9 +387,47 @@ export default function App() {
     }
   }
 
+  async function handleRunIntradayBacktest() {
+    setBannerError(null);
+    setActiveTab('intraday');
+    const reqConfig = { ...intradayConfig };
+    try {
+      const res = await fetch('/api/intraday-backtest/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...reqConfig, async: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBannerError(data.error || 'Could not start intraday backtest');
+        return;
+      }
+      if (data.progress) {
+        const prog = data.progress as IntradayBacktestProgress;
+        setIntradayProgress(prog);
+        if (!prog.running) {
+          if (prog.stage === 'error') {
+            setBannerError(prog.message || 'Intraday backtest failed');
+          } else {
+            await fetchLatestIntradayBacktest(
+              prog.timeframe,
+              prog.watchlist,
+              prog.sessionWindow,
+              prog.holdExitMode
+            );
+            await fetchWarehouse();
+          }
+        }
+      }
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : 'Intraday backtest request failed');
+    }
+  }
+
   const navItems: { id: ActiveTab; label: string; icon: typeof Activity }[] = [
-    { id: 'swing', label: 'Swing Trades', icon: Compass },
     { id: 'alerts', label: 'Live Alerts', icon: Activity },
+    { id: 'swing', label: 'Swing Trades', icon: Compass },
+    { id: 'intraday', label: 'Intraday Backtest', icon: Zap },
     { id: 'xtsi', label: 'X TSI Scanner', icon: Flame },
     { id: 'wavetrend', label: 'WaveTrend Scanner', icon: Waves },
     { id: 'htf', label: 'HTF Backtest', icon: Layers },
@@ -326,7 +458,7 @@ export default function App() {
           {/* Zone 1: Brand */}
           <button
             type="button"
-            onClick={() => setActiveTab('swing')}
+            onClick={() => setActiveTab('alerts')}
             className="flex items-center gap-2.5 shrink-0 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 rounded-md"
           >
             <div className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center font-mono-num text-xs font-bold text-emerald-400">
@@ -426,6 +558,19 @@ export default function App() {
           />
         </div>
 
+        {activeTab === 'intraday' && (
+          <IntradayBacktestExplorer
+            config={intradayConfig}
+            onConfigChange={setIntradayConfig}
+            result={intradayResult}
+            progress={intradayProgress}
+            onRunBacktest={handleRunIntradayBacktest}
+            onOpenChart={(symbol, tf, tradeOverlay) =>
+              setChartModal({ symbol, tf, tradeOverlay: tradeOverlay ?? null })
+            }
+          />
+        )}
+
         {activeTab === 'xtsi' && (
           <XtsiDashboardView
             watchlist={scannerWatchlist}
@@ -437,6 +582,9 @@ export default function App() {
             onWatchlistChange={setScannerWatchlist}
             onSelectSymbolForStrength={(symbol) =>
               setChartModal({ symbol, tf: '1D', tradeOverlay: null })
+            }
+            onOpenChartWithTf={(symbol, tf) =>
+              setChartModal({ symbol, tf, tradeOverlay: null })
             }
           />
         )}
@@ -452,6 +600,9 @@ export default function App() {
             onWatchlistChange={setScannerWatchlist}
             onSelectSymbolForStrength={(symbol) =>
               setChartModal({ symbol, tf: '1D', tradeOverlay: null })
+            }
+            onOpenChartWithTf={(symbol, tf) =>
+              setChartModal({ symbol, tf, tradeOverlay: null })
             }
           />
         )}

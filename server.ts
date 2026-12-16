@@ -11,6 +11,10 @@ import type {
   DataProviderId,
   HtfBacktestConfig,
   HtfSetupFilter,
+  IntradayBacktestConfig,
+  IntradayHoldExitMode,
+  IntradayScanTf,
+  IntradaySessionWindow,
   LiveAlertSource,
   ScanTf,
   SwingSetupFilter,
@@ -51,6 +55,14 @@ import {
   runReversalBacktest,
   startReversalBacktestAsync,
 } from './server/backtest/reversalBacktestEngine.ts';
+import {
+  clearIntradayTop20Cache,
+  getCachedOrPersistedIntradayBacktest,
+  getIntradayBacktestProgress,
+  getIntradayTop20Capture,
+  runIntradayBacktest,
+  startIntradayBacktestAsync,
+} from './server/backtest/intradayTop20Engine.ts';
 import {
   cancelBackfillJob,
   getBackfillStatus,
@@ -132,10 +144,36 @@ function parseSetupFilter(val: unknown, fallback: HtfSetupFilter = 'PULLBACK'): 
 }
 
 function parseAlertSource(val: unknown): LiveAlertSource {
-  const raw = String(val ?? 'explorer').trim().toLowerCase();
+  const raw = String(val ?? 'intraday').trim().toLowerCase();
+  if (raw === 'intraday') return 'intraday';
   if (raw === 'htf') return 'htf';
   if (raw === 'laya') return 'laya';
   return 'explorer';
+}
+
+function parseIntradayTf(val: unknown, fallback: IntradayScanTf = '5m'): IntradayScanTf {
+  const raw = String(val ?? '').trim();
+  if (raw === '1H' || raw === '1h' || raw === '60m') return '60m';
+  if (raw === '5m' || raw === '5M') return '5m';
+  return fallback;
+}
+
+function parseSessionWindow(
+  val: unknown,
+  fallback: IntradaySessionWindow = 'ALL'
+): IntradaySessionWindow {
+  const raw = String(val ?? '').trim().toUpperCase();
+  if (raw === 'OPENING' || raw === 'MIDDAY' || raw === 'AFTERNOON' || raw === 'ALL') return raw;
+  return fallback;
+}
+
+function parseHoldExitMode(
+  val: unknown,
+  fallback: IntradayHoldExitMode = '12b'
+): IntradayHoldExitMode {
+  const raw = String(val ?? '').trim().toLowerCase();
+  if (raw === '6b' || raw === '12b' || raw === '24b' || raw === 'eod_1520') return raw;
+  return fallback;
 }
 
 function parseAuditTf(val: unknown): AuditTf {
@@ -255,6 +293,7 @@ async function createServer() {
     clearSwingAlertsCache();
     clearSwingAuditCache();
     clearOiProfileCache();
+    clearIntradayTop20Cache();
     res.json({ ok: true, status: getDataFeedStatusPayload() });
   };
 
@@ -295,6 +334,7 @@ async function createServer() {
       clearSwingAlertsCache();
       clearSwingAuditCache();
       clearOiProfileCache();
+      clearIntradayTop20Cache();
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
@@ -324,6 +364,7 @@ async function createServer() {
     clearSwingAlertsCache();
     clearSwingAuditCache();
     clearOiProfileCache();
+    clearIntradayTop20Cache();
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, status });
   });
@@ -416,6 +457,7 @@ async function createServer() {
       clearLiveAuditCache();
       clearSwingAlertsCache();
       clearSwingAuditCache();
+      clearIntradayTop20Cache();
 
       const shouldBackfill = req.body?.startBackfill !== false;
       let backfillStatus = getBackfillStatus();
@@ -582,6 +624,99 @@ async function createServer() {
     res.json({
       hasResult: true,
       progress: getHtfBacktestProgress(),
+      result: latest,
+    });
+  });
+
+  // =========================================================================
+  // MODULE 3C: 30-DAY TOP-20 DAILY PERFORMERS LEVEL CAPTURE & INTRADAY BACKTEST
+  // =========================================================================
+
+  app.get('/api/intraday-top20/capture', async (req, res) => {
+    try {
+      const watchlist = parseWatchlist(req.query.watchlist, 'fno');
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+      const maxSymbols = req.query.maxSymbols
+        ? Math.max(5, Math.min(250, Number(req.query.maxSymbols)))
+        : undefined;
+      const payload = await getIntradayTop20Capture({
+        watchlist,
+        forceRefresh,
+        maxSymbols,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Top-20 intraday level capture failed',
+      });
+    }
+  });
+
+  app.get('/api/intraday-backtest/status', (_req, res) => {
+    res.json(getIntradayBacktestProgress());
+  });
+
+  app.post('/api/intraday-backtest/run', async (req, res) => {
+    try {
+      const watchlist = parseWatchlist(req.body?.watchlist, 'fno');
+      const timeframe = parseIntradayTf(req.body?.timeframe, '5m');
+      const sessionWindow = parseSessionWindow(req.body?.sessionWindow, 'ALL');
+      const holdExitMode = parseHoldExitMode(req.body?.holdExitMode, '12b');
+      const costBps = Math.max(0, Math.min(50, Number(req.body?.costBps ?? 6.5)));
+      const maxSymbols =
+        req.body?.maxSymbols != null && Number(req.body.maxSymbols) > 0
+          ? Math.max(5, Math.min(600, Number(req.body.maxSymbols)))
+          : undefined;
+      const runAsync = Boolean(req.body?.async);
+
+      const config: IntradayBacktestConfig = {
+        watchlist,
+        timeframe,
+        sessionWindow,
+        holdExitMode,
+        costBps,
+        maxSymbols,
+      };
+
+      if (runAsync) {
+        const progress = startIntradayBacktestAsync(config);
+        res.status(202).json({ started: true, progress });
+        return;
+      }
+
+      const result = await runIntradayBacktest(config);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Intraday backtest execution failed',
+      });
+    }
+  });
+
+  app.get('/api/intraday-backtest/results', (req, res) => {
+    const tf = req.query.timeframe ? parseIntradayTf(req.query.timeframe) : undefined;
+    const wl = req.query.watchlist ? parseWatchlist(req.query.watchlist) : undefined;
+    const sw = req.query.sessionWindow ? parseSessionWindow(req.query.sessionWindow) : undefined;
+    const hm = req.query.holdExitMode ? parseHoldExitMode(req.query.holdExitMode) : undefined;
+
+    const latest =
+      getCachedOrPersistedIntradayBacktest(tf, wl, sw, hm) ||
+      getCachedOrPersistedIntradayBacktest(tf, wl) ||
+      getCachedOrPersistedIntradayBacktest();
+
+    if (!latest) {
+      res.json({
+        hasResult: false,
+        progress: getIntradayBacktestProgress(),
+        result: null,
+      });
+      return;
+    }
+
+    res.json({
+      hasResult: true,
+      progress: getIntradayBacktestProgress(),
       result: latest,
     });
   });
@@ -1011,6 +1146,21 @@ async function createServer() {
     setTimeout(() => {
       void (async () => {
         try {
+          await scanAllLiveVariationsInBackground({
+            watchlist: 'fno',
+            timeframes: ['5m', '60m', '1D', '1W'],
+            activeSource: 'intraday',
+            forceRefresh: false,
+            staleAfterMs: STARTUP_STALE_MS,
+          });
+          await warmLiveAuditsInBackground({
+            watchlist: 'fno',
+            staleAfterMs: STARTUP_STALE_MS,
+          });
+          await getIntradayTop20Capture({
+            watchlist: 'fno',
+            forceRefresh: false,
+          }).catch(() => null);
           await triggerSwingBackgroundWarmup({
             watchlist: 'fno',
             timeframes: ['1D', '1W'],
@@ -1018,17 +1168,6 @@ async function createServer() {
             staleAfterMs: STARTUP_STALE_MS,
           });
           await warmSwingAuditsInBackground({
-            watchlist: 'fno',
-            staleAfterMs: STARTUP_STALE_MS,
-          });
-          await scanAllLiveVariationsInBackground({
-            watchlist: 'fno',
-            timeframes: ['5m', '60m', '1D', '1W'],
-            activeSource: 'explorer',
-            forceRefresh: false,
-            staleAfterMs: STARTUP_STALE_MS,
-          });
-          await warmLiveAuditsInBackground({
             watchlist: 'fno',
             staleAfterMs: STARTUP_STALE_MS,
           });

@@ -5,9 +5,14 @@ import type {
   BacktestRunResult,
   Candle,
   CandleTf,
+  DataProviderId,
   HtfBacktestRunResult,
   HtfSetupBlueprint,
   HtfSetupFilter,
+  IntradayBacktestRunResult,
+  IntradayBlueprint,
+  IntradayScanTf,
+  IntradayTop20CapturePayload,
   LiveAlertsPayload,
   LiveAlertSource,
   ScanTf,
@@ -139,6 +144,42 @@ export function getCandleDb(): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS idx_audit_snapshots_lookup
       ON audit_snapshots(engine, watchlist, variant, updated_at);
+
+    CREATE TABLE IF NOT EXISTS intraday_top20_snapshots (
+      snapshot_key TEXT PRIMARY KEY,
+      watchlist TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS intraday_backtest_runs (
+      run_id TEXT PRIMARY KEY,
+      watchlist TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      session_window TEXT NOT NULL,
+      hold_mode TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_intraday_bt_lookup
+      ON intraday_backtest_runs(watchlist, timeframe, session_window, hold_mode, created_at);
+
+    CREATE TABLE IF NOT EXISTS intraday_setup_blueprints (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      watchlist TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      rank INTEGER NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_intraday_bp_lookup
+      ON intraday_setup_blueprints(timeframe, watchlist, direction, rank);
   `);
 
   // Clear stale v1 (Pine-label/SMC) backtest runs while preserving all stored OHLCV candles!
@@ -875,3 +916,213 @@ export function getLatestSnapshotAgeMs(params: {
   const ts = Date.parse(row.updated_at);
   return Number.isFinite(ts) ? Math.max(0, Date.now() - ts) : null;
 }
+
+export function saveIntradayTop20Snapshot(
+  snapshotKey: string,
+  payload: IntradayTop20CapturePayload
+): void {
+  const db = getCandleDb();
+  const cleanPayload: IntradayTop20CapturePayload = {
+    ...payload,
+    scanning: false,
+    scanProgress: null,
+  };
+  db.prepare(`
+    INSERT OR REPLACE INTO intraday_top20_snapshots (
+      snapshot_key, watchlist, provider, updated_at, payload_json
+    )
+    VALUES (?, ?, ?, ?, ?)
+  `).run(
+    snapshotKey,
+    cleanPayload.watchlist,
+    cleanPayload.providerUsed,
+    cleanPayload.updatedAt,
+    JSON.stringify(cleanPayload)
+  );
+}
+
+export function getIntradayTop20Snapshot(
+  snapshotKey: string,
+  fallbackMatch?: { watchlist: WatchlistKey; provider?: DataProviderId }
+): IntradayTop20CapturePayload | null {
+  const db = getCandleDb();
+  let row = db
+    .prepare(`SELECT payload_json FROM intraday_top20_snapshots WHERE snapshot_key = ?`)
+    .get(snapshotKey) as { payload_json: string } | undefined;
+
+  if (!row && fallbackMatch) {
+    if (fallbackMatch.provider) {
+      row = db
+        .prepare(
+          `SELECT payload_json FROM intraday_top20_snapshots
+           WHERE watchlist = ? AND provider = ?
+           ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(fallbackMatch.watchlist, fallbackMatch.provider) as
+        | { payload_json: string }
+        | undefined;
+    }
+    if (!row) {
+      row = db
+        .prepare(
+          `SELECT payload_json FROM intraday_top20_snapshots
+           WHERE watchlist = ?
+           ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(fallbackMatch.watchlist) as { payload_json: string } | undefined;
+    }
+  }
+
+  if (!row) return null;
+  try {
+    return JSON.parse(row.payload_json) as IntradayTop20CapturePayload;
+  } catch {
+    return null;
+  }
+}
+
+export function saveIntradayBacktestRun(run: IntradayBacktestRunResult): void {
+  const db = getCandleDb();
+  db.exec('BEGIN');
+  try {
+    db.prepare(`
+      INSERT OR REPLACE INTO intraday_backtest_runs (
+        run_id, watchlist, timeframe, session_window, hold_mode, provider, created_at, payload_json
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      run.runId,
+      run.config.watchlist,
+      run.config.timeframe,
+      run.config.sessionWindow,
+      run.config.holdExitMode,
+      run.providerUsed,
+      run.createdAt,
+      JSON.stringify(run)
+    );
+
+    db.prepare(
+      `DELETE FROM intraday_setup_blueprints WHERE timeframe = ? AND watchlist = ?`
+    ).run(run.config.timeframe, run.config.watchlist);
+
+    const insertBp = db.prepare(`
+      INSERT OR REPLACE INTO intraday_setup_blueprints (
+        id, run_id, watchlist, timeframe, direction, rank, payload_json, created_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const bp of [...run.top20BullBlueprints, ...run.top20BearBlueprints]) {
+      insertBp.run(
+        `${run.config.watchlist}_${bp.id}`,
+        run.runId,
+        run.config.watchlist,
+        bp.timeframe,
+        bp.direction,
+        bp.rank,
+        JSON.stringify(bp),
+        run.createdAt
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function getLatestIntradayBacktestRun(
+  timeframe?: IntradayScanTf,
+  watchlist?: WatchlistKey,
+  sessionWindow?: string,
+  holdExitMode?: string
+): IntradayBacktestRunResult | null {
+  const db = getCandleDb();
+  let row: { payload_json: string } | undefined;
+
+  if (timeframe && watchlist && sessionWindow && holdExitMode) {
+    row = db
+      .prepare(
+        `SELECT payload_json FROM intraday_backtest_runs
+         WHERE timeframe = ? AND watchlist = ? AND session_window = ? AND hold_mode = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(timeframe, watchlist, sessionWindow, holdExitMode) as
+      | { payload_json: string }
+      | undefined;
+  }
+  if (!row && timeframe && watchlist) {
+    row = db
+      .prepare(
+        `SELECT payload_json FROM intraday_backtest_runs
+         WHERE timeframe = ? AND watchlist = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(timeframe, watchlist) as { payload_json: string } | undefined;
+  }
+  if (!row && watchlist) {
+    row = db
+      .prepare(
+        `SELECT payload_json FROM intraday_backtest_runs
+         WHERE watchlist = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(watchlist) as { payload_json: string } | undefined;
+  }
+  if (!row) {
+    row = db
+      .prepare(`SELECT payload_json FROM intraday_backtest_runs ORDER BY created_at DESC LIMIT 1`)
+      .get() as { payload_json: string } | undefined;
+  }
+
+  if (!row) return null;
+  try {
+    return JSON.parse(row.payload_json) as IntradayBacktestRunResult;
+  } catch {
+    return null;
+  }
+}
+
+export function getPersistedIntradayBlueprints(
+  timeframe?: IntradayScanTf,
+  watchlist?: WatchlistKey
+): { runId: string | null; blueprints: IntradayBlueprint[] } {
+  const db = getCandleDb();
+  let rows: { run_id: string; payload_json: string }[] = [];
+  if (timeframe && watchlist) {
+    rows = db
+      .prepare(
+        `SELECT run_id, payload_json FROM intraday_setup_blueprints
+         WHERE timeframe = ? AND watchlist = ?
+         ORDER BY rank ASC`
+      )
+      .all(timeframe, watchlist) as { run_id: string; payload_json: string }[];
+  }
+  if (rows.length === 0 && timeframe) {
+    rows = db
+      .prepare(
+        `SELECT run_id, payload_json FROM intraday_setup_blueprints
+         WHERE timeframe = ?
+         ORDER BY rank ASC`
+      )
+      .all(timeframe) as { run_id: string; payload_json: string }[];
+  }
+  if (rows.length === 0) {
+    rows = db
+      .prepare(`SELECT run_id, payload_json FROM intraday_setup_blueprints ORDER BY rank ASC`)
+      .all() as { run_id: string; payload_json: string }[];
+  }
+
+  const blueprints: IntradayBlueprint[] = [];
+  let runId: string | null = null;
+  for (const r of rows) {
+    if (!runId) runId = r.run_id;
+    try {
+      blueprints.push(JSON.parse(r.payload_json) as IntradayBlueprint);
+    } catch {
+      // ignore corrupted JSON
+    }
+  }
+  return { runId, blueprints };
+}
+

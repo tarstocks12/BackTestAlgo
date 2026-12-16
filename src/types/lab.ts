@@ -319,7 +319,7 @@ export type HtfSetupType = 'PULLBACK' | 'EARLY_TURN_1H' | 'INFLECTION';
 
 export type HtfSetupFilter = 'ALL' | HtfSetupType;
 
-export type LiveAlertSource = 'explorer' | 'htf' | 'laya';
+export type LiveAlertSource = 'intraday' | 'explorer' | 'htf' | 'laya';
 
 export interface MtfTfSlot {
   tf: CandleTf;
@@ -527,6 +527,11 @@ export interface LiveReversalAlert {
   riskReward?: number;
   // Upstox-Only On-Demand Option Chain OI Profile (undefined in Yahoo mode)
   oiProfile?: OiProfileSummary;
+  // Intraday Backtest & 30-Day Top-20 Mover Telemetry
+  spreadVelocity?: 'EXPANDING' | 'NARROWING' | 'FLAT';
+  wtTsiSyncGap?: number;
+  sessionBucket?: 'OPENING' | 'MIDDAY' | 'AFTERNOON';
+  top20HitRate?: number;
   // Matched Rule Summary & Out-of-Sample Proof
   matchedRuleSummary?: string;
   proof: {
@@ -598,6 +603,9 @@ export interface LiveAuditPickRecord {
   pnlPercent: number; // Actual raw stock % move on outcome session
   directionalPnl: number; // +pnlPercent for BULL, -pnlPercent for BEAR
   actualOutcome: boolean; // True when actual move matched predicted direction
+  spreadVelocity?: 'EXPANDING' | 'NARROWING' | 'FLAT';
+  wtTsiSyncGap?: number;
+  sessionBucket?: 'OPENING' | 'MIDDAY' | 'AFTERNOON';
 }
 
 export interface LiveAuditDayEntry {
@@ -813,5 +821,241 @@ export interface OiProfileSummary {
   nearResistance: boolean;
   updatedAt: string;
 }
+
+// =========================================================================
+// 30-DAY TOP-20 PERFORMERS LEVEL CAPTURE & INTRADAY BACKTEST ENGINE
+// =========================================================================
+
+export type IntradayScanTf = '5m' | '60m';
+
+export type IntradaySessionWindow = 'ALL' | 'OPENING' | 'MIDDAY' | 'AFTERNOON';
+
+export type IntradayHoldExitMode = '6b' | '12b' | '24b' | 'eod_1520';
+
+export type IntradayCheckpointKey = 'open' | 'launch' | 'close';
+
+export type SpreadVelocity = 'EXPANDING' | 'NARROWING' | 'FLAT';
+
+export interface OscCheckpointSnapshot {
+  time: number;
+  timeIst: string;
+  price: number;
+  sessionWindow: Exclude<IntradaySessionWindow, 'ALL'>;
+  // CTF WaveTrend (7,18,4)
+  wt1: number;
+  wt2: number;
+  wtRegime: OscRegime;
+  wtBars: number;
+  wtZone: OscZone;
+  // CTF Normalized TSI (13,25,13)
+  scaledTsi: number;
+  scaledTsiSig: number;
+  tsiRegime: OscRegime;
+  tsiBars: number;
+  tsiZone: OscZone;
+  // Causal HTF1 (1H for 5m, 1D for 1H)
+  htfWt1: number;
+  htfWt2: number;
+  htfWtRegime: OscRegime;
+  htfWtBars: number;
+  htfWtZone: OscZone;
+  htfTsi: number;
+  htfTsiSig: number;
+  htfTsiRegime: OscRegime;
+  htfTsiBars: number;
+  htfTsiZone: OscZone;
+  // Spread Velocity & Sync Telemetry
+  wtSpreadVelocity: SpreadVelocity;
+  tsiSpreadVelocity: SpreadVelocity;
+  wtTsiSyncGap: number; // |wtBars - tsiBars|
+}
+
+export interface TfCheckpointBundle {
+  open: OscCheckpointSnapshot | null;
+  launch: OscCheckpointSnapshot | null;
+  close: OscCheckpointSnapshot | null;
+}
+
+export interface Top20PerformerCapture {
+  rank: number;
+  symbol: string;
+  date: string; // YYYY-MM-DD (IST)
+  direction: SignalDirection;
+  dayReturnPct: number; // Close-to-close / intraday % move
+  peakMovePct: number; // Directional MFE % from session open/launch
+  openPrice: number;
+  closePrice: number;
+  checkpoints5m: TfCheckpointBundle | null;
+  checkpoints60m: TfCheckpointBundle | null;
+}
+
+export interface Top20DaySummary {
+  date: string;
+  bullTop20: Top20PerformerCapture[];
+  bearTop20: Top20PerformerCapture[];
+}
+
+export interface IntradayTop20CapturePayload {
+  watchlist: WatchlistKey;
+  providerUsed: DataProviderId;
+  updatedAt: string;
+  symbolsScanned: number;
+  daysCaptured: number;
+  scanning?: boolean;
+  scanProgress?: LiveAlertScanProgress | null;
+  days: Top20DaySummary[];
+}
+
+export interface IntradayBacktestConfig {
+  watchlist: WatchlistKey;
+  timeframe: IntradayScanTf;
+  sessionWindow: IntradaySessionWindow;
+  holdExitMode: IntradayHoldExitMode;
+  costBps: number;
+  maxSymbols?: number;
+}
+
+export interface IntradayTop20FingerprintCell {
+  htfWtZone: OscZone;
+  htfTsiZone: OscZone;
+  direction: SignalDirection;
+  top20Count: number;
+  top20SharePct: number;
+  avgPeakMovePct: number;
+  avgLaunchCtfWt: number;
+  avgLaunchCtfTsi: number;
+  avgSyncGap: number;
+  expandingSharePct: number;
+}
+
+export interface IntradayBlueprint {
+  id: string;
+  rank: number;
+  score: number;
+  direction: SignalDirection;
+  timeframe: IntradayScanTf;
+  watchlist: WatchlistKey;
+  sessionWindow: IntradaySessionWindow;
+  ctfWtZone: OscZone;
+  ctfWtFreshness: FreshnessBucket;
+  ctfTsiZone: OscZone;
+  ctfTsiRegime: OscRegime;
+  htfWtZone: OscZone;
+  htfWtRegime: OscRegime;
+  htfTsiZone: OscZone;
+  htfTsiRegime: OscRegime;
+  spreadVelocityPref: SpreadVelocity;
+  avgSyncGap: number;
+  avgCtfWt: number;
+  avgCtfTsi: number;
+  avgHtfWt: number;
+  avgHtfTsi: number;
+  totalSamples: number;
+  isSamples: number;
+  oosSamples: number;
+  meetsMinSamples: boolean; // N >= 20 && OOS >= 6
+  oosWinRate: number;
+  top20HitRatePct: number; // % of triggers that ended in that session's Top-20 Bull/Bear performers
+  oosProfitFactor: number;
+  oosAvgMovePct: number;
+  oosAvgMfePct: number;
+  oosAvgMaePct: number;
+  isWinRate: number;
+  sampleSymbols: SetupSymbolSample[];
+}
+
+export interface IntradayBacktestTrade {
+  id: string;
+  symbol: string;
+  date: string;
+  timeframe: IntradayScanTf;
+  direction: SignalDirection;
+  sessionBucket: Exclude<IntradaySessionWindow, 'ALL'>;
+  setupId: string;
+  setupScore: number;
+  split: 'IS' | 'OOS';
+  signalTime: number;
+  signalTimeIst: string;
+  entryTime: number;
+  entryPrice: number;
+  exitTime: number;
+  exitPrice: number;
+  netPct: number;
+  mfePct: number;
+  maePct: number;
+  becameTop20: boolean;
+  spreadVelocity: SpreadVelocity;
+  wtTsiSyncGap: number;
+  ctfWt1: number;
+  ctfWtBars: number;
+  ctfTsi: number;
+  ctfTsiBars: number;
+  htfWt1: number;
+  htfTsi: number;
+}
+
+export interface IntradayBacktestProgress {
+  running: boolean;
+  runId: string | null;
+  watchlist: WatchlistKey;
+  timeframe: IntradayScanTf;
+  sessionWindow: IntradaySessionWindow;
+  holdExitMode: IntradayHoldExitMode;
+  totalSymbols: number;
+  processedSymbols: number;
+  currentSymbol: string | null;
+  tradesFound: number;
+  stage: 'idle' | 'capturing_top20' | 'simulating' | 'ranking' | 'completed' | 'error';
+  message: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface IntradayBacktestRunResult {
+  runId: string;
+  config: IntradayBacktestConfig;
+  createdAt: string;
+  providerUsed: DataProviderId;
+  symbolsEvaluated: number;
+  daysCaptured: number;
+  totalSignalsTested: number;
+  exhaustionBlockedCount: number;
+  isSplitCutoffTime: number;
+  isSplitCutoffIst: string;
+  segment1Summary: {
+    top20BullSamples: number;
+    top20BearSamples: number;
+    avgBullDayPct: number;
+    avgBearDayPct: number;
+    avgBullPeakPct: number;
+    avgBearPeakPct: number;
+    bullExpandingLaunchPct: number;
+    bearExpandingLaunchPct: number;
+    avgBullSyncGap: number;
+    avgBearSyncGap: number;
+  };
+  segment1HeatmapBull: IntradayTop20FingerprintCell[];
+  segment1HeatmapBear: IntradayTop20FingerprintCell[];
+  segment1RecentCaptures: Top20PerformerCapture[];
+  segment2Summary: {
+    universeWinRate: number;
+    oosWinRate: number;
+    top20HitRatePct: number;
+    oosProfitFactor: number;
+    oosAvgMovePct: number;
+    oosAvgMfePct: number;
+    oosAvgMaePct: number;
+    provenRulesCount: number;
+    rulesTested: number;
+  };
+  top20BullBlueprints: IntradayBlueprint[];
+  top20BearBlueprints: IntradayBlueprint[];
+  equityCurve: EquityPoint[];
+  trades: IntradayBacktestTrade[];
+  segment3LiveBull: LiveReversalAlert[];
+  segment3LiveBear: LiveReversalAlert[];
+  segment3UpdatedAt: string;
+}
+
 
 

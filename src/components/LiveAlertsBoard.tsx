@@ -214,7 +214,7 @@ export function LiveAlertsBoard({
   activeProvider = 'yahoo',
   onOpenChart,
 }: LiveAlertsBoardProps) {
-  const [source, setSource] = useState<LiveAlertSource>('explorer');
+  const [source, setSource] = useState<LiveAlertSource>('intraday');
   const [watchlist, setWatchlist] = useState<WatchlistKey>('fno');
   const [timeframes, setTimeframes] = useState<ScanTf[]>(['5m', '60m', '1D', '1W']);
   const [dirFilter, setDirFilter] = useState<'ALL' | SignalDirection>('ALL');
@@ -584,11 +584,13 @@ export function LiveAlertsBoard({
 
       // Immediately hydrate sibling engines' last SQLite snapshots (poll=1, 0 scan overhead) & audits
       const followUpOrder: LiveAlertSource[] =
-        activeSource === 'explorer'
-          ? ['htf', 'laya']
-          : activeSource === 'htf'
-            ? ['laya', 'explorer']
-            : ['htf', 'explorer'];
+        activeSource === 'intraday'
+          ? ['explorer', 'htf', 'laya']
+          : activeSource === 'explorer'
+            ? ['intraday', 'htf', 'laya']
+            : activeSource === 'htf'
+              ? ['intraday', 'laya', 'explorer']
+              : ['intraday', 'htf', 'explorer'];
 
       for (const sibling of followUpOrder) {
         const sibKey = `${sibling}|${wl}|${tfs.join(',')}`;
@@ -654,8 +656,8 @@ export function LiveAlertsBoard({
   useEffect(() => {
     mountedRef.current = true;
     // Initial default load: immediately display persisted snapshot while scanning in background,
-    // then sequentially trigger HTF Backtest followed by Laya Intel in the background.
-    scanWithSequentialWarmup(false, 'explorer', true);
+    // then sequentially warm remaining engines in the background.
+    scanWithSequentialWarmup(false, 'intraday', true);
     return () => {
       mountedRef.current = false;
       sequenceTokenRef.current++;
@@ -707,11 +709,13 @@ export function LiveAlertsBoard({
     };
   }
 
+  const intradayStats = getEngineHitMiss('intraday');
   const explorerStats = getEngineHitMiss('explorer');
   const htfStats = getEngineHitMiss('htf');
   const layaStats = getEngineHitMiss('laya');
 
   const query = symbolQuery.trim().toUpperCase();
+  const isIntradayMode = source === 'intraday';
   const isHtfMode = source === 'htf';
   const isLayaMode = source === 'laya';
 
@@ -909,11 +913,13 @@ export function LiveAlertsBoard({
                       ? activeScanProgress && activeScanProgress.total > 0
                         ? `Scanning latest market candles (${activeScanProgress.processed} / ${activeScanProgress.total} symbols)...`
                         : 'Scanning latest market candles...'
-                      : isLayaMode
-                        ? `0 ${isBull ? 'bullish' : 'bearish'} setups cleared Laya Intel 90% conformal settling (AUTO route, Conf ≥ 58%, FT ≥ 54%, Trap < 45%, 1–3b fresh turn). Ambiguous or exhausted symbols are honestly abstained.`
-                        : payload?.hasProvenBlueprints === false
-                          ? `No proven historical rules (N ≥ 20 & OOS ≥ 6) persisted yet for ${isHtfMode ? 'HTF Backtest' : 'Backtest Explorer'}. Run a backtest once to establish proven rules.`
-                          : `0 ${isBull ? 'bullish' : 'bearish'} stocks currently pass strict latest-bar reversal (1–3b fresh WT turn from ${isBull ? '≤ -15' : '≥ +15'}) + ±35 exhaustion rules. Never padded with stale stocks.`}
+                      : isIntradayMode
+                        ? `0 ${isBull ? 'bullish' : 'bearish'} intraday setups currently clear fresh 1–3b WaveTrend/TSI launch + ±35 exhaustion guards.`
+                        : isLayaMode
+                          ? `0 ${isBull ? 'bullish' : 'bearish'} setups cleared Laya Intel 90% conformal settling (AUTO route, Conf ≥ 58%, FT ≥ 54%, Trap < 45%, 1–3b fresh turn). Ambiguous or exhausted symbols are honestly abstained.`
+                          : payload?.hasProvenBlueprints === false
+                            ? `No proven historical rules (N ≥ 20 & OOS ≥ 6) persisted yet for ${isHtfMode ? 'HTF Backtest' : 'Backtest Explorer'}. Run a backtest once to establish proven rules.`
+                            : `0 ${isBull ? 'bullish' : 'bearish'} stocks currently pass strict latest-bar reversal (1–3b fresh WT turn from ${isBull ? '≤ -15' : '≥ +15'}) + ±35 exhaustion rules. Never padded with stale stocks.`}
                   </td>
                 </tr>
               ) : (
@@ -962,6 +968,21 @@ export function LiveAlertsBoard({
                               <span className="text-slate-400">MTF {a.mtfScore}</span>
                             </>
                           )}
+                        </div>
+                      )}
+                      {isIntradayMode && a.spreadVelocity && (
+                        <div className="font-mono-num text-[10px] mt-0.5 flex items-center gap-1">
+                          <span
+                            className={
+                              a.spreadVelocity === 'EXPANDING'
+                                ? 'text-emerald-400 font-medium'
+                                : 'text-amber-300 font-medium'
+                            }
+                          >
+                            {a.spreadVelocity}
+                          </span>
+                          <span className="text-slate-600">·</span>
+                          <span className="text-slate-400">Sync {a.wtTsiSyncGap ?? 0}b</span>
                         </div>
                       )}
                       {isLayaMode && (
@@ -1140,18 +1161,24 @@ export function LiveAlertsBoard({
 
   return (
     <div className="space-y-6">
-      {/* Prominent Source Toggle Banner: Backtest Explorer | HTF Backtest | Laya Intel */}
+      {/* Prominent Source Toggle Banner: Intraday Backtest | Backtest Explorer | HTF Backtest | Laya Intel */}
       <div className="rounded-xl border border-slate-800 bg-[#0d131f] p-4 space-y-4">
         <div className="flex items-center gap-3 pb-3 border-b border-slate-800/80">
-          <Layers className={`w-4 h-4 shrink-0 ${isLayaMode ? 'text-violet-400' : 'text-sky-400'}`} />
+          <Layers
+            className={`w-4 h-4 shrink-0 ${
+              isIntradayMode ? 'text-amber-400' : isLayaMode ? 'text-violet-400' : 'text-sky-400'
+            }`}
+          />
           <div>
             <div className="text-xs font-medium text-slate-400">Alert Engine Mode</div>
             <div className="text-xs text-slate-300 mt-0.5">
-              {isLayaMode
-                ? 'Macro-weighted Laya valley settling (1W/1D heavy) with temperature-scaled softmax, 90% conformal prediction sets, and honest abstention (AUTO-routed fresh 1–3b turns only).'
-                : isHtfMode
-                  ? 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven HTF Backtest rules (N ≥ 20 & OOS ≥ 6).'
-                  : 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven Backtest Explorer rules (N ≥ 20 & OOS ≥ 6).'}
+              {isIntradayMode
+                ? '30-Day Top-20 Performer calibrated intraday screener (5m → 1H & 1H → 1D) with Spread Velocity, WT–TSI Sync Gap, ±35 exhaustion guards, and proven Segment 2 blueprints.'
+                : isLayaMode
+                  ? 'Macro-weighted Laya valley settling (1W/1D heavy) with temperature-scaled softmax, 90% conformal prediction sets, and honest abstention (AUTO-routed fresh 1–3b turns only).'
+                  : isHtfMode
+                    ? 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven HTF Backtest rules (N ≥ 20 & OOS ≥ 6).'
+                    : 'Evaluating latest market candles (1–3b fresh WT turn + hard ±35 1D/1W exhaustion guard) against strictly proven Backtest Explorer rules (N ≥ 20 & OOS ≥ 6).'}
             </div>
           </div>
         </div>
@@ -1202,15 +1229,21 @@ export function LiveAlertsBoard({
             </div>
           </div>
 
-          {/* Large, Prominent 3-Engine Mode Toggle Occupying Full Center Space */}
+          {/* Large, Prominent 4-Engine Mode Toggle Occupying Full Center Space */}
           <div className="flex-1 min-w-[360px] w-full lg:w-auto">
             <div
               role="tablist"
               aria-label="Alert Engine Mode"
-              className="grid grid-cols-3 gap-1.5 w-full rounded-xl border border-slate-700/90 bg-[#090d14] p-1.5"
+              className="grid grid-cols-2 xl:grid-cols-4 gap-1.5 w-full rounded-xl border border-slate-700/90 bg-[#090d14] p-1.5"
             >
               {(
                 [
+                  {
+                    id: 'intraday' as const,
+                    label: 'Intraday Backtest',
+                    stats: intradayStats,
+                    activeClass: 'bg-amber-500/20 border-amber-400/70 text-amber-200 shadow-sm',
+                  },
                   {
                     id: 'explorer' as const,
                     label: 'Backtest Explorer',
@@ -1310,11 +1343,13 @@ export function LiveAlertsBoard({
             <span>
               {payload
                 ? `${
-                    payload.source === 'laya'
-                      ? 'Laya Intel Mode'
-                      : payload.source === 'htf'
-                        ? 'HTF Mode'
-                        : 'Explorer Mode'
+                    payload.source === 'intraday'
+                      ? 'Intraday Backtest Mode'
+                      : payload.source === 'laya'
+                        ? 'Laya Intel Mode'
+                        : payload.source === 'htf'
+                          ? 'HTF Mode'
+                          : 'Explorer Mode'
                   } · Scanned ${payload.scannedSymbols} symbols${
                     payload.source !== 'laya'
                       ? ` · ${payload.provenRuleCount ?? 0} proven rules`
@@ -1484,21 +1519,25 @@ export function LiveAlertsBoard({
       >
         {(dirFilter === 'ALL' || dirFilter === 'BULL') &&
           renderBoard(
-            isLayaMode
-              ? 'Top 20 Bullish Laya Intel Setups'
-              : isHtfMode
-                ? 'Top 20 Bullish HTF Live Alerts'
-                : 'Live Bullish Reversal Alerts',
+            isIntradayMode
+              ? 'Top 20 Bullish Intraday Backtest Setups'
+              : isLayaMode
+                ? 'Top 20 Bullish Laya Intel Setups'
+                : isHtfMode
+                  ? 'Top 20 Bullish HTF Live Alerts'
+                  : 'Live Bullish Reversal Alerts',
             'BULL',
             bullAlerts
           )}
         {(dirFilter === 'ALL' || dirFilter === 'BEAR') &&
           renderBoard(
-            isLayaMode
-              ? 'Top 20 Bearish Laya Intel Setups'
-              : isHtfMode
-                ? 'Top 20 Bearish HTF Live Alerts'
-                : 'Live Bearish Reversal Alerts',
+            isIntradayMode
+              ? 'Top 20 Bearish Intraday Backtest Setups'
+              : isLayaMode
+                ? 'Top 20 Bearish Laya Intel Setups'
+                : isHtfMode
+                  ? 'Top 20 Bearish HTF Live Alerts'
+                  : 'Live Bearish Reversal Alerts',
             'BEAR',
             bearAlerts
           )}

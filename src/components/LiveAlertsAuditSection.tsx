@@ -150,12 +150,14 @@ export function LiveAlertsAuditSection({
 }: LiveAlertsAuditSectionProps) {
   const isUpstoxMode = providerUsed === 'upstox_readonly';
   const [auditTfBySource, setAuditTfBySource] = useState<Record<LiveAlertSource, AuditTf>>({
+    intraday: '1D',
     explorer: '1D',
     htf: '1D',
     laya: '1D',
   });
   const effectiveAuditTf: AuditTf = isUpstoxMode ? auditTfBySource[source] : '1D';
 
+  const isIntradayMode = source === 'intraday';
   const isHtfMode = source === 'htf';
   const isLayaMode = source === 'laya';
   const effectiveFilter: HtfSetupFilter = isHtfMode ? setupFilter : 'ALL';
@@ -163,34 +165,41 @@ export function LiveAlertsAuditSection({
     effectiveAuditTf === '1D'
       ? `${source}|${watchlist}|${effectiveFilter}`
       : `${source}|${watchlist}|${effectiveFilter}|${effectiveAuditTf}`;
-  const engineLabel = isLayaMode
-    ? 'Laya Intel'
-    : isHtfMode
-      ? 'HTF Backtest'
-      : 'Backtest Explorer';
-  const engineAccentText = isLayaMode
-    ? 'text-violet-300 font-medium'
-    : isHtfMode
-      ? 'text-emerald-300 font-medium'
-      : 'text-sky-300 font-medium';
+  const engineLabel = isIntradayMode
+    ? 'Intraday Backtest'
+    : isLayaMode
+      ? 'Laya Intel'
+      : isHtfMode
+        ? 'HTF Backtest'
+        : 'Backtest Explorer';
+  const engineAccentText = isIntradayMode
+    ? 'text-amber-300 font-medium'
+    : isLayaMode
+      ? 'text-violet-300 font-medium'
+      : isHtfMode
+        ? 'text-emerald-300 font-medium'
+        : 'text-sky-300 font-medium';
 
-  // Strict per-engine cache and UI state so Explorer, HTF, and Laya Intel never bleed into each other
+  // Strict per-engine cache and UI state so Intraday, Explorer, HTF, and Laya Intel never bleed into each other
   const [auditCache, setAuditCache] = useState<Record<string, LiveAlertsAuditPayload>>({});
   const [loadingKey, setLoadingKey] = useState<string | null>(null);
   const [errorByKey, setErrorByKey] = useState<Record<string, string | null>>({});
 
   const [selectedDateByKey, setSelectedDateByKey] = useState<Record<string, string>>({});
   const [symbolSearchBySource, setSymbolSearchBySource] = useState<Record<LiveAlertSource, string>>({
+    intraday: '',
     explorer: '',
     htf: '',
     laya: '',
   });
   const [minStreakBySource, setMinStreakBySource] = useState<Record<LiveAlertSource, number>>({
+    intraday: 2,
     explorer: 2,
     htf: 2,
     laya: 2,
   });
   const [histOffsetBySource, setHistOffsetBySource] = useState<Record<LiveAlertSource, number>>({
+    intraday: 1,
     explorer: 1,
     htf: 1,
     laya: 1,

@@ -50,10 +50,17 @@ import {
   patchCandlesWithLiveQuote,
 } from '../indicators/upstoxEnrichment.ts';
 import {
+  evaluateLiveIntradayForSymbol,
+  getIntradayRequiredTfs,
+  getProvenIntradayBlueprintsForLive,
+  runIntradayBacktest,
+} from '../backtest/intradayTop20Engine.ts';
+import {
   getLatestSnapshotAgeMs,
   getLiveAlertSnapshot,
   getPersistedBlueprints,
   getPersistedHtfBlueprints,
+  getPersistedIntradayBlueprints,
   getStoredCandles,
   saveLiveAlertSnapshot,
 } from '../storage/candleStore.ts';
@@ -85,7 +92,19 @@ async function ensureProvenBlueprintsReady(source: LiveAlertSource): Promise<voi
   if (existing) return existing;
 
   const job = (async () => {
-    if (source === 'explorer') {
+    if (source === 'intraday') {
+      const bp5 = getPersistedIntradayBlueprints('5m').blueprints;
+      const bp60 = getPersistedIntradayBlueprints('60m').blueprints;
+      if (bp5.length > 0 || bp60.length > 0) return;
+      await runIntradayBacktest({
+        watchlist: 'fno',
+        timeframe: '5m',
+        sessionWindow: 'ALL',
+        holdExitMode: '12b',
+        costBps: 6.5,
+        maxSymbols: 45,
+      });
+    } else if (source === 'explorer') {
       const persisted = filterProvenExplorer(getPersistedBlueprints().blueprints);
       if (persisted.length > 0) return;
       await runReversalBacktest({
@@ -157,7 +176,13 @@ function normalizeLiveScanParams(params: {
   maxSymbols?: number;
 }) {
   const source: LiveAlertSource =
-    params.source === 'htf' ? 'htf' : params.source === 'laya' ? 'laya' : 'explorer';
+    params.source === 'intraday'
+      ? 'intraday'
+      : params.source === 'htf'
+        ? 'htf'
+        : params.source === 'laya'
+          ? 'laya'
+          : 'explorer';
   const tfs: ScanTf[] = params.timeframes.length ? params.timeframes : ['5m', '60m', '1D', '1W'];
   const setupFilter: HtfSetupFilter = params.setupFilter ?? 'ALL';
   const capKey = params.maxSymbols && params.maxSymbols > 0 ? String(params.maxSymbols) : 'default';
@@ -181,6 +206,11 @@ function computeBlueprintRunSig(
   watchlist: WatchlistKey,
   tfs: ScanTf[]
 ): string {
+  if (source === 'intraday') {
+    const r5 = getPersistedIntradayBlueprints('5m', watchlist).runId ?? getPersistedIntradayBlueprints('5m').runId ?? 'none';
+    const r60 = getPersistedIntradayBlueprints('60m', watchlist).runId ?? getPersistedIntradayBlueprints('60m').runId ?? 'none';
+    return `${r5},${r60}`;
+  }
   return tfs
     .map((tf) =>
       source === 'htf' || source === 'laya'
@@ -282,7 +312,11 @@ function startBackgroundLiveScan(params: {
         scannedAt: Date.now(),
         runSig,
       });
-      if (params.source === 'laya' || (payload.provenRuleCount ?? 0) > 0) {
+      if (
+        params.source === 'laya' ||
+        params.source === 'intraday' ||
+        (payload.provenRuleCount ?? 0) > 0
+      ) {
         saveLiveAlertSnapshot(params.snapshotKey, payload);
       }
       return payload;
@@ -303,9 +337,10 @@ function startBackgroundLiveScan(params: {
 }
 
 function getSequentialEngineOrder(activeSource: LiveAlertSource): LiveAlertSource[] {
-  if (activeSource === 'explorer') return ['explorer', 'htf', 'laya'];
-  if (activeSource === 'htf') return ['htf', 'laya', 'explorer'];
-  return ['laya', 'explorer', 'htf'];
+  if (activeSource === 'intraday') return ['intraday', 'explorer', 'htf', 'laya'];
+  if (activeSource === 'explorer') return ['explorer', 'intraday', 'htf', 'laya'];
+  if (activeSource === 'htf') return ['htf', 'intraday', 'laya', 'explorer'];
+  return ['laya', 'intraday', 'explorer', 'htf'];
 }
 
 function scheduleRemainingLiveEnginesSequentially(params: {
@@ -375,7 +410,7 @@ export async function scanAllLiveVariationsInBackground(params?: {
   const timeframes: ScanTf[] = params?.timeframes?.length
     ? params.timeframes
     : ['5m', '60m', '1D', '1W'];
-  const activeSource: LiveAlertSource = params?.activeSource ?? 'explorer';
+  const activeSource: LiveAlertSource = params?.activeSource ?? 'intraday';
   const staleAfterMs = params?.staleAfterMs ?? 15 * 60 * 1000;
   const order = getSequentialEngineOrder(activeSource);
 
@@ -750,6 +785,104 @@ async function executeLiveReversalScan(params: {
         quote
       ),
       '1M': getProviderStoredCandles(sym, '1M', undefined, undefined, 'upstox_readonly'),
+    };
+  }
+
+  if (source === 'intraday') {
+    const selectedIntradayTfs = tfs.filter(
+      (tf): tf is '5m' | '60m' => tf === '5m' || tf === '60m'
+    );
+    const intradayTfs: ('5m' | '60m')[] =
+      selectedIntradayTfs.length > 0 ? selectedIntradayTfs : ['5m', '60m'];
+
+    const bp5 = getProvenIntradayBlueprintsForLive('5m', params.watchlist);
+    const bp60 = getProvenIntradayBlueprintsForLive('60m', params.watchlist);
+    blueprintSourceRunId = bp5.runId ?? bp60.runId;
+    const totalProvenRules =
+      (intradayTfs.includes('5m') ? bp5.blueprints.length : 0) +
+      (intradayTfs.includes('60m') ? bp60.blueprints.length : 0);
+
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(8, Math.max(1, symbols.length)) }, async () => {
+      while (cursor < symbols.length) {
+        const idx = cursor++;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const sym = symbols[idx];
+        try {
+          const neededSet = new Set<CandleTf>();
+          for (const itf of intradayTfs) {
+            for (const rtf of getIntradayRequiredTfs(itf)) neededSet.add(rtf);
+          }
+
+          const candlesByTf = await loadCandlesForSymbol(sym, neededSet);
+          const quote = isUpstoxMode ? quoteMap?.get(sym) : undefined;
+
+          for (const itf of intradayTfs) {
+            const pool = itf === '5m' ? bp5.blueprints : bp60.blueprints;
+            const evalRes = evaluateLiveIntradayForSymbol({
+              symbol: sym,
+              ctf: itf,
+              candlesByTf,
+              provenBlueprints: pool,
+            });
+            if (evalRes.blockedByExhaustion) {
+              exhaustionBlockedCount++;
+            }
+            if (!evalRes.pick) continue;
+
+            const finalPick = isUpstoxMode
+              ? applyUpstoxVolVwapAndAtr(evalRes.pick, candlesByTf, quote)
+              : evalRes.pick;
+
+            if (finalPick.direction === 'BULL') bullAlerts.push(finalPick);
+            else bearAlerts.push(finalPick);
+          }
+        } catch {
+          // continue on symbol error
+        } finally {
+          scannedSymbols++;
+          scanProgressMap.set(snapshotKey, {
+            processed: scannedSymbols,
+            total: symbols.length,
+            currentSymbol: sym,
+          });
+        }
+      }
+    });
+
+    await Promise.all(workers);
+
+    const rankIntradayAlerts = (list: LiveReversalAlert[]) =>
+      list
+        .sort((a, b) => {
+          if (b.setupScore !== a.setupScore) return b.setupScore - a.setupScore;
+          if ((b.top20HitRate ?? 0) !== (a.top20HitRate ?? 0)) {
+            return (b.top20HitRate ?? 0) - (a.top20HitRate ?? 0);
+          }
+          return a.ctfWtBars - b.ctfWtBars;
+        })
+        .slice(0, 20)
+        .map((item, idx) => ({ ...item, setupRank: idx + 1 }));
+
+    return {
+      source: 'intraday',
+      watchlist: params.watchlist,
+      timeframes: tfs,
+      providerUsed: effectiveProviderId,
+      updatedAt: new Date().toISOString(),
+      scannedSymbols,
+      totalSymbols: symbols.length,
+      blueprintSourceRunId,
+      hasProvenBlueprints: totalProvenRules > 0,
+      provenRuleCount: totalProvenRules,
+      exhaustionBlockedCount,
+      ...(fallbackNotice ? { fallbackNotice } : {}),
+      ...(isUpstoxMode ? { batchQuoteMs, batchQuoteCount } : {}),
+      scanning: false,
+      scanProgress: null,
+      isStaleSnapshot: false,
+      bullAlerts: rankIntradayAlerts(bullAlerts),
+      bearAlerts: rankIntradayAlerts(bearAlerts),
     };
   }
 
