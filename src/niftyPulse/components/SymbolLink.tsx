@@ -1,4 +1,6 @@
-import { ExternalLink, LineChart } from 'lucide-react';
+import { useState, type MouseEvent } from 'react';
+import { Check, Copy, ExternalLink, LineChart } from 'lucide-react';
+import { copySymbolToClipboard } from '../../utils/tradingView';
 import { getTradingViewUrl } from '../utils/format';
 
 interface SymbolLinkProps {
@@ -24,7 +26,17 @@ export function SymbolLink({
   onSelect,
   showFullChartLabel = false,
 }: SymbolLinkProps) {
+  const [copied, setCopied] = useState(false);
+  const cleanSymbol = symbol.replace(/1!$/, '').trim();
   const tvUrl = getTradingViewUrl(symbol);
+
+  async function handleCopySymbol(e: MouseEvent<HTMLButtonElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    await copySymbolToClipboard(cleanSymbol);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
+  }
 
   return (
     <div className="flex items-center gap-2 min-w-0">
@@ -61,6 +73,21 @@ export function SymbolLink({
             <span className="whitespace-nowrap">{showFullChartLabel ? 'TradingView Chart' : 'TV'}</span>
             <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-75" />
           </a>
+
+          <button
+            type="button"
+            onClick={(e) => void handleCopySymbol(e)}
+            title={copied ? `Copied ${cleanSymbol}` : `Copy symbol name (${cleanSymbol})`}
+            aria-label={`Copy symbol ${cleanSymbol}`}
+            className={`inline-flex items-center gap-1 shrink-0 rounded-sm border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+              copied
+                ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                : 'border-slate-200 dark:border-slate-700/80 bg-slate-100/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:border-emerald-500/60 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-emerald-500/10'
+            } ${showFullChartLabel ? 'px-2 py-1 text-xs font-medium' : 'px-1.5 py-0.5 text-[11px] font-medium'}`}
+          >
+            {copied ? <Check className="w-3 h-3 shrink-0" /> : <Copy className="w-3 h-3 shrink-0" />}
+            {showFullChartLabel && <span>{copied ? 'Copied' : 'Copy'}</span>}
+          </button>
         </div>
 
         {!compact && name && (

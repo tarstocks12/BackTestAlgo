@@ -28,10 +28,12 @@ import type {
   IntradayBacktestConfig,
   IntradayBacktestProgress,
   IntradayBacktestRunResult,
+  IntradayConsecutiveTfFilter,
   IntradayScanTf,
   IntradayTop3Alert,
   IntradayTop3AlertsCountsByTf,
   IntradayTop3AlertsPayload,
+  IntradayTop3ConsecutiveCounts,
   IntradayTop3LevelsPayload,
   ScanTf,
   SignalDirection,
@@ -168,9 +170,14 @@ export default function App() {
   const [top3AlertCountsByTf, setTop3AlertCountsByTf] = useState<
     IntradayTop3AlertsCountsByTf | undefined
   >(undefined);
+  const [top3AlertConsecutiveCounts, setTop3AlertConsecutiveCounts] = useState<
+    IntradayTop3ConsecutiveCounts | undefined
+  >(undefined);
   const [top3Toasts, setTop3Toasts] = useState<IntradayTop3Alert[]>([]);
   const [alertLimit, setAlertLimit] = useState<Top3AlertLimit>(() => readAlertLimitPref());
   const [alertTfFilter, setAlertTfFilter] = useState<'ALL' | IntradayScanTf>('ALL');
+  const [alertConsecutiveFilter, setAlertConsecutiveFilter] =
+    useState<IntradayConsecutiveTfFilter>('NONE');
 
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readBoolPref(SOUND_PREF_KEY, true));
   const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(() =>
@@ -187,6 +194,7 @@ export default function App() {
   const seenAlertIdsRef = useRef<Set<string> | null>(null);
   const alertLimitRef = useRef<Top3AlertLimit>(alertLimit);
   const alertTfFilterRef = useRef<'ALL' | IntradayScanTf>(alertTfFilter);
+  const alertConsecutiveFilterRef = useRef<IntradayConsecutiveTfFilter>(alertConsecutiveFilter);
   const soundEnabledRef = useRef(soundEnabled);
   const desktopNotifyRef = useRef(desktopNotifyEnabled);
   useEffect(() => {
@@ -195,6 +203,9 @@ export default function App() {
   useEffect(() => {
     alertTfFilterRef.current = alertTfFilter;
   }, [alertTfFilter]);
+  useEffect(() => {
+    alertConsecutiveFilterRef.current = alertConsecutiveFilter;
+  }, [alertConsecutiveFilter]);
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
@@ -319,13 +330,15 @@ export default function App() {
     async (options?: {
       limit?: Top3AlertLimit;
       timeframe?: 'ALL' | IntradayScanTf;
+      consecutiveTf?: IntradayConsecutiveTfFilter;
       suppressNotify?: boolean;
     }) => {
       try {
         const limitToUse = options?.limit ?? alertLimitRef.current;
         const tfToUse = options?.timeframe ?? alertTfFilterRef.current;
+        const consecToUse = options?.consecutiveTf ?? alertConsecutiveFilterRef.current;
         const res = await fetch(
-          `/api/intraday-backtest/alerts?limit=${limitToUse}&timeframe=${encodeURIComponent(tfToUse)}`
+          `/api/intraday-backtest/alerts?limit=${limitToUse}&timeframe=${encodeURIComponent(tfToUse)}&consecutiveTf=${encodeURIComponent(consecToUse)}`
         );
         if (!res.ok) return;
         const data = (await res.json()) as IntradayTop3AlertsPayload;
@@ -333,6 +346,9 @@ export default function App() {
         setTop3Alerts(incoming);
         if (data.countsByTf) {
           setTop3AlertCountsByTf(data.countsByTf);
+        }
+        if (data.countsByConsecutive) {
+          setTop3AlertConsecutiveCounts(data.countsByConsecutive);
         }
 
         if (seenAlertIdsRef.current === null) {
@@ -422,6 +438,7 @@ export default function App() {
       void fetchTop3Alerts({
         limit: nextLimit,
         timeframe: alertTfFilterRef.current,
+        consecutiveTf: alertConsecutiveFilterRef.current,
         suppressNotify: true,
       });
     },
@@ -435,6 +452,32 @@ export default function App() {
       void fetchTop3Alerts({
         limit: alertLimitRef.current,
         timeframe: nextTf,
+        consecutiveTf: alertConsecutiveFilterRef.current,
+        suppressNotify: true,
+      });
+    },
+    [fetchTop3Alerts]
+  );
+
+  const handleAlertConsecutiveFilterChange = useCallback(
+    (nextConsec: IntradayConsecutiveTfFilter) => {
+      alertConsecutiveFilterRef.current = nextConsec;
+      setAlertConsecutiveFilter(nextConsec);
+
+      let nextTf = alertTfFilterRef.current;
+      if (
+        (nextConsec === '5M_1H' && nextTf === '1D') ||
+        (nextConsec === '1H_1D' && nextTf === '5m')
+      ) {
+        nextTf = 'ALL';
+        alertTfFilterRef.current = 'ALL';
+        setAlertTfFilter('ALL');
+      }
+
+      void fetchTop3Alerts({
+        limit: alertLimitRef.current,
+        timeframe: nextTf,
+        consecutiveTf: nextConsec,
         suppressNotify: true,
       });
     },
@@ -924,10 +967,13 @@ export default function App() {
             top3Levels={top3Levels}
             top3Alerts={top3Alerts}
             top3AlertCountsByTf={top3AlertCountsByTf}
+            top3AlertConsecutiveCounts={top3AlertConsecutiveCounts}
             alertLimit={alertLimit}
             onAlertLimitChange={handleAlertLimitChange}
             alertTfFilter={alertTfFilter}
             onAlertTfFilterChange={handleAlertTfFilterChange}
+            alertConsecutiveFilter={alertConsecutiveFilter}
+            onAlertConsecutiveFilterChange={handleAlertConsecutiveFilterChange}
             soundEnabled={soundEnabled}
             onToggleSound={handleToggleSound}
             onTestSound={handleTestSound}

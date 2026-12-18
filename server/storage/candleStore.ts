@@ -11,8 +11,10 @@ import type {
   HtfSetupFilter,
   IntradayBacktestRunResult,
   IntradayBlueprint,
+  IntradayConsecutiveTfFilter,
   IntradayScanTf,
   IntradayTop3Alert,
+  IntradayTop3ConsecutiveCounts,
   IntradayTop20CapturePayload,
   LiveAlertsPayload,
   LiveAlertSource,
@@ -1221,7 +1223,8 @@ export function saveIntradayTop3Alerts(alerts: IntradayTop3Alert[]): number {
 export function getRecentIntradayTop3Alerts(
   perSideLimit = 30,
   provider?: DataProviderId,
-  timeframe: 'ALL' | IntradayScanTf = 'ALL'
+  timeframe: 'ALL' | IntradayScanTf = 'ALL',
+  consecutiveTf: IntradayConsecutiveTfFilter = 'NONE'
 ): {
   alerts: IntradayTop3Alert[];
   bullAlerts: IntradayTop3Alert[];
@@ -1232,12 +1235,181 @@ export function getRecentIntradayTop3Alerts(
     '60m': { bull: number; bear: number };
     '1D': { bull: number; bear: number };
   };
+  countsByConsecutive: IntradayTop3ConsecutiveCounts;
 } {
   const db = getCandleDb();
   const safeLimit = Math.max(1, Math.min(100, Math.floor(perSideLimit)));
   const validTfs: IntradayScanTf[] = ['1D', '60m', '5m'];
   const tfFilter: 'ALL' | IntradayScanTf =
     timeframe === '5m' || timeframe === '60m' || timeframe === '1D' ? timeframe : 'ALL';
+  const consecFilter: IntradayConsecutiveTfFilter =
+    consecutiveTf === 'ANY_PAIR' || consecutiveTf === '5M_1H' || consecutiveTf === '1H_1D'
+      ? consecutiveTf
+      : 'NONE';
+
+  const loadAllPartitionedForDir = (dir: SignalDirection): IntradayTop3Alert[] => {
+    const rows = provider
+      ? (db
+          .prepare(
+            `SELECT payload_json FROM (
+               SELECT
+                 payload_json,
+                 bar_time,
+                 score,
+                 created_at,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY symbol, timeframe, direction
+                   ORDER BY bar_time DESC, score DESC, created_at DESC
+                 ) AS rn
+               FROM intraday_top3_alerts
+               WHERE direction = ? AND provider = ?
+             )
+             WHERE rn <= 2
+             ORDER BY bar_time DESC, score DESC, created_at DESC`
+          )
+          .all(dir, provider) as { payload_json: string }[])
+      : (db
+          .prepare(
+            `SELECT payload_json FROM (
+               SELECT
+                 payload_json,
+                 bar_time,
+                 score,
+                 created_at,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY symbol, timeframe, direction
+                   ORDER BY bar_time DESC, score DESC, created_at DESC
+                 ) AS rn
+               FROM intraday_top3_alerts
+               WHERE direction = ?
+             )
+             WHERE rn <= 2
+             ORDER BY bar_time DESC, score DESC, created_at DESC`
+          )
+          .all(dir) as { payload_json: string }[]);
+
+    const list: IntradayTop3Alert[] = [];
+    const seenPerSymTfDir = new Map<string, number>();
+    for (const r of rows) {
+      try {
+        const parsed = JSON.parse(r.payload_json) as IntradayTop3Alert;
+        if (parsed.direction !== dir || parsed.htfTsiRegime !== dir) continue;
+        const key = `${parsed.symbol}|${parsed.timeframe}|${parsed.direction}`;
+        const prevCount = seenPerSymTfDir.get(key) ?? 0;
+        if (prevCount >= 2) continue;
+        seenPerSymTfDir.set(key, prevCount + 1);
+        list.push(parsed);
+      } catch {
+        // skip malformed payload
+      }
+    }
+    return list;
+  };
+
+  const evaluateConsecutiveForDir = (
+    dir: SignalDirection
+  ): {
+    filtered: IntradayTop3Alert[];
+    counts: IntradayTop3ConsecutiveCounts;
+  } => {
+    const allForDir = loadAllPartitionedForDir(dir);
+    const bySymbol = new Map<string, Map<IntradayScanTf, IntradayTop3Alert[]>>();
+    for (const a of allForDir) {
+      let tfMap = bySymbol.get(a.symbol);
+      if (!tfMap) {
+        tfMap = new Map<IntradayScanTf, IntradayTop3Alert[]>();
+        bySymbol.set(a.symbol, tfMap);
+      }
+      let arr = tfMap.get(a.timeframe);
+      if (!arr) {
+        arr = [];
+        tfMap.set(a.timeframe, arr);
+      }
+      arr.push(a);
+    }
+
+    let anyPair = 0;
+    let tf5m1h = 0;
+    let tf1h1d = 0;
+
+    const symEntries: Array<{ latestBarTime: number; rows: IntradayTop3Alert[] }> = [];
+
+    for (const tfMap of bySymbol.values()) {
+      const has5m1h = tfMap.has('5m') && tfMap.has('60m');
+      const has1h1d = tfMap.has('60m') && tfMap.has('1D');
+      if (has5m1h) tf5m1h++;
+      if (has1h1d) tf1h1d++;
+      if (has5m1h || has1h1d) anyPair++;
+
+      if (consecFilter === 'NONE') continue;
+
+      const allowedTfs = new Set<IntradayScanTf>();
+      if (consecFilter === '5M_1H' && has5m1h) {
+        allowedTfs.add('5m');
+        allowedTfs.add('60m');
+      } else if (consecFilter === '1H_1D' && has1h1d) {
+        allowedTfs.add('60m');
+        allowedTfs.add('1D');
+      } else if (consecFilter === 'ANY_PAIR') {
+        if (has5m1h) {
+          allowedTfs.add('5m');
+          allowedTfs.add('60m');
+        }
+        if (has1h1d) {
+          allowedTfs.add('60m');
+          allowedTfs.add('1D');
+        }
+      }
+
+      if (tfFilter !== 'ALL') {
+        for (const tf of Array.from(allowedTfs)) {
+          if (tf !== tfFilter) allowedTfs.delete(tf);
+        }
+      }
+
+      if (allowedTfs.size === 0) continue;
+
+      // Interleave newest per participating TF first, then older per TF, so both consecutive TFs stay visible at slice boundaries
+      const orderedTfs: IntradayScanTf[] = (['1D', '60m', '5m'] as IntradayScanTf[]).filter((t) =>
+        allowedTfs.has(t)
+      );
+      const rowsForSym: IntradayTop3Alert[] = [];
+      let maxBar = 0;
+      for (let slot = 0; slot < 2; slot++) {
+        for (const tf of orderedTfs) {
+          const item = tfMap.get(tf)?.[slot];
+          if (item) {
+            rowsForSym.push(item);
+            if (item.barTime > maxBar) maxBar = item.barTime;
+          }
+        }
+      }
+
+      if (rowsForSym.length > 0) {
+        symEntries.push({ latestBarTime: maxBar, rows: rowsForSym });
+      }
+    }
+
+    symEntries.sort((a, b) => b.latestBarTime - a.latestBarTime);
+
+    const selected: IntradayTop3Alert[] = [];
+    for (const entry of symEntries) {
+      if (selected.length >= safeLimit) break;
+      const neededForPair = tfFilter === 'ALL' ? 2 : 1;
+      if (safeLimit - selected.length < neededForPair) break;
+      for (const r of entry.rows) {
+        if (selected.length >= safeLimit) break;
+        selected.push(r);
+      }
+    }
+
+    selected.sort((a, b) => b.barTime - a.barTime || b.blueprintScore - a.blueprintScore);
+
+    return {
+      filtered: selected,
+      counts: { anyPair, tf5m1h, tf1h1d },
+    };
+  };
 
   const queryDirAndTf = (
     dir: SignalDirection,
@@ -1353,10 +1525,26 @@ export function getRecentIntradayTop3Alerts(
       .sort((a, b) => b.barTime - a.barTime || b.blueprintScore - a.blueprintScore);
   };
 
+  const consecBull = evaluateConsecutiveForDir('BULL');
+  const consecBear = evaluateConsecutiveForDir('BEAR');
+  const countsByConsecutive: IntradayTop3ConsecutiveCounts = {
+    anyPair: consecBull.counts.anyPair + consecBear.counts.anyPair,
+    tf5m1h: consecBull.counts.tf5m1h + consecBear.counts.tf5m1h,
+    tf1h1d: consecBull.counts.tf1h1d + consecBear.counts.tf1h1d,
+  };
+
   const bullAlerts =
-    tfFilter === 'ALL' ? queryBalancedAll('BULL') : queryDirAndTf('BULL', tfFilter, safeLimit);
+    consecFilter !== 'NONE'
+      ? consecBull.filtered
+      : tfFilter === 'ALL'
+        ? queryBalancedAll('BULL')
+        : queryDirAndTf('BULL', tfFilter, safeLimit);
   const bearAlerts =
-    tfFilter === 'ALL' ? queryBalancedAll('BEAR') : queryDirAndTf('BEAR', tfFilter, safeLimit);
+    consecFilter !== 'NONE'
+      ? consecBear.filtered
+      : tfFilter === 'ALL'
+        ? queryBalancedAll('BEAR')
+        : queryDirAndTf('BEAR', tfFilter, safeLimit);
   const alerts = [...bullAlerts, ...bearAlerts].sort(
     (a, b) => b.barTime - a.barTime || b.blueprintScore - a.blueprintScore
   );
@@ -1419,6 +1607,7 @@ export function getRecentIntradayTop3Alerts(
     bearAlerts,
     totalCount,
     countsByTf,
+    countsByConsecutive,
   };
 }
 

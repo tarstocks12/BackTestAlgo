@@ -758,8 +758,13 @@ async function createServer() {
       const rawTf = String(req.query.timeframe ?? 'ALL').trim();
       const timeframeFilter: 'ALL' | '5m' | '60m' | '1D' =
         rawTf === '5m' || rawTf === '60m' || rawTf === '1D' ? rawTf : 'ALL';
-      const { alerts, bullAlerts, bearAlerts, totalCount, countsByTf } =
-        getRecentIntradayTop3Alerts(limit, undefined, timeframeFilter);
+      const rawConsec = String(req.query.consecutiveTf ?? 'NONE').trim();
+      const consecutiveTfFilter: 'NONE' | 'ANY_PAIR' | '5M_1H' | '1H_1D' =
+        rawConsec === 'ANY_PAIR' || rawConsec === '5M_1H' || rawConsec === '1H_1D'
+          ? rawConsec
+          : 'NONE';
+      const { alerts, bullAlerts, bearAlerts, totalCount, countsByTf, countsByConsecutive } =
+        getRecentIntradayTop3Alerts(limit, undefined, timeframeFilter, consecutiveTfFilter);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         alerts,
@@ -768,7 +773,9 @@ async function createServer() {
         totalCount,
         perSideLimit: limit,
         timeframeFilter,
+        consecutiveTfFilter,
         countsByTf,
+        countsByConsecutive,
         updatedAt: new Date().toISOString(),
       });
     } catch (err) {

@@ -28,11 +28,13 @@ import type {
   IntradayBacktestTrade,
   IntradayBlueprint,
   IntradayCheckpointKey,
+  IntradayConsecutiveTfFilter,
   IntradayHoldExitMode,
   IntradayScanTf,
   IntradaySessionWindow,
   IntradayTop3Alert,
   IntradayTop3AlertsCountsByTf,
+  IntradayTop3ConsecutiveCounts,
   IntradayTop3LevelItem,
   IntradayTop3LevelsPayload,
   IntradayTop20FingerprintCell,
@@ -69,10 +71,13 @@ interface IntradayBacktestExplorerProps {
   top3Levels: IntradayTop3LevelsPayload | null;
   top3Alerts: IntradayTop3Alert[];
   top3AlertCountsByTf?: IntradayTop3AlertsCountsByTf;
+  top3AlertConsecutiveCounts?: IntradayTop3ConsecutiveCounts;
   alertLimit: 30 | 50 | 100;
   onAlertLimitChange: (next: 30 | 50 | 100) => void;
   alertTfFilter: 'ALL' | IntradayScanTf;
   onAlertTfFilterChange: (next: 'ALL' | IntradayScanTf) => void;
+  alertConsecutiveFilter: IntradayConsecutiveTfFilter;
+  onAlertConsecutiveFilterChange: (next: IntradayConsecutiveTfFilter) => void;
   soundEnabled: boolean;
   onToggleSound: () => void;
   onTestSound: () => void;
@@ -160,10 +165,13 @@ export function IntradayBacktestExplorer({
   top3Levels,
   top3Alerts,
   top3AlertCountsByTf,
+  top3AlertConsecutiveCounts,
   alertLimit,
   onAlertLimitChange,
   alertTfFilter,
   onAlertTfFilterChange,
+  alertConsecutiveFilter,
+  onAlertConsecutiveFilterChange,
   soundEnabled,
   onToggleSound,
   onTestSound,
@@ -253,11 +261,7 @@ export function IntradayBacktestExplorer({
   const filteredTop3Alerts = useMemo(() => {
     const q = alertSymbolSearch.trim().toUpperCase();
     const newestFirst = [...top3Alerts]
-      .filter((a) => {
-        if (alertTfFilter !== 'ALL' && a.timeframe !== alertTfFilter) return false;
-        if (q && !a.symbol.toUpperCase().includes(q)) return false;
-        return true;
-      })
+      .filter((a) => !q || a.symbol.toUpperCase().includes(q))
       .sort(
         (a, b) =>
           b.barTime - a.barTime ||
@@ -275,7 +279,44 @@ export function IntradayBacktestExplorer({
       capped.push(a);
     }
 
-    return capped.sort((a, b) => {
+    let consecFiltered = capped;
+    if (alertConsecutiveFilter !== 'NONE' && alertTfFilter === 'ALL') {
+      const tfsBySymDir = new Map<string, Set<IntradayScanTf>>();
+      for (const a of capped) {
+        if (a.direction !== a.htfTsiRegime) continue;
+        const symDirKey = `${a.symbol}|${a.direction}`;
+        let set = tfsBySymDir.get(symDirKey);
+        if (!set) {
+          set = new Set<IntradayScanTf>();
+          tfsBySymDir.set(symDirKey, set);
+        }
+        set.add(a.timeframe);
+      }
+
+      consecFiltered = capped.filter((a) => {
+        if (a.direction !== a.htfTsiRegime) return false;
+        const tfSet = tfsBySymDir.get(`${a.symbol}|${a.direction}`);
+        if (!tfSet) return false;
+        const has5m1h = tfSet.has('5m') && tfSet.has('60m');
+        const has1h1d = tfSet.has('60m') && tfSet.has('1D');
+        if (alertConsecutiveFilter === '5M_1H') {
+          return has5m1h && (a.timeframe === '5m' || a.timeframe === '60m');
+        }
+        if (alertConsecutiveFilter === '1H_1D') {
+          return has1h1d && (a.timeframe === '60m' || a.timeframe === '1D');
+        }
+        if (a.timeframe === '5m') return has5m1h;
+        if (a.timeframe === '1D') return has1h1d;
+        return has5m1h || has1h1d;
+      });
+    }
+
+    const tfMatched =
+      alertTfFilter === 'ALL'
+        ? consecFiltered
+        : consecFiltered.filter((a) => a.timeframe === alertTfFilter);
+
+    return tfMatched.sort((a, b) => {
       let cmp = 0;
       switch (alertSortKey) {
         case 'barTime':
@@ -301,7 +342,14 @@ export function IntradayBacktestExplorer({
       }
       return alertSortDir === 'asc' ? cmp : -cmp;
     });
-  }, [top3Alerts, alertTfFilter, alertSymbolSearch, alertSortKey, alertSortDir]);
+  }, [
+    top3Alerts,
+    alertTfFilter,
+    alertConsecutiveFilter,
+    alertSymbolSearch,
+    alertSortKey,
+    alertSortDir,
+  ]);
 
   const bullTop3Alerts = useMemo(
     () => filteredTop3Alerts.filter((a) => a.direction === 'BULL'),
@@ -1324,6 +1372,61 @@ export function IntradayBacktestExplorer({
                     </button>
                   );
                 })}
+              </div>
+
+              <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">
+                {(
+                  [
+                    {
+                      id: 'NONE' as const,
+                      label: 'Single TF',
+                      count: null,
+                      title: 'Show all Level Alerts without multi-TF requirement',
+                    },
+                    {
+                      id: 'ANY_PAIR' as const,
+                      label: '2-TF Align',
+                      count: top3AlertConsecutiveCounts?.anyPair ?? null,
+                      title:
+                        'Symbols Bullish or Bearish on 2 consecutive TFs (5m+1H with 1H/1D HTF, or 1H+1D with 1D/1W HTF)',
+                    },
+                    {
+                      id: '5M_1H' as const,
+                      label: '5m + 1H',
+                      count: top3AlertConsecutiveCounts?.tf5m1h ?? null,
+                      title:
+                        'Symbols aligned in the same direction on both 5m (+1H HTF) and 1H (+1D HTF)',
+                    },
+                    {
+                      id: '1H_1D' as const,
+                      label: '1H + 1D',
+                      count: top3AlertConsecutiveCounts?.tf1h1d ?? null,
+                      title:
+                        'Symbols aligned in the same direction on both 1H (+1D HTF) and 1D (+1W HTF)',
+                    },
+                  ] as const
+                ).map((consecOpt) => (
+                  <button
+                    key={consecOpt.id}
+                    type="button"
+                    title={consecOpt.title}
+                    onClick={() => onAlertConsecutiveFilterChange(consecOpt.id)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap transition-colors ${
+                      alertConsecutiveFilter === consecOpt.id
+                        ? consecOpt.id === 'NONE'
+                          ? 'bg-slate-700 text-white'
+                          : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <span>{consecOpt.label}</span>
+                    {consecOpt.count !== null && (
+                      <span className="font-mono-num text-[10px] opacity-75">
+                        ({consecOpt.count})
+                      </span>
+                    )}
+                  </button>
+                ))}
               </div>
 
               <div className="inline-flex rounded-lg border border-slate-700 bg-[#090d14] p-0.5">

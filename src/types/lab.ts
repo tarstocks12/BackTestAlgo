@@ -1151,10 +1151,18 @@ export interface IntradayTop3Alert {
   createdAt: string;
 }
 
+export type IntradayConsecutiveTfFilter = 'NONE' | 'ANY_PAIR' | '5M_1H' | '1H_1D';
+
 export interface IntradayTop3AlertsCountsByTf {
   '5m': { bull: number; bear: number };
   '60m': { bull: number; bear: number };
   '1D': { bull: number; bear: number };
+}
+
+export interface IntradayTop3ConsecutiveCounts {
+  anyPair: number;
+  tf5m1h: number;
+  tf1h1d: number;
 }
 
 export interface IntradayTop3AlertsPayload {
@@ -1164,7 +1172,9 @@ export interface IntradayTop3AlertsPayload {
   totalCount: number;
   perSideLimit?: number;
   timeframeFilter?: 'ALL' | IntradayScanTf;
+  consecutiveTfFilter?: IntradayConsecutiveTfFilter;
   countsByTf?: IntradayTop3AlertsCountsByTf;
+  countsByConsecutive?: IntradayTop3ConsecutiveCounts;
   updatedAt: string;
 }
 
